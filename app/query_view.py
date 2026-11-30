@@ -37,6 +37,7 @@ class DrawingQueryView(ttk.Frame):
         self._closed = False
         self._config = config.load()
         self._pane_initialized = False
+        self._preconnect_started_key = None
         self._build_ui()
 
     def _build_ui(self):
@@ -454,6 +455,35 @@ class DrawingQueryView(ttk.Frame):
                 log=lambda message: self._events.put(("log", message))
             )
         return self._service
+
+    def on_tab_selected(self):
+        if self._closed:
+            return
+        try:
+            settings = self._settings()
+        except QueryServiceError:
+            return
+        key = (
+            settings["server_ip"],
+            int(settings["server_port"]),
+            settings["user"],
+            settings["password"],
+        )
+        if key == self._preconnect_started_key:
+            return
+        self._preconnect_started_key = key
+        threading.Thread(
+            target=self._preconnect_worker,
+            args=(key, settings),
+            daemon=True,
+        ).start()
+
+    def _preconnect_worker(self, key, settings):
+        try:
+            self._service_instance().connect(settings)
+            self._events.put(("preconnect_done", key))
+        except Exception as exc:
+            self._events.put(("preconnect_error", (key, exc)))
 
     def search(self):
         self._refresh_config_mode()
@@ -1203,6 +1233,15 @@ class DrawingQueryView(ttk.Frame):
                 kind, payload = self._events.get_nowait()
                 if kind == "log":
                     self.status_var.set(str(payload))
+                elif kind == "preconnect_done":
+                    if self._navigation is None:
+                        self.status_var.set(
+                            "已预连接 CAXA，可开始只读查询。"
+                        )
+                elif kind == "preconnect_error":
+                    key, _exc = payload
+                    if self._preconnect_started_key == key:
+                        self._preconnect_started_key = None
                 elif kind == "search_done":
                     self._on_search_done(payload)
                 elif kind == "search_error":

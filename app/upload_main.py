@@ -522,6 +522,10 @@ class UploadApp(TkinterDnD.Tk):
         self.dnd_bind("<<DropLeave>>", lambda _event: self._set_drag_target(""), add="+")
         self.query_view = DrawingQueryView(self.notebook, self)
         self.notebook.add(self.query_view, text="图纸查询")
+        self.notebook.bind(
+            "<<NotebookTabChanged>>",
+            self._on_notebook_tab_changed,
+        )
 
     def _build_connection_settings(self):
         settings = ttk.Frame(self.top_frame, style="Panel.TFrame", padding=(14, 2, 14, 12))
@@ -1509,6 +1513,16 @@ class UploadApp(TkinterDnD.Tk):
             self.log(
                 "拖入的图纸作为 %s 的次级条目" % target_label
             )
+
+    def _on_notebook_tab_changed(self, _event=None):
+        query_view = getattr(self, "query_view", None)
+        if query_view is None:
+            return
+        try:
+            if self.notebook.select() == str(query_view):
+                query_view.on_tab_selected()
+        except tk.TclError:
+            pass
 
     def _on_drop_hover(self, event):
         try:

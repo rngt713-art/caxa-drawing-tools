@@ -1,10 +1,9 @@
 # 项目交接记录（HANDOFF）
 
-**状态**：正式版本为 **`v1.3.0`**，GitHub Release 已发布。Release 目标
-远端提交为 `d666280ea3dba2a099a8f074bc6236f437384ab1`，内容树与本地代码
-提交 `5a1582e` 一致；后续文档提交继续推进 `main`。
+**状态**：上一正式版本为 **`v1.3.0`**；当前发布候选为 **`v1.3.1`**。
+v1.3.1 修正查询性能口径并移除聚合查询中的慢速诊断路径。
 
-- Release：
+- v1.3.0 Release（历史）：
   `https://github.com/rngt713-art/caxa-drawing-tools/releases/tag/v1.3.0`
 - 稳定更新资产：`CAXA-Drawing-Uploader.exe`
 - 版本兼容资产：`CAXA-Drawing-Uploader-v1.3.0.exe`
@@ -93,8 +92,8 @@
     `download_document_version`、`drawing_workflows`、
     `find_products_by_part`
 - 当前构建：
-  - helper 源码 `af05fbdd426af4f541fd3e3493157fb73164df9dad9402f9c469d7b8e192e50c`
-  - helper EXE `93210c77311d41fa5abc17e61f4ff2a35e5d2e601d22025dc44a7c4033433aac`
+  - helper 源码 `e7a96f86ef1290f1beb36d94847826b11bbd800b67aa226af8bfe62250644f7c`
+  - helper EXE `12b0f0a9b974d53519af9af329fc50a8292b21e8c7a664365cb4017c577eb051`
   - `dist/图纸上传助手.exe`
-    `46e035aafc379fb23aa6f63377ed38a87bb153b1725aec59b0fa2614143a4a7e`
+    `3373bd95d9568235ba6d1380ce398f579e36ad43b59379ebda4d0262945428bf`
 - 当前待办仅为现场业务验收，并按现场策略决定是否发版。

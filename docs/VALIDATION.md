@@ -6,8 +6,9 @@
 
 ## 1. 当前验证基线与构建指纹
 
-- **当前正式发布版本**：`v1.3.0`
-- **GitHub Release**：
+- **上一个正式发布版本**：`v1.3.0`
+- **当前发布候选版本**：`v1.3.1`（性能修复）
+- **v1.3.0 GitHub Release**：
   `https://github.com/rngt713-art/caxa-drawing-tools/releases/tag/v1.3.0`
 - **Release 目标远端提交**：`d666280ea3dba2a099a8f074bc6236f437384ab1`
   （内容树与本地代码提交 `5a1582e` 一致；后续文档提交继续推进 `main`）
@@ -15,9 +16,9 @@
 
 | 工件路径 | SHA-256 | 说明 |
 | --- | --- | --- |
-| `app/caxa/caxa_helper/caxa_helper.cs` | `af05fbdd426af4f541fd3e3493157fb73164df9dad9402f9c469d7b8e192e50c` | helper 源码（显示文件名 + 零件属性 + 查询快路径） |
-| `app/caxa/caxa_helper/caxa_helper.exe` | `93210c77311d41fa5abc17e61f4ff2a35e5d2e601d22025dc44a7c4033433aac` | 本地基于 CAXA 2011r3 引用编通的 x86 helper |
-| `dist/图纸上传助手.exe` | `46e035aafc379fb23aa6f63377ed38a87bb153b1725aec59b0fa2614143a4a7e` | v1.3.0 统一查询样式、显示名缓存和当前 helper 的 64 位单文件构建 |
+| `app/caxa/caxa_helper/caxa_helper.cs` | `e7a96f86ef1290f1beb36d94847826b11bbd800b67aa226af8bfe62250644f7c` | v1.3.1 角色直取、精简导航和分段计时 |
+| `app/caxa/caxa_helper/caxa_helper.exe` | `12b0f0a9b974d53519af9af329fc50a8292b21e8c7a664365cb4017c577eb051` | 本地基于 CAXA 2011r3 引用编通的 x86 helper |
+| `dist/图纸上传助手.exe` | `3373bd95d9568235ba6d1380ce398f579e36ad43b59379ebda4d0262945428bf` | v1.3.1 查询预连接、精简导航和当前 helper 的 64 位单文件构建 |
 
 ---
 
@@ -95,7 +96,15 @@
     本身或本地元数据缓存陈旧。
   - 慢点在首次查询触发 `EnsureProductFolderPaths()`，递归构建全库 ProductFolder
     索引。改为当前 Product 的 `RelatedProductFolders()` + `Parent` 快路径后，
-    新 helper 会话首轮为 `0.34s`。
+    一个 `03` 样例的导航命令降到 `0.34s`。
+  - 现场复核确认 `0.34s` 不是端到端查询：`04.22.HX18E20H-01` 的实际导航仍需
+    `5.9s`，其中 `part_info` 诊断约 `1.9s`，Product 上下文约 `3.9s`；首次
+    进入查询页还需约 `2s` 登录独立 helper。
+  - v1.3.1 删除聚合查询不需要的 `part_info` 诊断和历史计数，改用
+    `TopAssemblyInProd` / `SubAssemblyPart` 角色直取。现场导航降为
+    `04：0.69s`、`03：0.45s`；文档列表为 `0.30s / 0.07s`。
+  - 查询标签页选中后在后台预连接 CAXA；完成预连接后，从点击查询到列表显示
+    实测约 `0.95s`。
   - 查询页只持久缓存显式下载文件和预览 PNG；Part/文档/版本/流程元数据每次
     搜索实时读取。
 - UI 复核：右侧文档表与预览/版本区已调整为主窗口高度约 `38% / 62%`；

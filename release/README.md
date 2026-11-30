@@ -1,4 +1,4 @@
-# CAXA 图纸上传与只读查询工具 v1.3.0
+# CAXA 图纸上传与只读查询工具 v1.3.1
 
 本 Release 只提供编译后的上传端 EXE 和本说明。源码请从 GitHub 仓库 clone：
 
@@ -6,7 +6,17 @@
 https://github.com/rngt713-art/caxa-drawing-tools.git
 ```
 
-## v1.3.0 更新
+## v1.3.1 更新
+
+- 修正查询性能口径：`0.34s` 是导航命令单次耗时，不是完整查询耗时。
+- 移除聚合查询中的全量 `part_info` 诊断、历史计数和多余产品上下文遍历。
+- Product/父 Part 改为通过 `TopAssemblyInProd`、`SubAssemblyPart` 角色直接读取。
+- 进入“图纸查询”页时后台预连接独立 CAXA helper，用户输入图号期间完成登录。
+- 现场 `04.22.HX18E20H-01` 导航由约 `5.9s` 降至约 `0.69s`；
+  `03.HX21.E20H-03L` 由约 `0.86s` 降至约 `0.45s`。
+- 完成预连接后，从点击查询到列表显示约 `0.95s`。
+
+## v1.3.0 更新（历史）
 
 - 新增独立“图纸查询”页，与上传写操作完全隔离，查询全程只读。
 - 按图号精确查询唯一 Part，左侧显示实际 ProductFolder、Product、真实归属上级、
@@ -111,7 +121,7 @@ https://github.com/rngt713-art/caxa-drawing-tools.git
 
 ## 版本
 
-- 当前版本：`v1.3.0`
+- 当前版本：`v1.3.1`
 - 正式版本以 Git tag `vX.Y.Z` 和界面标题为准；安装文件名固定为
   `图纸上传助手.exe`。
 - `SHA256SUMS.txt` 记录当前上传端和 helper 的 SHA-256。

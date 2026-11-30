@@ -3973,6 +3973,109 @@ class CaxaHelper
         }
     }
 
+    static List<CAXA.A5.EAP.CommonLibrary.Session.ObjectStore.ICaxObjectBase>
+        RelatedObjectsByRole(int objectId, string className, string roleName)
+    {
+        var rows =
+            new List<CAXA.A5.EAP.CommonLibrary.Session.ObjectStore.ICaxObjectBase>();
+        var engine = CAXA.A5.EAP.CommonLibrary.EAPLibEngine.Instance;
+        var session = engine != null ? engine.CurSession : null;
+        if (session == null) return rows;
+        var source = session.ObjectStore.RetrieveObject((short)1019, objectId)
+            as CAXA.A5.EAP.CommonLibrary.Session.ObjectStore.ICaxObject;
+        if (source == null) return rows;
+        var related = source.RetrieveDirectChildren(roleName)
+            as System.Collections.IEnumerable;
+        foreach (object raw in related ?? new object[0])
+        {
+            var item = raw as
+                CAXA.A5.EAP.CommonLibrary.Session.ObjectStore.ICaxObjectBase;
+            if (item != null && string.Equals(
+                    item.ClassName, className,
+                    StringComparison.OrdinalIgnoreCase))
+                rows.Add(item);
+        }
+        return rows;
+    }
+
+    static List<Dictionary<string, object>> ReadPartChildrenLean(
+        IEAPPartEntity part,
+        List<string> warnings)
+    {
+        var children = new List<Dictionary<string, object>>();
+        if (part == null) return children;
+        var engine = CAXA.A5.EAP.CommonLibrary.EAPLibEngine.Instance;
+        var session = engine != null ? engine.CurSession : null;
+        var store = session != null ? session.ObjectStore : null;
+        try
+        {
+            foreach (var link in part.Children(null) ??
+                     new IEAPPart2PartEntity[0])
+            {
+                if (link == null) continue;
+                IEAPPartEntity child = link.RefSubPart;
+                int childId = child != null ? child.ObjectID : 0;
+                string childIdentity = child != null ? child.IdentityNo : "";
+                string childName = child != null ? child.Name : "";
+                if (child == null && store != null)
+                {
+                    try
+                    {
+                        link.Refresh();
+                        child = link.RefSubPart;
+                    }
+                    catch { }
+                }
+                if (child == null && store != null)
+                {
+                    try
+                    {
+                        var lowLink = store.RetrieveObject(
+                            (short)1037, link.ObjectID)
+                            as CAXA.A5.EAP.CommonLibrary.Session.ObjectStore.ICaxLinkObject;
+                        if (lowLink != null)
+                        {
+                            var roleA = lowLink.RoleAObject;
+                            var roleB = lowLink.RoleBObject;
+                            var other = roleA != null &&
+                                roleA.ObjectId == part.ObjectID
+                                ? roleB : roleA;
+                            if (other != null)
+                            {
+                                childId = other.ObjectId;
+                                childIdentity =
+                                    other.GetValueAsString("IdentityNo") ?? "";
+                                childName =
+                                    other.GetValueAsString("name") ?? "";
+                            }
+                        }
+                    }
+                    catch { }
+                }
+                if (child != null)
+                {
+                    childId = child.ObjectID;
+                    childIdentity = child.IdentityNo ?? "";
+                    childName = child.Name ?? "";
+                }
+                children.Add(new Dictionary<string, object>
+                {
+                    { "child_id", childId > 0 ? (object)childId : null },
+                    { "child_identity", childIdentity ?? "" },
+                    { "child_name", childName ?? "" },
+                    { "reference", link.Reference },
+                    { "quantity", link.AssemblyQuantity },
+                    { "serial", link.SerialNo }
+                });
+            }
+        }
+        catch (Exception ex)
+        {
+            warnings.Add("读取直接子项失败：" + ex.Message);
+        }
+        return children;
+    }
+
     static List<Dictionary<string, object>> CollectNavigationProducts(
         IEAPPartEntity part,
         List<string> warnings)
@@ -3992,13 +4095,12 @@ class CaxaHelper
             int before = products.Count;
             try
             {
-                foreach (var productLink in current.ParentProducts(null) ??
-                         new IEAPPrd2PartEntity[0])
+                foreach (var relatedProduct in RelatedObjectsByRole(
+                    current.ObjectID, "Product", "TopAssemblyInProd"))
                 {
-                    if (productLink == null || productLink.RefProduct == null)
-                        continue;
                     AddNavigationProduct(
-                        products, seenProducts, productLink.RefProduct,
+                        products, seenProducts,
+                        _svc.GetProduct(relatedProduct.ObjectId),
                         current.ObjectID, current.IdentityNo);
                 }
             }
@@ -4012,52 +4114,13 @@ class CaxaHelper
             }
             // The nearest Product context is the useful navigation context.
             if (products.Count > before || depth >= 12) continue;
-            if ((current.IdentityNo ?? "").StartsWith(
-                    "03.", StringComparison.OrdinalIgnoreCase))
-            {
-                AddProductsByPartRelation(
-                    current, products, seenProducts, warnings);
-                if (products.Count > before) continue;
-            }
             var nextParents = new List<IEAPPartEntity>();
-            try
+            foreach (var relationParent in QueryParentPartRows(current, warnings))
             {
-                foreach (var parentLink in current.ParentParts(null) ??
-                         new IEAPPart2PartEntity[0])
-                {
-                    if (parentLink == null || parentLink.Reference) continue;
-                    IEAPPartEntity parent = parentLink.RefParentPart;
-                    if (parent == null)
-                    {
-                        try
-                        {
-                            parentLink.Refresh();
-                            parent = parentLink.RefParentPart;
-                        }
-                        catch { }
-                    }
-                    if (parent != null)
-                        nextParents.Add(parent);
-                }
-            }
-            catch (Exception ex)
-            {
-                warnings.Add(
-                    string.Format(
-                        "读取零件 {0} 的归属上级失败：{1}",
-                        current.IdentityNo ?? current.ObjectID.ToString(),
-                        ex.Message));
-            }
-            if (nextParents.Count == 0)
-            {
-                var relationParents = QueryParentPartRows(current, warnings);
-                foreach (var row in relationParents)
-                {
-                    if (Convert.ToBoolean(row["reference"])) continue;
-                    int parentId = Convert.ToInt32(row["parent_id"]);
-                    IEAPPartEntity parent = _svc.GetPart(parentId);
-                    if (parent != null) nextParents.Add(parent);
-                }
+                if (Convert.ToBoolean(relationParent["reference"])) continue;
+                int parentId = Convert.ToInt32(relationParent["parent_id"]);
+                IEAPPartEntity parent = _svc.GetPart(parentId);
+                if (parent != null) nextParents.Add(parent);
             }
             if (nextParents.Count == 0)
             {
@@ -4112,10 +4175,15 @@ class CaxaHelper
         if (_svc == null || !_svc.HasLogin) return Err("not logged in");
         string identity = Convert.ToString(a["identity"]).Trim().ToUpperInvariant();
         if (identity.Length == 0) return Err("identity is required");
+        var timing = new Dictionary<string, object>();
+        var watch = Stopwatch.StartNew();
+        long marked = 0;
         var candidatesResponse = CmdQueryParts(new Dictionary<string, object>
         {
             { "keyword", identity }
         });
+        timing["query_candidates_ms"] = watch.ElapsedMilliseconds - marked;
+        marked = watch.ElapsedMilliseconds;
         if (!Convert.ToBoolean(candidatesResponse["ok"]))
             return candidatesResponse;
         var exactCandidates = new List<Dictionary<string, object>>();
@@ -4146,27 +4214,17 @@ class CaxaHelper
         try { part.Refresh(); }
         catch { try { part.Retrieve(); } catch { } }
 
-        var infoResponse = CmdPartInfo(new Dictionary<string, object>
-        {
-            { "part_id", partId }
-        });
-        if (!Convert.ToBoolean(infoResponse["ok"])) return infoResponse;
         var warnings = new List<string>();
         var products = new List<Dictionary<string, object>>();
         var seenProducts = new HashSet<int>();
-        var directProducts = infoResponse.ContainsKey("products")
-            ? infoResponse["products"] as System.Collections.IEnumerable
-            : null;
-        foreach (object raw in directProducts ?? new object[0])
+        foreach (var relatedProduct in RelatedObjectsByRole(
+            part.ObjectID, "Product", "TopAssemblyInProd"))
         {
-            var row = AsDictionary(raw);
-            if (row == null || !row.ContainsKey("product_id")) continue;
-            int productId = Convert.ToInt32(row["product_id"]);
-            if (productId <= 0) continue;
             try
             {
                 AddNavigationProduct(
-                    products, seenProducts, _svc.GetProduct(productId),
+                    products, seenProducts,
+                    _svc.GetProduct(relatedProduct.ObjectId),
                     partId, identity);
             }
             catch (Exception ex)
@@ -4174,13 +4232,20 @@ class CaxaHelper
                 warnings.Add("读取零件所属产品失败：" + ex.Message);
             }
         }
-        foreach (var product in CollectNavigationProducts(part, warnings))
+        timing["direct_products_ms"] = watch.ElapsedMilliseconds - marked;
+        marked = watch.ElapsedMilliseconds;
+        if (products.Count == 0)
         {
-            if (seenProducts.Contains(Convert.ToInt32(product["product_id"])))
-                continue;
-            products.Add(product);
-            seenProducts.Add(Convert.ToInt32(product["product_id"]));
+            foreach (var product in CollectNavigationProducts(part, warnings))
+            {
+                if (seenProducts.Contains(Convert.ToInt32(product["product_id"])))
+                    continue;
+                products.Add(product);
+                seenProducts.Add(Convert.ToInt32(product["product_id"]));
+            }
         }
+        timing["product_context_ms"] = watch.ElapsedMilliseconds - marked;
+        marked = watch.ElapsedMilliseconds;
         if (products.Count == 0)
         {
             var productResponse = CmdFindProductsByPart(
@@ -4218,42 +4283,11 @@ class CaxaHelper
                     Convert.ToString(productResponse["error"]));
             }
         }
+        timing["product_fallback_ms"] = watch.ElapsedMilliseconds - marked;
+        marked = watch.ElapsedMilliseconds;
 
         var parents = new List<object>();
-        var rawParents = infoResponse.ContainsKey("parents")
-            ? infoResponse["parents"] as System.Collections.IEnumerable
-            : null;
-        foreach (object raw in rawParents ?? new object[0])
-        {
-            var row = AsDictionary(raw);
-            if (row == null) continue;
-            bool reference = row.ContainsKey("reference") &&
-                             Convert.ToBoolean(row["reference"]);
-            if (reference) continue;
-            int parentId = Convert.ToInt32(
-                row.ContainsKey("parent_id") && row["parent_id"] != null
-                    ? row["parent_id"] : 0);
-            string parentIdentity = row.ContainsKey("parent_identity")
-                ? Convert.ToString(row["parent_identity"]) : "";
-            string parentName = row.ContainsKey("parent_name")
-                ? Convert.ToString(row["parent_name"]) : "";
-            if (parentId <= 0 && string.IsNullOrEmpty(parentIdentity) &&
-                string.IsNullOrEmpty(parentName))
-                continue;
-            parents.Add(new Dictionary<string, object>
-            {
-                { "parent_id", parentId > 0 ? (object)parentId : null },
-                { "parent_identity", parentIdentity ?? "" },
-                { "parent_name", parentName ?? "" },
-                { "reference", false }
-            });
-        }
-        var seenParents = new HashSet<int>(
-            parents.Cast<Dictionary<string, object>>()
-                .Select(row => Convert.ToInt32(
-                    row.ContainsKey("parent_id") && row["parent_id"] != null
-                        ? row["parent_id"] : 0))
-                .Where(parentId => parentId > 0));
+        var seenParents = new HashSet<int>();
         foreach (var relationParent in QueryParentPartRows(part, warnings))
         {
             if (Convert.ToBoolean(relationParent["reference"])) continue;
@@ -4261,74 +4295,18 @@ class CaxaHelper
             if (parentId <= 0 || !seenParents.Add(parentId)) continue;
             parents.Add(relationParent);
         }
+        timing["parents_ms"] = watch.ElapsedMilliseconds - marked;
+        marked = watch.ElapsedMilliseconds;
         if (parents.Count > 1)
             warnings.Add(
                 "该零件存在 " + parents.Count +
                 " 个非借用归属上级，请人工核实设计树");
 
-        var endpointByPart = PartLinkEndpoints(infoResponse);
-        var endpointRows = new List<Dictionary<string, object>>();
-        var rawEndpointRows = infoResponse.ContainsKey("link_endpoints")
-            ? infoResponse["link_endpoints"] as System.Collections.IEnumerable
-            : null;
-        foreach (object raw in rawEndpointRows ?? new object[0])
-        {
-            var endpointRow = AsDictionary(raw);
-            if (endpointRow == null) continue;
-            var roleA = AsDictionary(
-                endpointRow.ContainsKey("roleA") ? endpointRow["roleA"] : null);
-            var roleB = AsDictionary(
-                endpointRow.ContainsKey("roleB") ? endpointRow["roleB"] : null);
-            if (roleA == null || roleB == null) continue;
-            int idA = Convert.ToInt32(
-                roleA.ContainsKey("object_id") ? roleA["object_id"] : 0);
-            int idB = Convert.ToInt32(
-                roleB.ContainsKey("object_id") ? roleB["object_id"] : 0);
-            endpointRows.Add(idA == partId ? roleB : roleA);
-        }
-        var children = new List<object>();
-        var rawChildren = infoResponse.ContainsKey("children")
-            ? infoResponse["children"] as System.Collections.IEnumerable
-            : null;
-        int childPosition = 0;
-        foreach (object raw in rawChildren ?? new object[0])
-        {
-            var row = AsDictionary(raw);
-            if (row == null) continue;
-            int childId = Convert.ToInt32(
-                row.ContainsKey("sub_id") && row["sub_id"] != null
-                    ? row["sub_id"] : 0);
-            Dictionary<string, object> endpoint = null;
-            if (childId > 0) endpointByPart.TryGetValue(childId, out endpoint);
-            if (endpoint == null && childPosition < endpointRows.Count)
-                endpoint = endpointRows[childPosition];
-            string childIdentity = row.ContainsKey("sub_identity")
-                ? Convert.ToString(row["sub_identity"]) : "";
-            string childName = row.ContainsKey("sub_name")
-                ? Convert.ToString(row["sub_name"]) : "";
-            if (string.IsNullOrEmpty(childIdentity) && endpoint != null &&
-                endpoint.ContainsKey("identity"))
-                childIdentity = Convert.ToString(endpoint["identity"]);
-            if (string.IsNullOrEmpty(childName) && endpoint != null &&
-                endpoint.ContainsKey("name"))
-                childName = Convert.ToString(endpoint["name"]);
-            if (childId <= 0 && endpoint != null)
-            {
-                childId = Convert.ToInt32(
-                    endpoint.ContainsKey("object_id")
-                        ? endpoint["object_id"] : 0);
-            }
-            children.Add(new Dictionary<string, object>
-            {
-                { "child_id", childId > 0 ? (object)childId : null },
-                { "child_identity", childIdentity ?? "" },
-                { "child_name", childName ?? "" },
-                { "reference", row.ContainsKey("reference") && Convert.ToBoolean(row["reference"]) },
-                { "quantity", row.ContainsKey("quantity") ? row["quantity"] : null },
-                { "serial", row.ContainsKey("serial") ? row["serial"] : null }
-            });
-            childPosition++;
-        }
+        var children = ReadPartChildrenLean(part, warnings)
+            .Cast<object>()
+            .ToList();
+        timing["children_ms"] = watch.ElapsedMilliseconds - marked;
+        timing["total_ms"] = watch.ElapsedMilliseconds;
         var partRow = new Dictionary<string, object>
         {
             { "object_id", part.ObjectID },
@@ -4354,7 +4332,8 @@ class CaxaHelper
             { "own_parents", parents },
             { "children", children },
             { "products", products },
-            { "warnings", warnings }
+            { "warnings", warnings },
+            { "timings", timing }
         });
     }
 
@@ -4421,13 +4400,6 @@ class CaxaHelper
                     { "file_size_source", fileSize > 0 ? "caxa_temp_metadata" : "" },
                     { "temp_file_path", tempPath }
                 };
-                try
-                {
-                    row["history_count"] =
-                        (drawing.GetHistoryDrawings() ??
-                         new IEAPDrawingIteratorEntity[0]).Length;
-                }
-                catch { row["history_count"] = 0; }
                 documents.Add(row);
             }
         }
