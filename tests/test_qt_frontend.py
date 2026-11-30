@@ -5,6 +5,9 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import subprocess
+import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -395,6 +398,43 @@ class QtFrontendTests(unittest.TestCase):
             finally:
                 page.shutdown()
                 page.deleteLater()
+
+    def test_qt_main_entry_handles_apply_update_and_boots_cleanly(self):
+        with patch.object(
+            qt_main.update_checker, "run_update_mode", return_value=7
+        ) as run_mock:
+            code = qt_main.main(["--apply-update", "old.exe", "123"])
+        self.assertEqual(code, 7)
+        run_mock.assert_called_once()
+        passed_argv = run_mock.call_args.args[0]
+        self.assertEqual(passed_argv[1:], ["--apply-update", "old.exe", "123"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            env = dict(os.environ)
+            env["QT_QPA_PLATFORM"] = "offscreen"
+            env["LOCALAPPDATA"] = tmp
+            qt_main_path = os.path.join(_support.APP_DIR, "qt_main.py")
+            script = (
+                "import runpy; "
+                "from PySide6.QtCore import QTimer; "
+                "from PySide6.QtWidgets import QMainWindow; "
+                "_orig_show = QMainWindow.show; "
+                "QMainWindow.show = lambda self: (_orig_show(self), QTimer.singleShot(150, self.close)); "
+                f"runpy.run_path({qt_main_path!r}, run_name='__main__')"
+            )
+            proc = subprocess.run(
+                [sys.executable, "-c", script],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+        self.assertEqual(
+            proc.returncode,
+            0,
+            msg=f"qt_main.main([]) failed: stdout={proc.stdout!r} stderr={proc.stderr!r}",
+        )
 
 
 if __name__ == "__main__":

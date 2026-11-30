@@ -9,7 +9,7 @@ APP_DIR = os.path.dirname(os.path.abspath(__file__))
 if APP_DIR not in sys.path:
     sys.path.insert(0, APP_DIR)
 
-from PySide6.QtCore import Qt  # noqa: E402
+from PySide6.QtCore import Qt, QTimer  # noqa: E402
 from PySide6.QtWidgets import (  # noqa: E402
     QApplication,
     QMainWindow,
@@ -74,15 +74,17 @@ class MainWindow(QMainWindow):
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = list(sys.argv[1:] if argv is None else argv)
-    update_exit = update_checker.maybe_handle_cli_update_args(args)
-    if update_exit is not None:
-        return int(update_exit)
+    full_argv = list(sys.argv if argv is None else [sys.argv[0], *argv])
+    if "--apply-update" in full_argv:
+        return int(update_checker.run_update_mode(full_argv))
 
-    QApplication.setHighDpiScaleFactorRoundingPolicy(
-        Qt.HighDpiScaleFactorRoundingPolicy.PassThrough
-    )
-    app = QApplication(sys.argv if argv is None else [sys.argv[0], *args])
+    if QApplication.instance() is None:
+        QApplication.setHighDpiScaleFactorRoundingPolicy(
+            Qt.HighDpiScaleFactorRoundingPolicy.PassThrough
+        )
+        app = QApplication(full_argv)
+    else:
+        app = QApplication.instance()
     apply_qt_theme(app)
     icon = load_app_icon()
     if not icon.isNull():
@@ -90,6 +92,9 @@ def main(argv: list[str] | None = None) -> int:
 
     window = MainWindow()
     window.show()
+    paths = [path for path in full_argv[1:] if os.path.isfile(path)]
+    if paths:
+        QTimer.singleShot(100, lambda: window.upload_page.add_pdfs(paths))
     return int(app.exec())
 
 
