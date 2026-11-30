@@ -804,4 +804,77 @@ class UIAcceptance(unittest.TestCase):
             and rel.get('child_code')=='04.001'
             for rel in a.relations
         ))
+    def test_query_stale_generation_and_lower_request_ignored(self):
+        qv=self.app.query_view
+        doc1={'object_id':101,'class_id':1002,'name':'D1.pdf','file_type':'PDF','file_size':0}
+        doc2={'object_id':202,'class_id':1002,'name':'D2.pdf','file_type':'PDF','file_size':0}
+        qv._fill_documents([doc1])
+        gen1=qv._doc_generation
+        qv._fill_documents([doc2])
+        self.assertGreater(qv._doc_generation,gen1)
+        qv._apply_document_size((gen1,1002,101,4096))
+        self.assertEqual(doc1['file_size'],0)
+        qv._lower_request+=1
+        stale_id=qv._lower_request
+        qv._lower_request+=1
+        qv.lower_title_var.set('预览')
+        qv._events.put(('versions_done',(stale_id,doc2,[{'iterator_no':'a.1'}],[])))
+        qv._events.put(('workflows_done',(stale_id,doc2,[{'process_instance_id':9}])))
+        qv.poll_events_once()
+        self.assertEqual(qv.lower_title_var.get(),'预览')
+        qv._current_document=doc2
+        qv._active_lower_mode='preview'
+        req_before=qv._lower_request
+        with patch.object(qv,'_document_from_event',return_value=doc2):
+            qv._on_document_select(SimpleNamespace(widget=qv._doc_trees['drawing']))
+        self.assertEqual(qv._lower_request,req_before)
+    def test_query_history_navigation_and_nav_cache(self):
+        qv=self.app.query_view
+        nav_a={
+            'part':{'object_id':10,'identity':'01.A','name':'零件A'},
+            'own_parents':[],
+            'products':[{'product_id':1,'product_identity':'01','product_name':'通用件','folder_paths':['通用件']}],
+            'children':[{'child_id':11,'child_identity':'01.B','child_name':'子件B','reference':False}],
+        }
+        doc_a=[{'object_id':100,'class_id':1002,'name':'01.A.EXB','file_type':'EXB'}]
+        nav_b={
+            'part':{'object_id':11,'identity':'01.B','name':'子件B'},
+            'own_parents':[{'parent_id':10,'parent_identity':'01.A','parent_name':'零件A','reference':False}],
+            'products':[{'product_id':1,'product_identity':'01','product_name':'通用件','folder_paths':['通用件']}],
+            'children':[],
+        }
+        doc_b=[{'object_id':101,'class_id':1002,'name':'01.B.EXB','file_type':'EXB'}]
+        qv._query_request+=1
+        qv._on_search_done((qv._query_request,'01.A',nav_a,doc_a,True))
+        qv._query_request+=1
+        qv._on_search_done((qv._query_request,'01.B',nav_b,doc_b,True))
+        self.assertEqual(qv._history,['01.A','01.B'])
+        self.assertEqual(str(qv.back_button.cget('state')),'normal')
+        self.assertEqual(str(qv.forward_button.cget('state')),'disabled')
+        self.assertIsNotNone(qv._lookup_cached_part(11,'01.B'))
+        with patch.object(qv,'search') as search_mock:
+            qv._history_back()
+        search_mock.assert_called_once_with(push_history=False)
+        self.assertEqual(qv.identity_var.get(),'01.A')
+        self.assertEqual(str(qv.forward_button.cget('state')),'normal')
+    def test_query_interactive_preview_zoom_and_fit(self):
+        from PIL import Image
+        qv=self.app.query_view
+        png=Path(self.tmp.name)/'preview.png'
+        Image.new('RGB',(800,600),'white').save(png,'PNG')
+        qv._show_preview_image(str(png),{'object_id':1,'class_id':1002,'name':'01.01 test.pdf'})
+        self.assertIsNotNone(qv._preview_canvas)
+        self.assertIsNotNone(qv._photo)
+        self.assertIn('适应',qv._preview_zoom_var.get())
+        qv._preview_zoom_step(1.25)
+        self.assertNotIn('适应',qv._preview_zoom_var.get())
+        qv._preview_fit()
+        self.assertIn('适应',qv._preview_zoom_var.get())
+    def test_checkbutton_uses_custom_checkmark_indicator(self):
+        from tkinter import ttk
+        a=self.app
+        style=ttk.Style(a)
+        self.assertIn('Checkmark.indicator',style.element_names())
+        self.assertIn('Checkmark.indicator',repr(style.layout('Panel.TCheckbutton')))
+        self.assertEqual(len(a._checkbutton_images),6)
 if __name__=='__main__':unittest.main(verbosity=2)
