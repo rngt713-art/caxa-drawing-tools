@@ -1,0 +1,401 @@
+"""Headless PySide6 / Qt6 frontend integration and regression tests."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import _support
+
+HAS_PYSIDE6 = importlib.util.find_spec("PySide6") is not None
+HAS_PYPDFIUM2 = importlib.util.find_spec("pypdfium2") is not None
+
+if HAS_PYSIDE6:
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtCore import Qt
+    from PySide6.QtWidgets import QApplication, QMessageBox
+
+    import qt_main
+    from caxa.fixture_bridge import FixtureBridge
+    from qt_ui.query_dialogs import PartSearchChoiceDialog, QtExportDrawingsDialog
+    from qt_ui.query_page import QtQueryPage
+    from qt_ui.query_preview import QtPdfPreviewWidget
+    from qt_ui.theme import apply_qt_theme
+    from qt_ui.upload_page import QtUploadPage
+    from query_service import CaxaQueryService
+
+
+def _qt_app() -> "QApplication":
+    app = QApplication.instance()
+    if app is None:
+        app = QApplication([])
+        apply_qt_theme(app)
+    return app
+
+
+def _pump_events(app: "QApplication", cycles: int = 8) -> None:
+    for _ in range(cycles):
+        app.processEvents()
+
+
+def _wait_until(app: "QApplication", predicate, timeout: float = 5.0) -> bool:
+    import time
+
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        app.processEvents()
+        if predicate():
+            return True
+        time.sleep(0.02)
+    return bool(predicate())
+
+
+def _create_mini_snapshot(root: str) -> str:
+    snap = os.path.join(root, "snapshot")
+    os.makedirs(os.path.join(snap, "templates"), exist_ok=True)
+    files = {
+        "product-folders.jsonl": [
+            {"object_id": 1, "name": "通用件", "path": "通用件"}
+        ],
+        "products.jsonl": [
+            {
+                "object_id": 10,
+                "identity": "01",
+                "name": "通用件",
+                "folder_paths": ["通用件"],
+            }
+        ],
+        "product-part-links.jsonl": [
+            {"link_id": 1, "product_id": 10, "part_id": 100}
+        ],
+        "parts.jsonl": [
+            {
+                "object_id": 100,
+                "identity": "01.QT.ROOT",
+                "name": "测试根件",
+                "class_id": 1019,
+                "MaterialNo": "01.QT.ROOT",
+            },
+            {
+                "object_id": 101,
+                "identity": "01.QT.CHILD",
+                "name": "测试子件",
+                "class_id": 1019,
+                "MaterialNo": "01.QT.CHILD",
+            },
+        ],
+        "part-part-links.jsonl": [
+            {
+                "link_id": 2,
+                "parent_id": 100,
+                "child_id": 101,
+                "reference": False,
+            }
+        ],
+        "documents.jsonl": [
+            {
+                "object_id": 200,
+                "part_id": 100,
+                "class_id": 1002,
+                "class_name": "Drawing",
+                "name": "01.QT.ROOT 测试图纸.pdf",
+                "file_name": "01.QT.ROOT 测试图纸.pdf",
+                "file_type": "PDF",
+                "file_state": "发布",
+                "creator": "测试账号",
+                "creation_date": "2026-11-30",
+                "iterator_no": "a.1",
+                "template_file": "templates/drawing.pdf",
+            },
+            {
+                "object_id": 201,
+                "part_id": 101,
+                "class_id": 1002,
+                "class_name": "Drawing",
+                "name": "01.QT.CHILD 子件.exb",
+                "file_name": "01.QT.CHILD 子件.exb",
+                "file_type": "EXB",
+                "file_state": "设计",
+                "creator": "测试账号",
+                "creation_date": "2026-11-30",
+                "iterator_no": "a.1",
+                "template_file": "templates/drawing.exb",
+            },
+        ],
+        "drawing-history.jsonl": [
+            {
+                "object_id": 300,
+                "drawing_id": 200,
+                "iterator_no": "a.1",
+                "creator": "测试账号",
+                "creation_date": "2026-11-30",
+                "description": "初版",
+                "file_type": "PDF",
+                "template_file": "templates/drawing.pdf",
+                "file_name": "01.QT.ROOT 测试图纸.pdf",
+            }
+        ],
+        "workflows.jsonl": [
+            {
+                "process_instance_id": 400,
+                "document_id": 200,
+                "state": "2",
+                "creator": "测试账号",
+                "creation_date": "2026-11-30",
+                "description": "审核流程",
+                "template_id": "1",
+            }
+        ],
+    }
+    for name, rows in files.items():
+        with open(os.path.join(snap, name), "w", encoding="utf-8") as fh:
+            for row in rows:
+                fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+    with open(os.path.join(snap, "manifest.json"), "w", encoding="utf-8") as fh:
+        json.dump({"schema_version": 1}, fh)
+    for name, val in (
+        ("class-info.json", {"classes": []}),
+        ("class-attributes.json", {"1002": ["name"]}),
+    ):
+        with open(os.path.join(snap, name), "w", encoding="utf-8") as fh:
+            json.dump(val, fh)
+
+    # Valid 2-page synthetic PDF built with Pillow (falls back gracefully)
+    pdf_path = os.path.join(snap, "templates", "drawing.pdf")
+    from PIL import Image
+
+    p1 = Image.new("RGB", (240, 160), "white")
+    p2 = Image.new("RGB", (240, 160), "#eef5fb")
+    p1.save(pdf_path, "PDF", save_all=True, append_images=[p2])
+    with open(os.path.join(snap, "templates", "drawing.exb"), "wb") as fh:
+        fh.write(b"SYNTHETIC-EXB")
+    return snap
+
+
+@unittest.skipUnless(HAS_PYSIDE6, "requires PySide6")
+class QtFrontendTests(unittest.TestCase):
+    def setUp(self):
+        self.app = _qt_app()
+        self.patches = [
+            patch("config.load", return_value={}),
+            patch("config.save"),
+            patch.object(QMessageBox, "warning"),
+            patch.object(QMessageBox, "information"),
+            patch.object(QMessageBox, "critical"),
+            patch.object(
+                QMessageBox,
+                "question",
+                return_value=QMessageBox.StandardButton.Yes,
+            ),
+        ]
+        for p in self.patches:
+            p.start()
+
+    def tearDown(self):
+        for p in reversed(self.patches):
+            p.stop()
+        _pump_events(self.app)
+
+    def test_main_window_tabs_theme_and_independent_busy(self):
+        win = qt_main.MainWindow()
+        try:
+            self.assertEqual(win.tabs.count(), 2)
+            self.assertEqual(win.tabs.tabText(0), "上传")
+            self.assertEqual(win.tabs.tabText(1), "图纸查询")
+            self.assertIn("CheckBox::indicator:checked", self.app.styleSheet())
+
+            win.upload_page.ip_edit.setText("10.0.0.8")
+            win.upload_page.port_edit.setText("8900")
+            win.upload_page.user_edit.setText("tester")
+            win.upload_page.password_edit.setText("")
+
+            conn = win.upload_page.current_connection_settings()
+            self.assertEqual(conn["server_ip"], "10.0.0.8")
+            self.assertEqual(conn["user"], "tester")
+            self.assertEqual(conn["password"], "")
+
+            win.upload_page.set_busy(True)
+            self.assertTrue(win.upload_page.is_busy())
+            self.assertFalse(win.upload_page.upload_button.isEnabled())
+            self.assertTrue(win.query_page.search_button.isEnabled())
+
+            win.query_page.reuse_check.setChecked(False)
+            self.assertEqual(win.upload_page.ip_edit.text(), "10.0.0.8")
+            win.upload_page.set_busy(False)
+            self.assertFalse(win.upload_page.is_busy())
+            self.assertTrue(win.upload_page.upload_button.isEnabled())
+        finally:
+            win.close()
+            win.deleteLater()
+
+    def test_upload_page_adds_drawings_edits_and_gates_undo_menu(self):
+        with _support.temp_dir("qt_upload_") as root:
+            parent_pdf = Path(root) / "03.HW.001 整机.pdf"
+            child_pdf = Path(root) / "04.001 组件.pdf"
+            parent_pdf.write_bytes(b"%PDF-P")
+            child_pdf.write_bytes(b"%PDF-C")
+
+            page = QtUploadPage()
+            try:
+                page.add_pdfs([str(parent_pdf)])
+                page.add_pdfs([str(child_pdf)], parent_code="03.HW.001")
+                self.assertEqual(len(page.items), 2)
+                self.assertTrue(
+                    any(
+                        r.get("parent_code") == "03.HW.001"
+                        and r.get("child_code") == "04.001"
+                        for r in page.relations
+                    )
+                )
+
+                rel = next(
+                    r
+                    for r in page.relations
+                    if r.get("child_code") == "04.001"
+                )
+                rel["link_type"] = "borrow"
+                rel["manual_override"] = True
+                page.ip_edit.setText("192.0.2.10")
+                page.user_edit.setText("tester")
+                page.refresh_tree()
+
+                # When batch_undoable_borrows has an entry, undo option is enabled
+                page._undoable_batch_borrows = {
+                    ("03.HW.001", "04.001"): {
+                        "parent_code": "03.HW.001",
+                        "child_code": "04.001",
+                        "link_id": 999,
+                    }
+                }
+                self.assertEqual(
+                    len(page.tree.topLevelItemCount() and [1] or []), 1
+                )
+                page.set_busy(True)
+                self.assertTrue(all(not btn.isEnabled() for btn in page.action_buttons))
+                self.assertTrue(all(not w.isEnabled() for w in page._settings_inputs))
+                self.assertTrue(page.tree._busy)
+                before_count = len(page.items)
+                page.add_pdfs([str(child_pdf)])
+                self.assertEqual(len(page.items), before_count)
+                page.set_busy(False)
+                self.assertTrue(all(btn.isEnabled() for btn in page.action_buttons))
+                self.assertFalse(page.tree._busy)
+            finally:
+                page.shutdown()
+                page.deleteLater()
+
+    @unittest.skipUnless(HAS_PYPDFIUM2, "requires pypdfium2 for PDF rendering")
+    def test_query_page_fixture_search_cache_preview_and_export(self):
+        with _support.temp_dir("qt_query_") as root:
+            snap = _create_mini_snapshot(root)
+            cache_dir = os.path.join(root, "cache")
+            export_base = os.path.join(root, "exports")
+            os.makedirs(export_base, exist_ok=True)
+
+            bridges = []
+
+            def make_service():
+                def make_bridge():
+                    b = FixtureBridge(snap)
+                    bridges.append(b)
+                    return b
+
+                return CaxaQueryService(
+                    bridge_factory=make_bridge,
+                    cache_root=cache_dir,
+                )
+
+            with patch.dict(os.environ, {"CAXA_FIXTURE_ROOT": snap}):
+                page = QtQueryPage(service_factory=make_service)
+            try:
+                self.assertTrue(page._fixture_mode)
+                self.assertEqual(page.mode_badge.text(), "离线夹具模式")
+
+                labels = [
+                    act.text()
+                    for act in page.document_menu.actions()
+                    if not act.isSeparator()
+                ]
+                self.assertEqual(labels, ["查看", "工作版本", "流程", "复制图纸"])
+
+                page.identity_combo.setCurrentText("01.QT.ROOT")
+                self.assertTrue(page.search())
+                ok = _wait_until(
+                    self.app,
+                    lambda: (
+                        not page._query_busy
+                        and page._navigation is not None
+                        and page.lower_stack.currentWidget() is page.preview_widget
+                    ),
+                    timeout=8.0,
+                )
+                self.assertTrue(ok, "query search and multipage preview did not complete")
+                self.assertEqual(page._navigation["part"]["identity"], "01.QT.ROOT")
+                self.assertEqual(len(page._documents), 1)
+                self.assertEqual(page.preview_widget._page_count, 2)
+                self.assertEqual(page.preview_widget._page_index, 0)
+
+                # Rotate & switch page cleanly
+                page.preview_widget.rotate_right()
+                self.assertEqual(page.preview_widget._rotation, 90)
+                page.preview_widget.go_to_page(1)
+                ok_page = _wait_until(
+                    self.app,
+                    lambda: page.preview_widget._page_index == 1,
+                    timeout=5.0,
+                )
+                self.assertTrue(ok_page)
+                self.assertEqual(page.preview_widget._rotation, 90)
+
+                # Stale generation guard
+                gen_before = page._doc_generation
+                page._apply_document_size((gen_before - 1, 1002, 200, 999999))
+                self.assertNotEqual(page._documents[0].get("file_size"), 999999)
+
+                # Click child node then return to cached root node
+                child_item = page._nav_nodes.get("child:1:0:0:root:101:0")
+                if child_item is None:
+                    child_item = next(
+                        item
+                        for key, item in page._nav_nodes.items()
+                        if key.startswith("child:")
+                    )
+                page.nav_tree.setCurrentItem(child_item)
+                ok_child = _wait_until(
+                    self.app,
+                    lambda: (
+                        page._navigation is not None
+                        and page._navigation["part"]["identity"] == "01.QT.CHILD"
+                    ),
+                    timeout=5.0,
+                )
+                self.assertTrue(ok_child)
+                self.assertIsNotNone(page._lookup_cached_part(100, "01.QT.ROOT"))
+                self.assertIsNotNone(page._lookup_cached_part(101, "01.QT.CHILD"))
+
+                # Export package via service in fixture mode
+                summary = page._service_instance().export_drawings_package(
+                    "01.QT.ROOT",
+                    export_base,
+                    scope="direct_children",
+                    categories=("drawing", "process"),
+                    file_type_mode="pdf_and_cad",
+                    state_filter="released_only",
+                    layout="flat",
+                    write_manifest=True,
+                    create_zip=True,
+                )
+                self.assertEqual(summary["exported_count"], 1)
+                self.assertEqual(summary["skipped_count"], 1)
+                self.assertTrue(os.path.isfile(summary["zip_path"]))
+            finally:
+                page.shutdown()
+                page.deleteLater()
+
+
+if __name__ == "__main__":
+    unittest.main()

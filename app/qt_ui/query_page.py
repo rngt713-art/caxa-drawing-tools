@@ -1,0 +1,2600 @@
+"""Independent read-only drawing and assembly query tab for Qt6."""
+
+from __future__ import annotations
+
+import os
+import threading
+from typing import Any
+
+from PySide6.QtCore import Qt, QTimer
+from PySide6.QtGui import QBrush, QColor, QFont, QKeySequence, QShortcut
+from PySide6.QtWidgets import (
+    QAbstractItemView,
+    QApplication,
+    QCheckBox,
+    QComboBox,
+    QDialog,
+    QFrame,
+    QGridLayout,
+    QHBoxLayout,
+    QHeaderView,
+    QLabel,
+    QLineEdit,
+    QMenu,
+    QMessageBox,
+    QProgressBar,
+    QPushButton,
+    QSizePolicy,
+    QSplitter,
+    QStackedWidget,
+    QTableWidget,
+    QTableWidgetItem,
+    QTabWidget,
+    QTreeWidget,
+    QTreeWidgetItem,
+    QVBoxLayout,
+    QWidget,
+)
+
+import clipboard_files
+import config
+import query_logic
+from qt_ui.query_dialogs import (
+    PartSearchChoiceDialog,
+    QtExportDrawingsDialog,
+    _SortableTableItem,
+)
+from qt_ui.query_preview import QtPdfPreviewWidget
+from qt_ui.workers import run_in_daemon
+from query_service import (
+    CaxaQueryService,
+    QueryServiceError,
+    fixture_root,
+    fixture_settings,
+)
+
+
+def _repolish(widget: QWidget) -> None:
+    style = widget.style()
+    style.unpolish(widget)
+    style.polish(widget)
+    widget.update()
+
+
+def _set_object_name(widget: QWidget, name: str) -> None:
+    if widget.objectName() != name:
+        widget.setObjectName(name)
+        _repolish(widget)
+
+
+class QtQueryPage(QWidget):
+    """Read-only CAXA drawing, assembly, version, workflow, and PDF query page."""
+
+    def __init__(
+        self,
+        parent: QWidget | None = None,
+        *,
+        upload_page: Any = None,
+        service_factory=CaxaQueryService,
+    ):
+        super().__init__(parent)
+        self.setObjectName("Workspace")
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+
+        self._upload_page = upload_page
+        self._service_factory = service_factory
+        self._service: CaxaQueryService | None = None
+
+        self._query_request = 0
+        self._nav_request = 0
+        self._lower_request = 0
+        self._preview_request = 0
+        self._doc_generation = 0
+
+        self._navigation: dict[str, Any] | None = None
+        self._root_navigation: dict[str, Any] | None = None
+        self._nav_cache: dict[tuple[str, Any], tuple[dict, list[dict]]] = {}
+        self._nav_nodes: dict[str, QTreeWidgetItem] = {}
+
+        self._documents: list[dict[str, Any]] = []
+        self._document_items: dict[
+            tuple[int, int], tuple[str, QTableWidget, _SortableTableItem]
+        ] = {}
+        self._current_document: dict[str, Any] | None = None
+
+        self._doc_tables: dict[str, QTableWidget] = {}
+        self._doc_action_buttons: list[QPushButton] = []
+        self._lower_mode_buttons: dict[str, QPushButton] = {}
+        self._active_lower_mode = "preview"
+
+        self._query_busy = False
+        self._lower_busy = False
+        self._closed = False
+        self._config_expanded = False
+        self._pane_initialized = False
+        self._preconnect_started_key: tuple[str, int, str, str] | None = None
+
+        self._recent_queries: list[str] = []
+        self._history: list[str] = []
+        self._history_index = -1
+
+        self._config = config.load()
+        self._fixture_root = fixture_root()
+        self._fixture_mode = self._fixture_root is not None
+
+        self._build_ui()
+        self._refresh_config_mode(initial=True)
+        self._show_placeholder(
+            "请输入图号、图号前缀、名称片段，或直接粘贴 PDF 文件名后按回车或点击“查询”。"
+        )
+        QTimer.singleShot(0, self._set_initial_pane_split)
+
+    # ------------------------------------------------------------------
+    # UI Construction
+    # ------------------------------------------------------------------
+
+    def _build_ui(self) -> None:
+        root_layout = QVBoxLayout(self)
+        root_layout.setContentsMargins(10, 10, 10, 10)
+        root_layout.setSpacing(8)
+
+        root_layout.addWidget(self._build_search_card())
+        self.config_card = self._build_config_card()
+        root_layout.addWidget(self.config_card)
+
+        self.main_splitter = QSplitter(Qt.Orientation.Horizontal, self)
+        self.main_splitter.setChildrenCollapsible(False)
+        self.main_splitter.addWidget(self._build_nav_panel())
+        self.main_splitter.addWidget(self._build_right_splitter())
+        self.main_splitter.setStretchFactor(0, 3)
+        self.main_splitter.setStretchFactor(1, 7)
+        root_layout.addWidget(self.main_splitter, 1)
+
+        root_layout.addWidget(self._build_footer_card())
+
+    def _build_search_card(self) -> QFrame:
+        card = QFrame(self)
+        card.setObjectName("CardPanel")
+        row = QHBoxLayout(card)
+        row.setContentsMargins(10, 8, 10, 8)
+        row.setSpacing(6)
+
+        self.back_button = self._mini_button("←", width=30, parent=card)
+        self.back_button.setToolTip("后退")
+        self.back_button.setEnabled(False)
+        self.back_button.clicked.connect(
+            lambda _checked=False: self._history_back()
+        )
+        row.addWidget(self.back_button)
+
+        self.forward_button = self._mini_button("→", width=30, parent=card)
+        self.forward_button.setToolTip("前进")
+        self.forward_button.setEnabled(False)
+        self.forward_button.clicked.connect(
+            lambda _checked=False: self._history_forward()
+        )
+        row.addWidget(self.forward_button)
+
+        row.addSpacing(4)
+
+        lbl = QLabel("图号 / 名称", card)
+        lbl.setObjectName("SectionLabel")
+        row.addWidget(lbl)
+
+        self.identity_combo = QComboBox(card)
+        self.identity_combo.setEditable(True)
+        self.identity_combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        self.identity_combo.setMinimumWidth(260)
+        self.identity_combo.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed
+        )
+        if self.identity_combo.lineEdit() is not None:
+            self.identity_combo.lineEdit().setPlaceholderText(
+                "输入图号、图号前缀、名称片段，或粘贴 PDF 文件名…"
+            )
+            self.identity_combo.lineEdit().returnPressed.connect(
+                lambda: self.search()
+            )
+        self.identity_combo.activated.connect(lambda _index: self.search())
+        row.addWidget(self.identity_combo, 1)
+
+        self.clear_button = self._mini_button("×", width=28, parent=card)
+        self.clear_button.setToolTip("清空输入")
+        self.clear_button.clicked.connect(
+            lambda _checked=False: self._clear_search_input()
+        )
+        row.addWidget(self.clear_button)
+
+        self.search_button = QPushButton("查询", card)
+        self.search_button.setObjectName("PrimaryButton")
+        self.search_button.clicked.connect(lambda _checked=False: self.search())
+        row.addWidget(self.search_button)
+
+        row.addSpacing(4)
+
+        self.mode_badge = QLabel("", card)
+        self.mode_badge.setObjectName("BadgeInfo")
+        row.addWidget(self.mode_badge)
+
+        self.reuse_check = QCheckBox("复用上传页配置", card)
+        self.reuse_check.setChecked(
+            bool(self._config.get("query_reuse_upload_config", True))
+        )
+        self.reuse_check.toggled.connect(
+            lambda _checked: self._refresh_config_mode()
+        )
+        row.addWidget(self.reuse_check)
+
+        self.settings_button = QPushButton("连接配置", card)
+        self.settings_button.clicked.connect(
+            lambda _checked=False: self._toggle_settings()
+        )
+        row.addWidget(self.settings_button)
+
+        return card
+
+    def _build_config_card(self) -> QFrame:
+        card = QFrame(self)
+        card.setObjectName("CardPanel")
+        layout = QVBoxLayout(card)
+        layout.setContentsMargins(10, 8, 10, 8)
+        layout.setSpacing(6)
+
+        self.reuse_summary_label = QLabel("", card)
+        layout.addWidget(self.reuse_summary_label)
+
+        self.independent_panel = QWidget(card)
+        grid = QGridLayout(self.independent_panel)
+        grid.setContentsMargins(0, 0, 0, 0)
+        grid.setHorizontalSpacing(8)
+        grid.setVerticalSpacing(2)
+        grid.setColumnStretch(0, 2)
+        grid.setColumnStretch(1, 0)
+        grid.setColumnStretch(2, 1)
+        grid.setColumnStretch(3, 1)
+        grid.setColumnStretch(4, 0)
+
+        self.query_ip_edit = QLineEdit(
+            str(self._config.get("query_caxa_server_ip") or ""),
+            self.independent_panel,
+        )
+        self.query_port_edit = QLineEdit(
+            str(self._config.get("query_caxa_server_port") or "8900"),
+            self.independent_panel,
+        )
+        self.query_port_edit.setFixedWidth(90)
+        self.query_user_edit = QLineEdit(
+            str(self._config.get("query_caxa_user") or ""),
+            self.independent_panel,
+        )
+        self.query_password_edit = QLineEdit(
+            config.get_password(
+                {
+                    "caxa_password_enc": self._config.get(
+                        "query_caxa_password_enc", ""
+                    )
+                }
+            ),
+            self.independent_panel,
+        )
+        self.query_password_edit.setEchoMode(QLineEdit.EchoMode.Password)
+
+        for col, (title, editor) in enumerate(
+            (
+                ("独立服务器", self.query_ip_edit),
+                ("端口", self.query_port_edit),
+                ("用户名", self.query_user_edit),
+                ("密码", self.query_password_edit),
+            )
+        ):
+            grid.addWidget(QLabel(title, self.independent_panel), 0, col)
+            grid.addWidget(editor, 1, col)
+
+        self.save_query_config_button = QPushButton(
+            "保存独立查询配置", self.independent_panel
+        )
+        self.save_query_config_button.clicked.connect(
+            lambda _checked=False: self._save_independent_config()
+        )
+        grid.addWidget(
+            self.save_query_config_button,
+            1,
+            4,
+            Qt.AlignmentFlag.AlignBottom,
+        )
+
+        self._independent_widgets = [
+            self.query_ip_edit,
+            self.query_port_edit,
+            self.query_user_edit,
+            self.query_password_edit,
+            self.save_query_config_button,
+        ]
+
+        layout.addWidget(self.independent_panel)
+        return card
+
+    def _build_nav_panel(self) -> QFrame:
+        card = QFrame(self)
+        card.setObjectName("CardPanel")
+        layout = QVBoxLayout(card)
+        layout.setContentsMargins(8, 8, 8, 8)
+        layout.setSpacing(6)
+
+        header = QHBoxLayout()
+        header.setContentsMargins(0, 0, 0, 0)
+        self.nav_title_label = QLabel("装配关系（仅直接层级）", card)
+        self.nav_title_label.setObjectName("SectionLabel")
+        header.addWidget(self.nav_title_label, 1)
+
+        self.export_button = self._mini_button("打包导出…", parent=card)
+        self.export_button.setEnabled(False)
+        self.export_button.clicked.connect(
+            lambda _checked=False: self._open_export_dialog_for_current()
+        )
+        header.addWidget(self.export_button)
+        layout.addLayout(header)
+
+        self.nav_tree = QTreeWidget(card)
+        self.nav_tree.setColumnCount(2)
+        self.nav_tree.setHeaderLabels(["ProductFolder / Product / Part", "类型"])
+        self.nav_tree.setSelectionMode(
+            QAbstractItemView.SelectionMode.SingleSelection
+        )
+        self.nav_tree.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.nav_tree.setExpandsOnDoubleClick(False)
+        self.nav_tree.setContextMenuPolicy(
+            Qt.ContextMenuPolicy.CustomContextMenu
+        )
+
+        nav_header = self.nav_tree.header()
+        nav_header.setStretchLastSection(False)
+        nav_header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        nav_header.setSectionResizeMode(1, QHeaderView.ResizeMode.Fixed)
+        self.nav_tree.setColumnWidth(1, 86)
+
+        self.nav_tree.itemSelectionChanged.connect(self._on_navigation_select)
+        self.nav_tree.itemDoubleClicked.connect(
+            self._on_navigation_double_click
+        )
+        self.nav_tree.customContextMenuRequested.connect(self._show_nav_menu)
+
+        self.nav_menu = QMenu(self)
+        self._nav_action_requery = self.nav_menu.addAction(
+            "以此零件重新查询", self._requery_selected_nav_part
+        )
+        self._nav_action_export = self.nav_menu.addAction(
+            "打包导出图纸…", self._open_export_dialog_for_nav
+        )
+        self.nav_menu.addSeparator()
+        self._nav_action_copy_code = self.nav_menu.addAction(
+            "复制图号", lambda: self._copy_nav_text("code")
+        )
+        self._nav_action_copy_label = self.nav_menu.addAction(
+            "复制图号和名称", lambda: self._copy_nav_text("label")
+        )
+        self._nav_action_copy_folder = self.nav_menu.addAction(
+            "复制目录路径", lambda: self._copy_nav_text("folder")
+        )
+
+        layout.addWidget(self.nav_tree, 1)
+        return card
+
+    def _build_right_splitter(self) -> QSplitter:
+        self.right_splitter = QSplitter(Qt.Orientation.Vertical, self)
+        self.right_splitter.setChildrenCollapsible(False)
+        self.right_splitter.addWidget(self._build_documents_panel())
+        self.right_splitter.addWidget(self._build_lower_panel())
+        self.right_splitter.setStretchFactor(0, 35)
+        self.right_splitter.setStretchFactor(1, 65)
+        return self.right_splitter
+
+    def _build_documents_panel(self) -> QFrame:
+        card = QFrame(self)
+        card.setObjectName("CardPanel")
+        layout = QVBoxLayout(card)
+        layout.setContentsMargins(8, 8, 8, 8)
+
+        self.doc_tabs = QTabWidget(card)
+        self.doc_tabs.setObjectName("SubTabs")
+
+        column_specs = (
+            ("index", "序号", 50, Qt.AlignmentFlag.AlignCenter, False),
+            ("name", "名称", 240, Qt.AlignmentFlag.AlignLeft, True),
+            ("file_state", "文件状态", 76, Qt.AlignmentFlag.AlignCenter, False),
+            ("file_type", "文件类型", 72, Qt.AlignmentFlag.AlignCenter, False),
+            ("file_size", "文件大小", 84, Qt.AlignmentFlag.AlignRight, False),
+            ("redline", "红线批注", 76, Qt.AlignmentFlag.AlignLeft, False),
+            ("creation_date", "创建时间", 138, Qt.AlignmentFlag.AlignLeft, False),
+            ("creator", "创建人", 78, Qt.AlignmentFlag.AlignLeft, False),
+        )
+
+        for category, label in query_logic.DOCUMENT_TABS:
+            table = QTableWidget(0, len(column_specs), self.doc_tabs)
+            table.setHorizontalHeaderLabels([spec[1] for spec in column_specs])
+            table.setAlternatingRowColors(True)
+            table.setSelectionBehavior(
+                QAbstractItemView.SelectionBehavior.SelectRows
+            )
+            table.setSelectionMode(
+                QAbstractItemView.SelectionMode.SingleSelection
+            )
+            table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+            table.verticalHeader().setVisible(False)
+            table.setSortingEnabled(True)
+            table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+
+            header = table.horizontalHeader()
+            for col_idx, (_key, _title, width, _align, stretch) in enumerate(
+                column_specs
+            ):
+                if stretch:
+                    header.setSectionResizeMode(
+                        col_idx, QHeaderView.ResizeMode.Stretch
+                    )
+                else:
+                    header.setSectionResizeMode(
+                        col_idx, QHeaderView.ResizeMode.Interactive
+                    )
+                    table.setColumnWidth(col_idx, width)
+
+            table.itemSelectionChanged.connect(
+                lambda cat=category, tbl=table: self._on_document_selected(
+                    cat, tbl
+                )
+            )
+            table.itemClicked.connect(
+                lambda item, cat=category, tbl=table: self._on_document_clicked(
+                    cat, tbl, item
+                )
+            )
+            table.cellDoubleClicked.connect(
+                lambda row, _col, cat=category, tbl=table: self._on_document_double_click(
+                    cat, tbl, row
+                )
+            )
+            table.customContextMenuRequested.connect(
+                lambda pos, cat=category, tbl=table: self._show_document_menu(
+                    cat, tbl, pos
+                )
+            )
+
+            copy_sc = QShortcut(
+                QKeySequence.StandardKey.Copy,
+                table,
+                context=Qt.ShortcutContext.WidgetShortcut,
+            )
+            copy_sc.activated.connect(self._copy_selected_document)
+
+            self.doc_tabs.addTab(table, label)
+            self._doc_tables[category] = table
+
+        # Strictly the 4 document actions required
+        self.document_menu = QMenu(self)
+        self.document_menu.addAction(
+            "查看", lambda: self._document_action("view")
+        )
+        self.document_menu.addAction(
+            "工作版本", lambda: self._document_action("versions")
+        )
+        self.document_menu.addAction(
+            "流程", lambda: self._document_action("workflows")
+        )
+        self.document_menu.addAction("复制图纸", self._copy_selected_document)
+
+        layout.addWidget(self.doc_tabs)
+        return card
+
+    def _build_lower_panel(self) -> QFrame:
+        card = QFrame(self)
+        card.setObjectName("CardPanel")
+        layout = QVBoxLayout(card)
+        layout.setContentsMargins(8, 8, 8, 8)
+        layout.setSpacing(6)
+
+        header = QHBoxLayout()
+        header.setContentsMargins(0, 0, 0, 0)
+        header.setSpacing(4)
+
+        self.lower_title_label = QLabel("预览", card)
+        self.lower_title_label.setObjectName("SectionLabel")
+        header.addWidget(self.lower_title_label, 1)
+
+        self._part_props_button = self._mini_button("零件属性", parent=card)
+        self._part_props_button.setEnabled(False)
+        self._part_props_button.clicked.connect(
+            lambda _checked=False: self._show_selected_part_properties_action()
+        )
+        header.addWidget(self._part_props_button)
+        self._lower_mode_buttons["props"] = self._part_props_button
+
+        for mode_key, text, handler in (
+            ("preview", "预览", self._preview_current_document),
+            ("versions", "工作版本", lambda: self._document_action("versions")),
+            ("workflows", "流程", lambda: self._document_action("workflows")),
+            ("view", "外部查看", lambda: self._document_action("view")),
+            ("copy", "复制图纸", self._copy_selected_document),
+        ):
+            btn = self._mini_button(text, parent=card)
+            btn.setEnabled(False)
+            btn.clicked.connect(lambda _checked=False, fn=handler: fn())
+            header.addWidget(btn)
+            self._doc_action_buttons.append(btn)
+            if mode_key in ("preview", "versions", "workflows"):
+                self._lower_mode_buttons[mode_key] = btn
+
+        layout.addLayout(header)
+
+        self.lower_stack = QStackedWidget(card)
+
+        # Page 0: placeholder
+        self.placeholder_label = QLabel("", self.lower_stack)
+        self.placeholder_label.setObjectName("MutedLabel")
+        self.placeholder_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.placeholder_label.setWordWrap(True)
+        self.placeholder_label.setContentsMargins(16, 16, 16, 16)
+        self.lower_stack.addWidget(self.placeholder_label)
+
+        # Page 1: properties table
+        self.props_table = self._build_props_table(self.lower_stack)
+        self.lower_stack.addWidget(self.props_table)
+
+        # Page 2: versions table
+        self.versions_table = self._build_versions_table(self.lower_stack)
+        self.lower_stack.addWidget(self.versions_table)
+
+        # Page 3: workflows table
+        self.workflows_table = self._build_workflows_table(self.lower_stack)
+        self.lower_stack.addWidget(self.workflows_table)
+
+        # Page 4: PDF preview widget
+        self.preview_widget = QtPdfPreviewWidget(self.lower_stack)
+        self.preview_widget.pageRequested.connect(
+            self._on_preview_page_requested
+        )
+        self.lower_stack.addWidget(self.preview_widget)
+
+        layout.addWidget(self.lower_stack, 1)
+        return card
+
+    def _build_props_table(self, parent: QWidget) -> QTableWidget:
+        table = QTableWidget(0, 2, parent)
+        table.setHorizontalHeaderLabels(["属性", "值"])
+        table.setAlternatingRowColors(True)
+        table.setSelectionBehavior(
+            QAbstractItemView.SelectionBehavior.SelectRows
+        )
+        table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        table.verticalHeader().setVisible(False)
+        table.setSortingEnabled(True)
+        table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+
+        header = table.horizontalHeader()
+        header.setSectionResizeMode(0, QHeaderView.ResizeMode.Interactive)
+        table.setColumnWidth(0, 140)
+        header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+
+        self._props_menu = QMenu(table)
+        self._props_menu.addAction(
+            "复制属性值", lambda: self._copy_prop_row("value")
+        )
+        self._props_menu.addAction(
+            "复制属性与值", lambda: self._copy_prop_row("pair")
+        )
+        table.customContextMenuRequested.connect(self._show_props_menu)
+
+        copy_sc = QShortcut(
+            QKeySequence.StandardKey.Copy,
+            table,
+            context=Qt.ShortcutContext.WidgetShortcut,
+        )
+        copy_sc.activated.connect(lambda: self._copy_prop_row("value"))
+        return table
+
+    def _build_versions_table(self, parent: QWidget) -> QTableWidget:
+        specs = (
+            ("序号", 50, False),
+            ("版本/版次号", 90, False),
+            ("创建人", 84, False),
+            ("创建时间", 136, False),
+            ("描述", 200, True),
+            ("文件大小", 84, False),
+            ("基线", 76, False),
+        )
+        table = QTableWidget(0, len(specs), parent)
+        table.setHorizontalHeaderLabels([s[0] for s in specs])
+        table.setAlternatingRowColors(True)
+        table.setSelectionBehavior(
+            QAbstractItemView.SelectionBehavior.SelectRows
+        )
+        table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        table.verticalHeader().setVisible(False)
+        table.setSortingEnabled(True)
+        table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+
+        header = table.horizontalHeader()
+        for col, (_title, width, stretch) in enumerate(specs):
+            if stretch:
+                header.setSectionResizeMode(col, QHeaderView.ResizeMode.Stretch)
+            else:
+                header.setSectionResizeMode(
+                    col, QHeaderView.ResizeMode.Interactive
+                )
+                table.setColumnWidth(col, width)
+
+        table.cellDoubleClicked.connect(
+            lambda row, _col: self._open_version_row(row)
+        )
+        table.customContextMenuRequested.connect(self._show_versions_menu)
+
+        self._versions_menu = QMenu(table)
+        self._ver_action_view = self._versions_menu.addAction(
+            "查看此版本", self._open_selected_version
+        )
+        self._ver_action_copy = self._versions_menu.addAction(
+            "复制此版本文件", self._copy_selected_version
+        )
+        self._ver_action_preview = self._versions_menu.addAction(
+            "预览此版本", self._preview_selected_version
+        )
+        self._versions_document: dict[str, Any] | None = None
+        return table
+
+    def _build_workflows_table(self, parent: QWidget) -> QTableWidget:
+        specs = (
+            ("序号", 50, False),
+            ("名称", 160, True),
+            ("描述", 200, True),
+            ("状态", 88, False),
+            ("创建人", 84, False),
+            ("创建时间", 136, False),
+            ("模板", 90, False),
+        )
+        table = QTableWidget(0, len(specs), parent)
+        table.setHorizontalHeaderLabels([s[0] for s in specs])
+        table.setAlternatingRowColors(True)
+        table.setSelectionBehavior(
+            QAbstractItemView.SelectionBehavior.SelectRows
+        )
+        table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        table.verticalHeader().setVisible(False)
+        table.setSortingEnabled(True)
+
+        header = table.horizontalHeader()
+        for col, (_title, width, stretch) in enumerate(specs):
+            if stretch:
+                header.setSectionResizeMode(col, QHeaderView.ResizeMode.Stretch)
+            else:
+                header.setSectionResizeMode(
+                    col, QHeaderView.ResizeMode.Interactive
+                )
+                table.setColumnWidth(col, width)
+        return table
+
+    def _build_footer_card(self) -> QFrame:
+        card = QFrame(self)
+        card.setObjectName("CardPanel")
+        row = QHBoxLayout(card)
+        row.setContentsMargins(10, 6, 10, 6)
+        row.setSpacing(10)
+
+        initial_status = (
+            "离线夹具模式：只读取 %s。" % self._fixture_root
+            if self._fixture_mode
+            else "只读查询：不会上传、创建或修改 CAXA 对象。"
+        )
+        self.status_label = QLabel(initial_status, card)
+        row.addWidget(self.status_label, 1)
+
+        self.progress_bar = QProgressBar(card)
+        self.progress_bar.setFixedWidth(140)
+        self.progress_bar.setTextVisible(False)
+        self.progress_bar.setRange(0, 100)
+        self.progress_bar.hide()
+        row.addWidget(self.progress_bar)
+
+        return card
+
+    def _mini_button(
+        self,
+        text: str,
+        *,
+        width: int | None = None,
+        parent: QWidget | None = None,
+    ) -> QPushButton:
+        btn = QPushButton(text, parent or self)
+        btn.setProperty("mini", "true")
+        if width is not None:
+            btn.setFixedWidth(width)
+        return btn
+
+    def _set_initial_pane_split(self) -> None:
+        if self._pane_initialized:
+            return
+        total_w = self.main_splitter.width()
+        total_h = self.right_splitter.height()
+        if total_w < 300 or total_h < 240:
+            return
+        left_target = max(310, min(430, int(total_w * 0.30)))
+        self.main_splitter.setSizes([left_target, max(300, total_w - left_target)])
+        lower_minimum = 280
+        right_target = max(
+            150, min(total_h - lower_minimum, int(total_h * 0.35))
+        )
+        self.right_splitter.setSizes(
+            [right_target, max(lower_minimum, total_h - right_target)]
+        )
+        self._pane_initialized = True
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        if not self._pane_initialized:
+            self._set_initial_pane_split()
+
+    # ------------------------------------------------------------------
+    # Connection Configuration & Lifecycle
+    # ------------------------------------------------------------------
+
+    def _read_upload_connection_settings(self) -> dict[str, Any]:
+        if self._upload_page is None:
+            raise QueryServiceError("未关联上传页，无法读取连接配置")
+        getter = getattr(self._upload_page, "current_connection_settings", None)
+        if not callable(getter):
+            raise QueryServiceError("上传页未提供 current_connection_settings()")
+        raw = getter() or {}
+        server_ip = str(
+            raw.get("server_ip")
+            or raw.get("caxa_server_ip")
+            or raw.get("ip")
+            or ""
+        ).strip()
+        port_raw = (
+            raw.get("server_port")
+            or raw.get("caxa_server_port")
+            or raw.get("port")
+            or ""
+        )
+        user = str(
+            raw.get("user")
+            or raw.get("caxa_user")
+            or raw.get("username")
+            or ""
+        ).strip()
+        password = str(raw.get("password") or "")
+        return {
+            "server_ip": server_ip,
+            "server_port": port_raw,
+            "user": user,
+            "password": password,
+        }
+
+    def _toggle_settings(self) -> None:
+        if self._fixture_mode:
+            return
+        self._config_expanded = not self._config_expanded
+        if self._config_expanded:
+            self.config_card.show()
+            self.settings_button.setText("收起连接配置")
+            self._refresh_config_mode()
+        else:
+            self.config_card.hide()
+            self.settings_button.setText("连接配置")
+
+    def _refresh_config_mode(self, *, initial: bool = False) -> None:
+        if self._fixture_mode:
+            self._config_expanded = False
+            self.config_card.hide()
+            self.settings_button.setText("离线夹具")
+            self.settings_button.setEnabled(False)
+            self.reuse_check.setText("离线夹具模式")
+            self.reuse_check.setEnabled(False)
+            self.mode_badge.setText("离线夹具模式")
+            _set_object_name(self.mode_badge, "BadgeFixture")
+            self.reuse_summary_label.setText(
+                "离线夹具：%s" % self._fixture_root
+            )
+            self.reuse_summary_label.show()
+            self.independent_panel.hide()
+            self._set_query_controls()
+            return
+
+        reuse = self.reuse_check.isChecked()
+        if reuse:
+            try:
+                up = self._read_upload_connection_settings()
+                summary = "%s:%s / %s" % (
+                    up["server_ip"] or "未填写服务器",
+                    str(up["server_port"] or "8900"),
+                    up["user"] or "未填写用户名",
+                )
+            except Exception:
+                summary = "使用上传页 CAXA 配置"
+            self.reuse_summary_label.setText("当前共用上传页连接：" + summary)
+            self.reuse_summary_label.show()
+            self.independent_panel.hide()
+            self.mode_badge.setText("共用上传页")
+            _set_object_name(self.mode_badge, "BadgeInfo")
+            if initial:
+                self._config_expanded = False
+                self.config_card.hide()
+                self.settings_button.setText("连接配置")
+            else:
+                self.settings_button.setText(
+                    "收起连接配置" if self._config_expanded else "连接配置"
+                )
+        else:
+            self._config_expanded = True
+            self.config_card.show()
+            self.settings_button.setText("收起连接配置")
+            self.mode_badge.setText("独立查询配置")
+            _set_object_name(self.mode_badge, "BadgeWarn")
+            self.reuse_summary_label.hide()
+            self.independent_panel.show()
+
+        self._set_query_controls()
+
+    def _settings(self) -> dict[str, Any]:
+        if self._fixture_mode:
+            return fixture_settings()
+        if self.reuse_check.isChecked():
+            raw = self._read_upload_connection_settings()
+            server_ip = raw["server_ip"]
+            server_port = raw["server_port"]
+            user = raw["user"]
+            password = raw["password"]
+        else:
+            server_ip = self.query_ip_edit.text().strip()
+            server_port = self.query_port_edit.text().strip()
+            user = self.query_user_edit.text().strip()
+            password = self.query_password_edit.text()
+
+        try:
+            port = int(server_port or 0)
+        except (TypeError, ValueError) as exc:
+            raise QueryServiceError("CAXA 端口必须是数字") from exc
+        if not server_ip or port <= 0 or not user:
+            raise QueryServiceError("请填写完整的 CAXA 服务器、端口和用户名")
+        return {
+            "server_ip": server_ip,
+            "server_port": port,
+            "user": user,
+            "password": password,
+        }
+
+    def _save_independent_config(self) -> None:
+        try:
+            updates = {
+                "query_reuse_upload_config": False,
+                "query_caxa_server_ip": self.query_ip_edit.text().strip(),
+                "query_caxa_server_port": self.query_port_edit.text().strip(),
+                "query_caxa_user": self.query_user_edit.text().strip(),
+                "query_caxa_password_enc": config._protect(
+                    self.query_password_edit.text()
+                ),
+            }
+            cfg = config.load()
+            cfg.update(updates)
+            config.save(cfg)
+            self._config = cfg
+            self.status_label.setText("独立查询配置已保存；上传页配置未被修改。")
+        except Exception as exc:
+            QMessageBox.critical(
+                self,
+                "保存查询配置失败",
+                "%s: %s" % (type(exc).__name__, exc),
+            )
+
+    def _service_instance(self) -> CaxaQueryService:
+        if self._closed:
+            raise QueryServiceError("图纸查询窗口已关闭")
+        if self._service is None:
+            self._service = self._service_factory()
+        return self._service
+
+    def on_tab_selected(self) -> None:
+        if self._closed:
+            return
+        QTimer.singleShot(0, self._set_initial_pane_split)
+        self._refresh_config_mode()
+        try:
+            settings = self._settings()
+        except QueryServiceError:
+            return
+        key = (
+            str(settings["server_ip"]),
+            int(settings["server_port"]),
+            str(settings["user"]),
+            str(settings["password"]),
+        )
+        if key == self._preconnect_started_key:
+            return
+        self._preconnect_started_key = key
+
+        def _preconnect():
+            self._service_instance().connect(settings)
+            return key
+
+        run_in_daemon(
+            _preconnect,
+            on_result=self._on_preconnect_done,
+            on_error=lambda _exc, k=key: self._on_preconnect_error(k),
+            parent=self,
+            name="caxa-qt-preconnect",
+        )
+
+    def _on_preconnect_done(self, _key) -> None:
+        if self._closed:
+            return
+        if self._navigation is None:
+            self.status_label.setText("已预连接 CAXA，可开始只读查询。")
+
+    def _on_preconnect_error(self, key) -> None:
+        if self._closed:
+            return
+        if self._preconnect_started_key == key:
+            self._preconnect_started_key = None
+
+    def shutdown(self) -> None:
+        self._closed = True
+        try:
+            self.preview_widget.clear_preview()
+        except Exception:
+            pass
+        service = self._service
+        self._service = None
+        if service is not None:
+            closer = threading.Thread(
+                target=service.close,
+                name="caxa-qt-query-shutdown",
+                daemon=True,
+            )
+            closer.start()
+            closer.join(timeout=0.2)
+
+    # ------------------------------------------------------------------
+    # Search & History
+    # ------------------------------------------------------------------
+
+    def _clear_search_input(self) -> None:
+        self.identity_combo.setEditText("")
+        self.identity_combo.setFocus()
+
+    def _record_recent_query(self, identity: str) -> None:
+        text = str(identity or "").strip()
+        if not text:
+            return
+        updated = [text] + [
+            q for q in self._recent_queries if q.casefold() != text.casefold()
+        ]
+        self._recent_queries = updated[:20]
+        current_text = self.identity_combo.currentText()
+        self.identity_combo.blockSignals(True)
+        try:
+            self.identity_combo.clear()
+            self.identity_combo.addItems(self._recent_queries)
+            self.identity_combo.setEditText(current_text)
+        finally:
+            self.identity_combo.blockSignals(False)
+
+    def _push_history(self, identity: str) -> None:
+        text = str(identity or "").strip()
+        if not text:
+            return
+        if 0 <= self._history_index < len(self._history):
+            if self._history[self._history_index].casefold() == text.casefold():
+                self._update_history_buttons()
+                return
+            self._history = self._history[: self._history_index + 1]
+        self._history.append(text)
+        if len(self._history) > 50:
+            self._history = self._history[-50:]
+        self._history_index = len(self._history) - 1
+        self._update_history_buttons()
+
+    def _update_history_buttons(self) -> None:
+        can_back = (not self._query_busy) and self._history_index > 0
+        can_forward = (not self._query_busy) and (
+            0 <= self._history_index < len(self._history) - 1
+        )
+        self.back_button.setEnabled(can_back)
+        self.forward_button.setEnabled(can_forward)
+
+    def _history_back(self) -> None:
+        if self._query_busy or self._history_index <= 0:
+            return
+        target_index = self._history_index - 1
+        target = self._history[target_index]
+        self.identity_combo.setEditText(target)
+        self._start_search(
+            target, push_history=False, pending_history_index=target_index
+        )
+
+    def _history_forward(self) -> None:
+        if self._query_busy or not (
+            0 <= self._history_index < len(self._history) - 1
+        ):
+            return
+        target_index = self._history_index + 1
+        target = self._history[target_index]
+        self.identity_combo.setEditText(target)
+        self._start_search(
+            target, push_history=False, pending_history_index=target_index
+        )
+
+    def search(
+        self,
+        query_text: str | None = None,
+        *,
+        push_history: bool = True,
+    ) -> bool:
+        if isinstance(query_text, str):
+            self.identity_combo.setEditText(query_text)
+        return self._start_search(
+            self.identity_combo.currentText(),
+            push_history=push_history,
+            pending_history_index=None,
+        )
+
+    def _start_search(
+        self,
+        raw_text: str,
+        *,
+        push_history: bool = True,
+        pending_history_index: int | None = None,
+    ) -> bool:
+        self._refresh_config_mode()
+        query_text = str(raw_text or "").strip()
+        if not query_text:
+            QMessageBox.warning(
+                self, "图纸查询", "请输入图号、图纸文件名或名称片段。"
+            )
+            return False
+        try:
+            settings = self._settings()
+        except QueryServiceError as exc:
+            QMessageBox.warning(self, "图纸查询", str(exc))
+            return False
+
+        self._query_request += 1
+        self._nav_request += 1
+        self._lower_request += 1
+        self._preview_request = self._lower_request
+        request_id = self._query_request
+
+        self._set_query_busy(True)
+        self.status_label.setText(
+            (
+                "正在读取离线夹具并查询 %s…"
+                if self._fixture_mode
+                else "正在连接 CAXA 并查询 %s…"
+            )
+            % query_text
+        )
+        self._show_placeholder("正在匹配图号或文件名…")
+
+        def _worker():
+            service = self._service_instance()
+            service.connect(settings)
+            result = service.search_parts(query_text)
+            matches = result["matches"]
+            identities = {row["identity"] for row in matches}
+            if not matches:
+                raise QueryServiceError("未找到匹配的零件")
+            parsed = result["query"]
+            if parsed.get("has_display_name") and parsed.get("code"):
+                exact_matches = [
+                    row for row in matches if row["identity"] == parsed["code"]
+                ]
+                if len(exact_matches) == 1:
+                    matches = exact_matches
+            if len(identities) == 1 and len(matches) > 1:
+                raise QueryServiceError(
+                    "图号 %s 对应多个 Part，请先人工清理重复零件"
+                    % next(iter(identities))
+                )
+            if len(matches) > 1:
+                return ("choices", matches)
+            identity = matches[0]["identity"]
+            navigation = service.navigate(identity)
+            documents = service.documents(navigation["part"]["object_id"])
+            return ("done", identity, navigation, documents)
+
+        run_in_daemon(
+            _worker,
+            on_result=lambda res, rid=request_id, qt=query_text, ph=push_history, phi=pending_history_index: self._on_search_worker_result(
+                rid, qt, res, ph, phi
+            ),
+            on_error=lambda exc, rid=request_id, qt=query_text: self._on_search_error(
+                rid, qt, exc
+            ),
+            parent=self,
+            name="caxa-qt-search",
+        )
+        return True
+
+    def _on_search_worker_result(
+        self,
+        request_id: int,
+        query_text: str,
+        outcome: tuple,
+        push_history: bool,
+        pending_history_index: int | None,
+    ) -> None:
+        if self._closed or request_id != self._query_request:
+            return
+        kind = outcome[0]
+        if kind == "choices":
+            matches = outcome[1]
+            self._set_query_busy(False)
+            dlg = PartSearchChoiceDialog(self, query_text, matches)
+            if (
+                dlg.exec() != QDialog.DialogCode.Accepted
+                or not dlg.selected_identity
+            ):
+                self.status_label.setText(
+                    "查询匹配到 %d 个零件，已取消选择。" % len(matches)
+                )
+                self._show_placeholder("已取消零件选择。")
+                return
+            selected = dlg.selected_identity
+            self._set_query_busy(True)
+            self.status_label.setText("正在加载 %s…" % selected)
+            self._show_placeholder("正在加载所选零件的装配关系和文档…")
+
+            def _load_selected():
+                service = self._service_instance()
+                navigation = service.navigate(selected)
+                documents = service.documents(navigation["part"]["object_id"])
+                return (selected, navigation, documents)
+
+            run_in_daemon(
+                _load_selected,
+                on_result=lambda res, rid=request_id, ph=push_history, phi=pending_history_index: self._on_search_done(
+                    rid, res[0], res[1], res[2], ph, phi
+                ),
+                on_error=lambda exc, rid=request_id, sel=selected: self._on_search_error(
+                    rid, sel, exc
+                ),
+                parent=self,
+                name="caxa-qt-search-load",
+            )
+            return
+
+        _tag, identity, navigation, documents = outcome
+        self._on_search_done(
+            request_id,
+            identity,
+            navigation,
+            documents,
+            push_history,
+            pending_history_index,
+        )
+
+    def _on_search_error(
+        self, request_id: int, identity: str, exc: Exception
+    ) -> None:
+        if self._closed or request_id != self._query_request:
+            return
+        self._set_query_busy(False)
+        self._set_lower_busy(False)
+        self.status_label.setText("查询失败：%s" % exc)
+        self._show_placeholder("查询失败。")
+        QMessageBox.critical(self, "图纸查询失败", "%s\n\n%s" % (identity, exc))
+
+    def _on_search_done(
+        self,
+        request_id: int,
+        identity: str,
+        navigation: dict[str, Any],
+        documents: list[dict[str, Any]],
+        push_history: bool,
+        pending_history_index: int | None = None,
+    ) -> None:
+        if self._closed or request_id != self._query_request:
+            return
+        self._nav_cache.clear()
+        self._cache_part_result(navigation, documents)
+        self._root_navigation = navigation
+        self._navigation = navigation
+        self._documents = documents
+        self._current_document = None
+
+        self._set_query_busy(False)
+        self._set_lower_busy(False)
+        self._fill_navigation(navigation)
+        self._fill_documents(documents)
+        self._set_initial_pane_split()
+
+        part = navigation["part"]
+        resolved_code = str(part.get("identity") or identity).strip()
+        self._record_recent_query(resolved_code)
+        if push_history:
+            self._push_history(resolved_code)
+        elif (
+            pending_history_index is not None
+            and 0 <= pending_history_index < len(self._history)
+        ):
+            self._history_index = pending_history_index
+        self._update_history_buttons()
+        self._update_doc_action_buttons()
+
+        warnings = navigation.get("warnings") or []
+        self.status_label.setText(
+            "查询完成：%s %s；%d 个文档，%d 个直接子项。%s"
+            % (
+                resolved_code,
+                part.get("name") or "",
+                len(documents),
+                len(navigation.get("children") or []),
+                (" " + "；".join(warnings)) if warnings else "",
+            )
+        )
+
+        first_document = documents[0] if documents else None
+        if first_document is not None:
+            self._select_document_in_table(first_document)
+            self._preview_document(first_document)
+        else:
+            self._show_part_properties(navigation)
+
+        self._start_document_sizes_if_needed(documents)
+
+    # ------------------------------------------------------------------
+    # Navigation Tree & Caching
+    # ------------------------------------------------------------------
+
+    def _cache_part_result(
+        self, navigation: dict[str, Any], documents: list[dict[str, Any]]
+    ) -> None:
+        part = navigation.get("part") or {}
+        part_id = int(part.get("object_id") or 0)
+        identity = str(part.get("identity") or "").strip().casefold()
+        entry = (navigation, documents)
+        if part_id > 0:
+            self._nav_cache[("id", part_id)] = entry
+        if identity:
+            self._nav_cache[("code", identity)] = entry
+
+    def _lookup_cached_part(
+        self, part_id: int, identity: str
+    ) -> tuple[dict[str, Any], list[dict[str, Any]]] | None:
+        if part_id > 0 and ("id", part_id) in self._nav_cache:
+            return self._nav_cache[("id", part_id)]
+        code_key = str(identity or "").strip().casefold()
+        if code_key and ("code", code_key) in self._nav_cache:
+            return self._nav_cache[("code", code_key)]
+        return None
+
+    def _fill_navigation(self, navigation: dict[str, Any]) -> None:
+        self.nav_tree.blockSignals(True)
+        try:
+            self.nav_tree.clear()
+            self._nav_nodes.clear()
+
+            kind_labels = {
+                "folder": "目录",
+                "product": "产品",
+                "parent": "归属上级",
+                "part": "原件",
+                "child_own": "归属子项",
+                "child_borrow": "借用子项",
+            }
+            color_map = {
+                "folder": "#53697d",
+                "product": "#125c78",
+                "part": "#005775",
+                "parent": "#4d6072",
+                "child_own": "#1d6f42",
+                "child_borrow": "#9a5b13",
+            }
+
+            rows = query_logic.build_navigation_rows(navigation)
+            center_item: QTreeWidgetItem | None = None
+
+            for row in rows:
+                kind = row["kind"]
+                item = QTreeWidgetItem(
+                    [row["text"], kind_labels.get(kind, "")]
+                )
+                item.setData(0, Qt.ItemDataRole.UserRole, row)
+                item.setToolTip(0, row["text"])
+                item.setTextAlignment(1, Qt.AlignmentFlag.AlignCenter)
+
+                fg_hex = color_map.get(kind)
+                if fg_hex:
+                    brush = QBrush(QColor(fg_hex))
+                    item.setForeground(0, brush)
+                    item.setForeground(1, brush)
+                if kind in ("product", "part"):
+                    bold_font = QFont(self.nav_tree.font())
+                    bold_font.setBold(True)
+                    item.setFont(0, bold_font)
+                    item.setFont(1, bold_font)
+                if kind == "part":
+                    bg_brush = QBrush(QColor("#eaf5fa"))
+                    item.setBackground(0, bg_brush)
+                    item.setBackground(1, bg_brush)
+
+                parent_iid = row["parent"]
+                if parent_iid and parent_iid in self._nav_nodes:
+                    self._nav_nodes[parent_iid].addChild(item)
+                else:
+                    self.nav_tree.addTopLevelItem(item)
+
+                item.setExpanded(True)
+                self._nav_nodes[row["iid"]] = item
+                if kind == "part" and center_item is None:
+                    center_item = item
+
+            if center_item is not None:
+                self.nav_tree.scrollToItem(center_item)
+        finally:
+            self.nav_tree.blockSignals(False)
+
+        children = navigation.get("children") or []
+        own_count = sum(not bool(c.get("reference")) for c in children)
+        borrow_count = len(children) - own_count
+        parent_count = len(navigation.get("own_parents") or [])
+        self.nav_title_label.setText(
+            "装配关系 · 上级 %d · 直接子项 %d（归属 %d / 借用 %d）"
+            % (parent_count, len(children), own_count, borrow_count)
+        )
+
+    def _selected_nav_row(self) -> dict[str, Any] | None:
+        item = self.nav_tree.currentItem()
+        if item is None:
+            selected = self.nav_tree.selectedItems()
+            item = selected[0] if selected else None
+        if item is None:
+            return None
+        row = item.data(0, Qt.ItemDataRole.UserRole)
+        return row if isinstance(row, dict) else None
+
+    def _on_navigation_select(self) -> None:
+        row = self._selected_nav_row()
+        if row is None:
+            return
+        kind = row.get("kind")
+        data = row.get("data") or {}
+        if kind == "folder":
+            self._lower_request += 1
+            self._preview_request = self._lower_request
+            self._set_lower_busy(False)
+            self._update_doc_action_buttons()
+            self._show_property_table(
+                "目录属性 · " + str(data.get("path") or ""),
+                [
+                    ("类型", "ProductFolder"),
+                    ("路径", data.get("path") or ""),
+                ],
+            )
+            return
+        if kind == "product":
+            self._lower_request += 1
+            self._preview_request = self._lower_request
+            self._set_lower_busy(False)
+            self._update_doc_action_buttons()
+            self._show_property_table(
+                "产品属性 · %s %s"
+                % (
+                    data.get("product_identity") or "",
+                    data.get("product_name") or "",
+                ),
+                [
+                    ("产品代号", data.get("product_identity") or ""),
+                    ("产品名称", data.get("product_name") or ""),
+                    ("Product ID", data.get("product_id") or ""),
+                    (
+                        "ProductFolder",
+                        " / ".join(data.get("folder_paths") or []),
+                    ),
+                ],
+            )
+            return
+
+        part_id = 0
+        identity = ""
+        if kind == "part":
+            part_id = int(data.get("object_id") or 0)
+            identity = str(data.get("identity") or "").strip()
+        elif kind == "parent":
+            part_id = int(data.get("parent_id") or 0)
+            identity = str(data.get("parent_identity") or "").strip()
+        elif kind in ("child_own", "child_borrow"):
+            part_id = int(data.get("child_id") or 0)
+            identity = str(data.get("child_identity") or "").strip()
+        if not identity:
+            return
+
+        self._lower_request += 1
+        self._preview_request = self._lower_request
+        self._current_document = None
+
+        cached = self._lookup_cached_part(part_id, identity)
+        if cached is not None:
+            cached_nav, cached_docs = cached
+            already_same = (
+                self._navigation is not None
+                and int(self._navigation["part"].get("object_id") or 0)
+                == int(cached_nav["part"].get("object_id") or 0)
+            )
+            self._navigation = cached_nav
+            if not already_same:
+                self._documents = cached_docs
+                self._fill_documents(cached_docs)
+            self._set_lower_busy(False)
+            self._show_part_properties(cached_nav)
+            self._update_doc_action_buttons()
+            self.status_label.setText(
+                "已选择 %s %s：%d 个文档，%d 个直接子项。"
+                % (
+                    cached_nav["part"].get("identity") or identity,
+                    cached_nav["part"].get("name") or "",
+                    len(cached_docs),
+                    len(cached_nav.get("children") or []),
+                )
+            )
+            if not already_same:
+                self._start_document_sizes_if_needed(cached_docs)
+            return
+
+        self._nav_request += 1
+        request_id = self._nav_request
+        self._set_lower_busy(True)
+        self._update_doc_action_buttons()
+        self.status_label.setText("正在读取 %s 的零件属性与文档…" % identity)
+        self._show_placeholder("正在读取所选零件属性与文档…")
+
+        def _worker():
+            service = self._service_instance()
+            nav = service.navigate(identity)
+            docs = service.documents(nav["part"]["object_id"])
+            return (nav, docs)
+
+        run_in_daemon(
+            _worker,
+            on_result=lambda res, rid=request_id, ident=identity: self._on_nav_part_done(
+                rid, ident, res[0], res[1]
+            ),
+            on_error=lambda exc, rid=request_id, ident=identity: self._on_nav_part_error(
+                rid, ident, exc
+            ),
+            parent=self,
+            name="caxa-qt-nav-part",
+        )
+
+    def _on_nav_part_done(
+        self,
+        request_id: int,
+        identity: str,
+        navigation: dict[str, Any],
+        documents: list[dict[str, Any]],
+    ) -> None:
+        if self._closed or request_id != self._nav_request:
+            return
+        self._set_lower_busy(False)
+        self._cache_part_result(navigation, documents)
+        self._navigation = navigation
+        self._documents = documents
+        self._fill_documents(documents)
+        self._show_part_properties(navigation)
+        self._update_doc_action_buttons()
+        self.status_label.setText(
+            "已选择 %s %s：%d 个文档，%d 个直接子项。"
+            % (
+                navigation["part"].get("identity") or identity,
+                navigation["part"].get("name") or "",
+                len(documents),
+                len(navigation.get("children") or []),
+            )
+        )
+        self._start_document_sizes_if_needed(documents)
+
+    def _on_nav_part_error(
+        self, request_id: int, identity: str, exc: Exception
+    ) -> None:
+        if self._closed or request_id != self._nav_request:
+            return
+        self._set_lower_busy(False)
+        self._show_placeholder("读取所选零件属性失败：%s" % exc)
+        self.status_label.setText("读取所选零件失败：%s" % identity)
+
+    def _on_navigation_double_click(
+        self, item: QTreeWidgetItem, _column: int
+    ) -> None:
+        row = item.data(0, Qt.ItemDataRole.UserRole)
+        if not isinstance(row, dict):
+            return
+        identity = self._nav_row_part_identity(row)
+        if identity and row.get("kind") in (
+            "parent",
+            "child_own",
+            "child_borrow",
+        ):
+            self.identity_combo.setEditText(identity)
+            self._start_search(identity, push_history=True)
+
+    def _nav_row_part_identity(self, row: dict[str, Any]) -> str:
+        kind = row.get("kind")
+        data = row.get("data") or {}
+        if kind == "part":
+            return str(data.get("identity") or "").strip()
+        if kind == "parent":
+            return str(data.get("parent_identity") or "").strip()
+        if kind in ("child_own", "child_borrow"):
+            return str(data.get("child_identity") or "").strip()
+        if kind == "product":
+            return str(data.get("product_identity") or "").strip()
+        return ""
+
+    def _nav_row_part_name(self, row: dict[str, Any]) -> str:
+        kind = row.get("kind")
+        data = row.get("data") or {}
+        if kind == "part":
+            return str(data.get("name") or "").strip()
+        if kind == "parent":
+            return str(data.get("parent_name") or "").strip()
+        if kind in ("child_own", "child_borrow"):
+            return str(data.get("child_name") or "").strip()
+        if kind == "product":
+            return str(data.get("product_name") or "").strip()
+        return ""
+
+    def _show_nav_menu(self, pos) -> None:
+        item = self.nav_tree.itemAt(pos)
+        if item is not None:
+            self.nav_tree.setCurrentItem(item)
+        row = self._selected_nav_row()
+        if not row:
+            return
+        kind = row.get("kind")
+        is_part = kind in ("part", "parent", "child_own", "child_borrow")
+        is_folder = kind == "folder"
+        has_code = bool(self._nav_row_part_identity(row))
+
+        self._nav_action_requery.setEnabled(
+            is_part and kind != "part" and has_code
+        )
+        self._nav_action_export.setEnabled(is_part and has_code)
+        self._nav_action_copy_code.setEnabled(has_code)
+        self._nav_action_copy_label.setEnabled(has_code)
+        self._nav_action_copy_folder.setEnabled(is_folder)
+
+        self.nav_menu.exec(self.nav_tree.viewport().mapToGlobal(pos))
+
+    def _requery_selected_nav_part(self) -> None:
+        row = self._selected_nav_row()
+        if not row:
+            return
+        identity = self._nav_row_part_identity(row)
+        if not identity:
+            return
+        self.identity_combo.setEditText(identity)
+        self._start_search(identity, push_history=True)
+
+    def _copy_nav_text(self, mode: str) -> None:
+        row = self._selected_nav_row()
+        if not row:
+            return
+        if mode == "folder":
+            text = str((row.get("data") or {}).get("path") or "").strip()
+        elif mode == "code":
+            text = self._nav_row_part_identity(row)
+        else:
+            code = self._nav_row_part_identity(row)
+            name = self._nav_row_part_name(row)
+            text = " ".join(part for part in (code, name) if part)
+        if not text:
+            return
+        self._copy_text_to_clipboard(text)
+        self.status_label.setText("已复制：%s" % text)
+
+    def _copy_text_to_clipboard(self, text: str) -> None:
+        clipboard = QApplication.clipboard()
+        if clipboard is not None:
+            clipboard.setText(str(text))
+
+    # ------------------------------------------------------------------
+    # Documents Table & Background Size Fill
+    # ------------------------------------------------------------------
+
+    def _document_state_color(self, state_text: str) -> str:
+        text = str(state_text or "").strip()
+        if "发布" in text:
+            return "#1d6f42"
+        if "设计" in text:
+            return "#0b5ea8"
+        if any(token in text for token in ("审", "校", "签", "批")):
+            return "#9a5b13"
+        return ""
+
+    def _fill_documents(self, documents: list[dict[str, Any]]) -> None:
+        self._doc_generation += 1
+        self._document_items.clear()
+        grouped = query_logic.documents_by_category(documents)
+
+        first_nonempty_tab: int | None = None
+        for tab_idx, (category, label) in enumerate(query_logic.DOCUMENT_TABS):
+            table = self._doc_tables[category]
+            rows = grouped.get(category, [])
+
+            table.blockSignals(True)
+            table.setSortingEnabled(False)
+            try:
+                table.setRowCount(0)
+                for index, document in enumerate(rows, 1):
+                    row = table.rowCount()
+                    table.insertRow(row)
+
+                    size_val = int(document.get("file_size") or 0)
+                    doc_name = str(
+                        document.get("name") or document.get("file_name") or ""
+                    )
+                    state_str = str(document.get("file_state") or "")
+                    type_str = str(document.get("file_type") or "")
+                    redline_str = str(document.get("redline") or "")
+                    date_str = str(document.get("creation_date") or "")
+                    creator_str = str(document.get("creator") or "")
+
+                    idx_item = _SortableTableItem(str(index), index)
+                    idx_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                    idx_item.setData(Qt.ItemDataRole.UserRole, document)
+
+                    name_item = _SortableTableItem(
+                        doc_name, doc_name.casefold()
+                    )
+                    name_item.setToolTip(doc_name)
+
+                    state_item = _SortableTableItem(
+                        state_str, state_str.casefold()
+                    )
+                    state_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+
+                    type_item = _SortableTableItem(
+                        type_str, type_str.casefold()
+                    )
+                    type_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+
+                    size_item = _SortableTableItem(
+                        query_logic.format_file_size(size_val),
+                        (1 if size_val <= 0 else 0, size_val),
+                    )
+                    size_item.setTextAlignment(
+                        Qt.AlignmentFlag.AlignRight
+                        | Qt.AlignmentFlag.AlignVCenter
+                    )
+
+                    redline_item = _SortableTableItem(
+                        redline_str, redline_str.casefold()
+                    )
+                    date_item = _SortableTableItem(
+                        date_str, date_str.casefold()
+                    )
+                    creator_item = _SortableTableItem(
+                        creator_str, creator_str.casefold()
+                    )
+
+                    items = (
+                        idx_item,
+                        name_item,
+                        state_item,
+                        type_item,
+                        size_item,
+                        redline_item,
+                        date_item,
+                        creator_item,
+                    )
+                    fg_hex = self._document_state_color(state_str)
+                    fg_brush = QBrush(QColor(fg_hex)) if fg_hex else None
+                    for col_idx, cell in enumerate(items):
+                        if fg_brush is not None:
+                            cell.setForeground(fg_brush)
+                        table.setItem(row, col_idx, cell)
+
+                    self._document_items[
+                        (
+                            int(document.get("class_id") or 0),
+                            int(document.get("object_id") or 0),
+                        )
+                    ] = (category, table, idx_item)
+            finally:
+                table.setSortingEnabled(True)
+                table.blockSignals(False)
+
+            self.doc_tabs.setTabText(tab_idx, "%s (%d)" % (label, len(rows)))
+            if rows and first_nonempty_tab is None:
+                first_nonempty_tab = tab_idx
+
+        if first_nonempty_tab is not None:
+            self.doc_tabs.setCurrentIndex(first_nonempty_tab)
+
+    def _select_document_in_table(self, document: dict[str, Any]) -> None:
+        key = (
+            int(document.get("class_id") or 0),
+            int(document.get("object_id") or 0),
+        )
+        entry = self._document_items.get(key)
+        if entry is None:
+            return
+        _category, table, idx_item = entry
+        row = idx_item.row()
+        if row < 0:
+            return
+        table.blockSignals(True)
+        try:
+            table.selectRow(row)
+            table.scrollToItem(idx_item)
+        finally:
+            table.blockSignals(False)
+
+    def _start_document_sizes_if_needed(
+        self, documents: list[dict[str, Any]]
+    ) -> None:
+        if not any(not doc.get("file_size") for doc in documents):
+            return
+        doc_gen = self._doc_generation
+        snapshot = list(documents)
+
+        def _worker(progress_cb):
+            service = self._service_instance()
+            for doc in snapshot:
+                if self._closed or doc_gen != self._doc_generation:
+                    return
+                if doc.get("file_size"):
+                    continue
+                try:
+                    path = service.download_version(doc)
+                    size = os.path.getsize(path)
+                except Exception:
+                    continue
+                progress_cb(
+                    (
+                        doc_gen,
+                        int(doc.get("class_id") or 0),
+                        int(doc.get("object_id") or 0),
+                        int(size),
+                    )
+                )
+
+        run_in_daemon(
+            _worker,
+            on_progress=self._apply_document_size,
+            pass_progress=True,
+            parent=self,
+            name="caxa-qt-doc-sizes",
+        )
+
+    def _apply_document_size(self, payload: Any) -> None:
+        if self._closed or not isinstance(payload, tuple) or len(payload) != 4:
+            return
+        doc_generation, class_id, object_id, size = payload
+        if doc_generation != self._doc_generation:
+            return
+        entry = self._document_items.get((class_id, object_id))
+        if entry is None:
+            return
+        _category, table, idx_item = entry
+        row = idx_item.row()
+        if row < 0:
+            return
+        document = idx_item.data(Qt.ItemDataRole.UserRole)
+        if isinstance(document, dict):
+            document["file_size"] = int(size)
+        size_item = table.item(row, 4)
+        if size_item is not None:
+            size_item.setText(query_logic.format_file_size(size))
+            if isinstance(size_item, _SortableTableItem):
+                size_item.set_sort_key((1 if size <= 0 else 0, int(size)))
+
+    def _active_document_table(self) -> tuple[str, QTableWidget] | None:
+        widget = self.doc_tabs.currentWidget()
+        for category, table in self._doc_tables.items():
+            if table is widget:
+                return category, table
+        return None
+
+    def _document_from_table(
+        self, table: QTableWidget | None = None, row: int | None = None
+    ) -> dict[str, Any] | None:
+        if table is None:
+            active = self._active_document_table()
+            if active is None:
+                return None
+            table = active[1]
+        if row is None:
+            row = table.currentRow()
+        if row is None or row < 0:
+            return None
+        item = table.item(row, 0)
+        if item is None:
+            return None
+        doc = item.data(Qt.ItemDataRole.UserRole)
+        return doc if isinstance(doc, dict) else None
+
+    def _on_document_selected(
+        self, _category: str, table: QTableWidget
+    ) -> None:
+        doc = self._document_from_table(table)
+        if doc is None:
+            return
+        if (
+            doc is self._current_document
+            and self._active_lower_mode == "preview"
+        ):
+            return
+        self._preview_document(doc)
+
+    def _on_document_clicked(
+        self, _category: str, table: QTableWidget, item: QTableWidgetItem
+    ) -> None:
+        doc = self._document_from_table(table, item.row())
+        if doc is None:
+            return
+        if (
+            doc is self._current_document
+            and self._active_lower_mode != "preview"
+        ):
+            self._preview_document(doc)
+
+    def _on_document_double_click(
+        self, _category: str, table: QTableWidget, row: int
+    ) -> None:
+        doc = self._document_from_table(table, row)
+        if doc is None:
+            return
+        self._current_document = doc
+        self._update_doc_action_buttons()
+        self._view_document(doc)
+
+    def _show_document_menu(
+        self, _category: str, table: QTableWidget, pos
+    ) -> None:
+        item = table.itemAt(pos)
+        if item is not None:
+            table.selectRow(item.row())
+            doc = self._document_from_table(table, item.row())
+        else:
+            doc = self._document_from_table(table)
+        if doc is None:
+            return
+        self._current_document = doc
+        self._update_doc_action_buttons()
+        self.document_menu.exec(table.viewport().mapToGlobal(pos))
+
+    def _document_action(self, action: str) -> None:
+        doc = self._current_document or self._document_from_table()
+        if doc is None:
+            QMessageBox.warning(self, "图纸查询", "请先选择一条文档。")
+            return
+        self._current_document = doc
+        self._update_doc_action_buttons()
+        if action == "view":
+            self._view_document(doc)
+        elif action == "versions":
+            self._show_versions(doc)
+        elif action == "workflows":
+            self._show_workflows(doc)
+
+    def _preview_current_document(self) -> None:
+        doc = self._current_document or self._document_from_table()
+        if doc is None:
+            QMessageBox.warning(self, "图纸查询", "请先选择一条文档。")
+            return
+        self._preview_document(doc)
+
+    def _copy_selected_document(self) -> None:
+        doc = self._document_from_table() or self._current_document
+        if doc is None:
+            return
+        self.status_label.setText(
+            "正在准备图纸文件：%s…"
+            % (doc.get("name") or doc.get("file_name") or "")
+        )
+        self._copy_document_version(doc, version_object_id=None)
+
+    def _copy_document_version(
+        self, document: dict[str, Any], *, version_object_id: int | None
+    ) -> None:
+        def _worker():
+            path = self._service_instance().download_version(
+                document, version_object_id=version_object_id
+            )
+            clipboard_files.set_file_clipboard([path])
+            return path
+
+        run_in_daemon(
+            _worker,
+            on_result=lambda path, doc=document: self._on_copy_file_ready(
+                doc, path
+            ),
+            on_error=self._on_copy_file_error,
+            parent=self,
+            name="caxa-qt-copy-file",
+        )
+
+    def _on_copy_file_ready(self, document: dict[str, Any], path: str) -> None:
+        if self._closed:
+            return
+        self._current_document = document
+        self.status_label.setText(
+            "已复制图纸文件：%s（可在资源管理器或邮件中粘贴）"
+            % os.path.basename(path)
+        )
+
+    def _on_copy_file_error(self, exc: Exception) -> None:
+        if self._closed:
+            return
+        self.status_label.setText("复制图纸文件失败")
+        QMessageBox.critical(self, "复制图纸失败", str(exc))
+
+    def _view_document(
+        self, document: dict[str, Any], *, version_object_id: int | None = None
+    ) -> None:
+        self.status_label.setText(
+            "正在下载供外部查看：%s…" % (document.get("name") or "")
+        )
+
+        def _worker():
+            return self._service_instance().download_version(
+                document, version_object_id=version_object_id
+            )
+
+        run_in_daemon(
+            _worker,
+            on_result=lambda path, doc=document: self._on_view_ready(doc, path),
+            on_error=lambda exc: (
+                QMessageBox.critical(self, "查看文件失败", str(exc))
+                if not self._closed
+                else None
+            ),
+            parent=self,
+            name="caxa-qt-view-file",
+        )
+
+    def _on_view_ready(self, document: dict[str, Any], path: str) -> None:
+        if self._closed:
+            return
+        try:
+            os.startfile(path)
+        except Exception as exc:
+            QMessageBox.critical(
+                self,
+                "无法打开文件",
+                "Windows 文件关联打开失败：%s\n\n文件：%s" % (exc, path),
+            )
+        else:
+            self.status_label.setText(
+                "已交给 Windows 文件关联打开：%s"
+                % (document.get("name") or path)
+            )
+
+    # ------------------------------------------------------------------
+    # Lower Pane: Placeholder, Properties, Versions, Workflows, PDF Preview
+    # ------------------------------------------------------------------
+
+    def _set_active_lower_mode(self, mode: str) -> None:
+        self._active_lower_mode = mode
+        for key, btn in self._lower_mode_buttons.items():
+            target = "true" if key == mode else "false"
+            if btn.property("active") != target:
+                btn.setProperty("active", target)
+                _repolish(btn)
+
+    def _show_placeholder(self, message: str) -> None:
+        self.placeholder_label.setText(message)
+        self.lower_stack.setCurrentWidget(self.placeholder_label)
+
+    def _show_selected_part_properties_action(self) -> None:
+        if self._navigation is None:
+            return
+        self._lower_request += 1
+        self._preview_request = self._lower_request
+        self._set_lower_busy(False)
+        self._show_part_properties(self._navigation)
+
+    def _show_part_properties(self, navigation: dict[str, Any]) -> None:
+        part = navigation["part"]
+        products = navigation.get("products") or []
+        product_text = " / ".join(
+            " ".join(
+                value
+                for value in (
+                    str(product.get("product_identity") or "").strip(),
+                    str(product.get("product_name") or "").strip(),
+                )
+                if value
+            )
+            for product in products
+        )
+        folder_text = " / ".join(
+            sorted(
+                {
+                    str(path).strip()
+                    for product in products
+                    for path in product.get("folder_paths") or []
+                    if str(path).strip()
+                }
+            )
+        )
+        parent_text = " / ".join(
+            " ".join(
+                value
+                for value in (
+                    str(parent.get("parent_identity") or "").strip(),
+                    str(parent.get("parent_name") or "").strip(),
+                )
+                if value
+            )
+            for parent in navigation.get("own_parents") or []
+        )
+        children = navigation.get("children") or []
+        own_children = sum(not bool(child.get("reference")) for child in children)
+        borrow_children = len(children) - own_children
+        rows = [
+            ("图号", part.get("identity") or ""),
+            ("名称", part.get("name") or ""),
+            ("对象类型", "Part"),
+            ("Object ID", part.get("object_id") or ""),
+            ("物料编码", part.get("MaterialNo") or ""),
+            ("所属产品", product_text),
+            ("ProductFolder", folder_text),
+            ("真实归属上级", parent_text),
+            (
+                "直接子项",
+                "共 %d 项（归属 %d，借用 %d）"
+                % (len(children), own_children, borrow_children),
+            ),
+            ("描述", part.get("description") or ""),
+            ("创建人", part.get("creator") or ""),
+            ("创建时间", part.get("creationdate") or ""),
+            ("最后修改人", part.get("lastmodifier") or ""),
+            ("最后修改时间", part.get("lastmodifydate") or ""),
+        ]
+        self._set_active_lower_mode("props")
+        self._show_property_table(
+            "所选零件属性 · %s %s"
+            % (part.get("identity") or "", part.get("name") or ""),
+            rows,
+        )
+
+    def _show_property_table(
+        self, title: str, rows: list[tuple[str, Any]]
+    ) -> None:
+        self.lower_title_label.setText(title)
+        table = self.props_table
+        table.setSortingEnabled(False)
+        table.setRowCount(0)
+        for name, value in rows:
+            row = table.rowCount()
+            table.insertRow(row)
+            val_text = str(value) if value not in (None, "") else "-"
+            name_item = _SortableTableItem(str(name), str(name).casefold())
+            val_item = _SortableTableItem(val_text, val_text.casefold())
+            table.setItem(row, 0, name_item)
+            table.setItem(row, 1, val_item)
+        table.setSortingEnabled(True)
+        self.lower_stack.setCurrentWidget(table)
+
+    def _show_props_menu(self, pos) -> None:
+        item = self.props_table.itemAt(pos)
+        if item is not None:
+            self.props_table.selectRow(item.row())
+        if self.props_table.currentRow() >= 0:
+            self._props_menu.exec(self.props_table.viewport().mapToGlobal(pos))
+
+    def _copy_prop_row(self, mode: str) -> None:
+        row = self.props_table.currentRow()
+        if row < 0:
+            return
+        k_item = self.props_table.item(row, 0)
+        v_item = self.props_table.item(row, 1)
+        if k_item is None or v_item is None:
+            return
+        text = (
+            v_item.text()
+            if mode == "value"
+            else "%s: %s" % (k_item.text(), v_item.text())
+        )
+        self._copy_text_to_clipboard(text)
+        self.status_label.setText("已复制：%s" % text)
+
+    # --- PDF Preview ---
+
+    def _preview_title_for_page(
+        self,
+        document: dict[str, Any],
+        label_suffix: str,
+        page_index: int,
+        page_count: int,
+    ) -> str:
+        base_name = (document.get("name") or "") + (label_suffix or "")
+        if page_count > 1:
+            return "预览（第 %d/%d 页）· %s" % (
+                page_index + 1,
+                page_count,
+                base_name,
+            )
+        return "预览（PDF 第一页）· " + base_name
+
+    def _preview_document(
+        self,
+        document: dict[str, Any],
+        *,
+        version_object_id: int | None = None,
+        label_suffix: str = "",
+        page_index: int = 0,
+        existing_pdf_path: str | None = None,
+        preserve_view: bool = False,
+    ) -> None:
+        self._current_document = document
+        self._update_doc_action_buttons()
+        self._set_active_lower_mode("preview")
+
+        self._lower_request += 1
+        self._preview_request = self._lower_request
+        request_id = self._lower_request
+        target_page = max(0, int(page_index))
+        doc_title = (document.get("name") or "") + label_suffix
+
+        if not query_logic.is_pdf_document(document):
+            self._set_lower_busy(False)
+            self.lower_title_label.setText("预览 · " + doc_title)
+            self._show_placeholder(
+                "当前文件不是 PDF（%s），无法嵌入预览。\n"
+                "请双击文档或右键选择“查看”，由 Windows 文件关联打开。"
+                % (document.get("file_type") or "未知类型")
+            )
+            return
+
+        self._set_lower_busy(True)
+        self.lower_title_label.setText("预览 · " + doc_title)
+        if existing_pdf_path and os.path.isfile(existing_pdf_path):
+            self.status_label.setText(
+                "正在渲染 PDF 第 %d/%d 页…"
+                % (target_page + 1, self.preview_widget.page_count)
+            )
+        else:
+            self._show_placeholder("正在下载 PDF 并渲染预览…")
+
+        def _worker():
+            service = self._service_instance()
+            pdf_path = (
+                existing_pdf_path
+                if (existing_pdf_path and os.path.isfile(existing_pdf_path))
+                else service.download_version(
+                    document, version_object_id=version_object_id
+                )
+            )
+            preview_path, actual_index, total_pages = service.render_pdf_page(
+                pdf_path, page_index=target_page
+            )
+            return (pdf_path, preview_path, actual_index, total_pages)
+
+        run_in_daemon(
+            _worker,
+            on_result=lambda res, rid=request_id, doc=document, suf=label_suffix, pv=preserve_view: self._on_preview_done(
+                rid, doc, res[0], res[1], suf, res[2], res[3], pv
+            ),
+            on_error=lambda exc, rid=request_id, doc=document: self._on_preview_error(
+                rid, doc, exc
+            ),
+            parent=self,
+            name="caxa-qt-preview",
+        )
+
+    def _on_preview_page_requested(self, target_index: int) -> None:
+        doc = self.preview_widget.document_obj or self._current_document
+        if doc is None:
+            return
+        cached_pdf = self.preview_widget.pdf_path or None
+        suffix = self.preview_widget.label_suffix
+        self._preview_document(
+            doc,
+            label_suffix=suffix,
+            page_index=target_index,
+            existing_pdf_path=cached_pdf,
+            preserve_view=True,
+        )
+
+    def _on_preview_done(
+        self,
+        request_id: int,
+        document: dict[str, Any],
+        pdf_path: str,
+        preview_path: str,
+        label_suffix: str,
+        page_index: int,
+        page_count: int,
+        preserve_view: bool,
+    ) -> None:
+        if self._closed or request_id != self._lower_request:
+            return
+        self._set_lower_busy(False)
+        self._set_active_lower_mode("preview")
+        loaded = self.preview_widget.set_preview(
+            preview_path,
+            document=document,
+            label_suffix=label_suffix,
+            pdf_path=pdf_path,
+            page_index=page_index,
+            page_count=page_count,
+            preserve_view=preserve_view,
+        )
+        if not loaded:
+            self._show_placeholder("PDF 预览图片载入失败：%s" % preview_path)
+            return
+        self.lower_stack.setCurrentWidget(self.preview_widget)
+        self.lower_title_label.setText(
+            self._preview_title_for_page(
+                document, label_suffix, page_index, page_count
+            )
+        )
+        self.status_label.setText(
+            "PDF 第 %d/%d 页预览已载入。" % (page_index + 1, page_count)
+        )
+
+    def _on_preview_error(
+        self, request_id: int, document: dict[str, Any], exc: Exception
+    ) -> None:
+        if self._closed or request_id != self._lower_request:
+            return
+        self._set_lower_busy(False)
+        self._show_placeholder("PDF 预览失败：%s\n可右键选择“查看”。" % exc)
+        self.status_label.setText("预览失败：%s" % (document.get("name") or ""))
+
+    # --- Versions Table ---
+
+    def _show_versions(self, document: dict[str, Any]) -> None:
+        if self._navigation is None:
+            return
+        part_id = int(self._navigation["part"]["object_id"])
+        self._set_active_lower_mode("versions")
+        self._lower_request += 1
+        self._preview_request = self._lower_request
+        request_id = self._lower_request
+
+        self._set_lower_busy(True)
+        self.lower_title_label.setText("工作版本 · " + (document.get("name") or ""))
+        self._show_placeholder("正在读取版本历史并下载各版本文件…")
+
+        def _worker():
+            return self._service_instance().work_versions(part_id, document)
+
+        run_in_daemon(
+            _worker,
+            on_result=lambda res, rid=request_id, doc=document: self._on_versions_done(
+                rid, doc, res[0], res[1]
+            ),
+            on_error=lambda exc, rid=request_id: self._on_versions_error(
+                rid, exc
+            ),
+            parent=self,
+            name="caxa-qt-versions",
+        )
+
+    def _on_versions_done(
+        self,
+        request_id: int,
+        document: dict[str, Any],
+        versions: list[dict[str, Any]],
+        errors: list[str],
+    ) -> None:
+        if self._closed or request_id != self._lower_request:
+            return
+        self._set_lower_busy(False)
+        self._set_active_lower_mode("versions")
+        self._versions_document = document
+
+        table = self.versions_table
+        table.setSortingEnabled(False)
+        table.setRowCount(0)
+        for index, vrow in enumerate(versions, 1):
+            row = table.rowCount()
+            table.insertRow(row)
+
+            size_val = int(vrow.get("file_size") or 0)
+            itr = str(vrow.get("iterator_no") or "")
+            creator = str(vrow.get("creator") or "")
+            cdate = str(vrow.get("creation_date") or "")
+            desc = str(vrow.get("description") or "")
+            baseline = str(vrow.get("baseline") or "")
+
+            idx_item = _SortableTableItem(str(index), index)
+            idx_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            idx_item.setData(Qt.ItemDataRole.UserRole, vrow)
+
+            itr_item = _SortableTableItem(itr, itr.casefold())
+            itr_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+
+            creator_item = _SortableTableItem(creator, creator.casefold())
+            date_item = _SortableTableItem(cdate, cdate.casefold())
+            desc_item = _SortableTableItem(desc, desc.casefold())
+
+            size_item = _SortableTableItem(
+                query_logic.format_file_size(size_val),
+                (1 if size_val <= 0 else 0, size_val),
+            )
+            size_item.setTextAlignment(
+                Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+            )
+
+            base_item = _SortableTableItem(baseline, baseline.casefold())
+            base_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+
+            for col_idx, cell in enumerate(
+                (
+                    idx_item,
+                    itr_item,
+                    creator_item,
+                    date_item,
+                    desc_item,
+                    size_item,
+                    base_item,
+                )
+            ):
+                table.setItem(row, col_idx, cell)
+
+        table.setSortingEnabled(True)
+        self.lower_stack.setCurrentWidget(table)
+        self.lower_title_label.setText(
+            "工作版本 · " + (document.get("name") or "")
+        )
+        status = "工作版本读取完成：%d 个版本。" % len(versions)
+        if errors:
+            status += " 有 %d 个版本文件未能下载，大小留空。" % len(errors)
+        self.status_label.setText(status)
+
+    def _on_versions_error(self, request_id: int, exc: Exception) -> None:
+        if self._closed or request_id != self._lower_request:
+            return
+        self._set_lower_busy(False)
+        self._show_placeholder("读取工作版本失败：%s" % exc)
+        self.status_label.setText("工作版本读取失败")
+
+    def _selected_version_row(self, row: int | None = None) -> dict[str, Any] | None:
+        if row is None:
+            row = self.versions_table.currentRow()
+        if row is None or row < 0:
+            return None
+        item = self.versions_table.item(row, 0)
+        if item is None:
+            return None
+        data = item.data(Qt.ItemDataRole.UserRole)
+        return data if isinstance(data, dict) else None
+
+    def _open_version_row(self, row: int) -> None:
+        vrow = self._selected_version_row(row)
+        doc = self._versions_document
+        if not vrow or doc is None:
+            return
+        vid = int(vrow.get("object_id") or 0) or None
+        self._view_document(doc, version_object_id=vid)
+
+    def _open_selected_version(self) -> None:
+        self._open_version_row(self.versions_table.currentRow())
+
+    def _copy_selected_version(self) -> None:
+        vrow = self._selected_version_row()
+        doc = self._versions_document
+        if not vrow or doc is None:
+            return
+        vid = int(vrow.get("object_id") or 0) or None
+        self.status_label.setText(
+            "正在准备版本文件 %s…" % (vrow.get("iterator_no") or "")
+        )
+        self._copy_document_version(doc, version_object_id=vid)
+
+    def _preview_selected_version(self) -> None:
+        vrow = self._selected_version_row()
+        doc = self._versions_document
+        if not vrow or doc is None:
+            return
+        vid = int(vrow.get("object_id") or 0) or None
+        itr = vrow.get("iterator_no") or ""
+        suffix = (" [%s]" % itr) if itr else ""
+        self._preview_document(doc, version_object_id=vid, label_suffix=suffix)
+
+    def _show_versions_menu(self, pos) -> None:
+        item = self.versions_table.itemAt(pos)
+        if item is None:
+            return
+        self.versions_table.selectRow(item.row())
+        doc = self._versions_document
+        is_pdf = doc is not None and query_logic.is_pdf_document(doc)
+        self._ver_action_preview.setVisible(is_pdf)
+        self._versions_menu.exec(self.versions_table.viewport().mapToGlobal(pos))
+
+    # --- Workflows Table ---
+
+    def _show_workflows(self, document: dict[str, Any]) -> None:
+        self._set_active_lower_mode("workflows")
+        self._lower_request += 1
+        self._preview_request = self._lower_request
+        request_id = self._lower_request
+
+        self._set_lower_busy(True)
+        self.lower_title_label.setText("流程 · " + (document.get("name") or ""))
+        self._show_placeholder("正在反查 DocumentOfWFInstance…")
+
+        def _worker():
+            return self._service_instance().workflows(document)
+
+        run_in_daemon(
+            _worker,
+            on_result=lambda wfs, rid=request_id, doc=document: self._on_workflows_done(
+                rid, doc, wfs
+            ),
+            on_error=lambda exc, rid=request_id: self._on_workflows_error(
+                rid, exc
+            ),
+            parent=self,
+            name="caxa-qt-workflows",
+        )
+
+    def _on_workflows_done(
+        self,
+        request_id: int,
+        document: dict[str, Any],
+        workflows: list[dict[str, Any]],
+    ) -> None:
+        if self._closed or request_id != self._lower_request:
+            return
+        self._set_lower_busy(False)
+        self._set_active_lower_mode("workflows")
+
+        table = self.workflows_table
+        table.setSortingEnabled(False)
+        table.setRowCount(0)
+        for index, wrow in enumerate(workflows, 1):
+            row = table.rowCount()
+            table.insertRow(row)
+
+            name = str(
+                wrow.get("name") or wrow.get("process_instance_id") or ""
+            )
+            desc = str(wrow.get("description") or "")
+            state_label = str(wrow.get("state") or "")
+            creator = str(wrow.get("creator") or "")
+            cdate = str(wrow.get("creation_date") or "")
+            tpl = str(wrow.get("template") or "")
+
+            idx_item = _SortableTableItem(str(index), index)
+            idx_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+
+            name_item = _SortableTableItem(name, name.casefold())
+            desc_item = _SortableTableItem(desc, desc.casefold())
+
+            state_item = _SortableTableItem(
+                state_label, state_label.casefold()
+            )
+            state_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+
+            creator_item = _SortableTableItem(creator, creator.casefold())
+            date_item = _SortableTableItem(cdate, cdate.casefold())
+
+            tpl_item = _SortableTableItem(tpl, tpl.casefold())
+            tpl_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+
+            fg_hex = ""
+            if "运行" in state_label:
+                fg_hex = "#9a5b13"
+            elif "完成" in state_label:
+                fg_hex = "#1d6f42"
+            fg_brush = QBrush(QColor(fg_hex)) if fg_hex else None
+
+            for col_idx, cell in enumerate(
+                (
+                    idx_item,
+                    name_item,
+                    desc_item,
+                    state_item,
+                    creator_item,
+                    date_item,
+                    tpl_item,
+                )
+            ):
+                if fg_brush is not None:
+                    cell.setForeground(fg_brush)
+                table.setItem(row, col_idx, cell)
+
+        table.setSortingEnabled(True)
+        self.lower_stack.setCurrentWidget(table)
+        self.lower_title_label.setText("流程 · " + (document.get("name") or ""))
+        self.status_label.setText("流程读取完成：%d 个流程实例。" % len(workflows))
+
+    def _on_workflows_error(self, request_id: int, exc: Exception) -> None:
+        if self._closed or request_id != self._lower_request:
+            return
+        self._set_lower_busy(False)
+        self._show_placeholder("读取流程失败：%s" % exc)
+        self.status_label.setText("流程读取失败")
+
+    # ------------------------------------------------------------------
+    # Busy States & Batch Export
+    # ------------------------------------------------------------------
+
+    def _update_doc_action_buttons(self) -> None:
+        has_doc = self._current_document is not None
+        for btn in self._doc_action_buttons:
+            btn.setEnabled(has_doc)
+        self._part_props_button.setEnabled(self._navigation is not None)
+        self.export_button.setEnabled(
+            self._navigation is not None and not self._query_busy
+        )
+
+    def _update_progress_bar(self) -> None:
+        active = self._query_busy or self._lower_busy
+        if active:
+            self.progress_bar.setRange(0, 0)
+            self.progress_bar.show()
+        else:
+            self.progress_bar.setRange(0, 100)
+            self.progress_bar.setValue(0)
+            self.progress_bar.hide()
+
+    def _set_query_busy(self, busy: bool) -> None:
+        self._query_busy = bool(busy)
+        self._set_query_controls()
+        self._update_history_buttons()
+        self._update_doc_action_buttons()
+        self._update_progress_bar()
+
+    def _set_lower_busy(self, busy: bool) -> None:
+        self._lower_busy = bool(busy)
+        self._update_progress_bar()
+
+    def _set_query_controls(self) -> None:
+        enabled = not self._query_busy
+        self.identity_combo.setEnabled(enabled)
+        self.search_button.setEnabled(enabled)
+        self.clear_button.setEnabled(enabled)
+
+        conn_enabled = (not self._query_busy) and (not self._fixture_mode)
+        self.settings_button.setEnabled(conn_enabled)
+        self.reuse_check.setEnabled(conn_enabled)
+
+        indep_enabled = (
+            (not self._fixture_mode)
+            and (not self._query_busy)
+            and (not self.reuse_check.isChecked())
+        )
+        for widget in self._independent_widgets:
+            widget.setEnabled(indep_enabled)
+
+    def _open_export_dialog_for_current(self) -> None:
+        if self._navigation is None:
+            return
+        part = self._navigation.get("part") or {}
+        identity = str(part.get("identity") or "").strip()
+        name = str(part.get("name") or "").strip()
+        if identity:
+            self._open_export_dialog(identity, name)
+
+    def _open_export_dialog_for_nav(self) -> None:
+        row = self._selected_nav_row()
+        if not row:
+            return
+        identity = self._nav_row_part_identity(row)
+        name = self._nav_row_part_name(row)
+        if identity:
+            self._open_export_dialog(identity, name)
+
+    def _open_export_dialog(
+        self, root_identity: str, root_name: str = ""
+    ) -> None:
+        try:
+            settings = self._settings()
+        except QueryServiceError as exc:
+            QMessageBox.warning(self, "打包导出图纸", str(exc))
+            return
+        dlg = QtExportDrawingsDialog(
+            self,
+            service_provider=self._service_instance,
+            root_identity=root_identity,
+            root_name=root_name,
+            settings=settings,
+        )
+        dlg.exec()
