@@ -9,8 +9,8 @@
 - **当前正式发布版本**：`v1.3.0`
 - **GitHub Release**：
   `https://github.com/rngt713-art/caxa-drawing-tools/releases/tag/v1.3.0`
-- **远端规范化提交**：`d666280ea3dba2a099a8f074bc6236f437384ab1`
-  （内容树与本地提交 `5a1582e` 一致）
+- **Release 目标远端提交**：`d666280ea3dba2a099a8f074bc6236f437384ab1`
+  （内容树与本地代码提交 `5a1582e` 一致；后续文档提交继续推进 `main`）
 - **最新构建产物指纹**（无代码修改之下的对应构建）：
 
 | 工件路径 | SHA-256 | 说明 |

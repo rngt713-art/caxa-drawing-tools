@@ -1,8 +1,8 @@
 # 项目交接记录（HANDOFF）
 
-**状态**：正式版本为 **`v1.3.0`**，GitHub Release 已发布；Git Data API
-规范化后的 `main` 提交为 `d666280ea3dba2a099a8f074bc6236f437384ab1`，
-内容树与本地发布提交 `5a1582e` 一致。
+**状态**：正式版本为 **`v1.3.0`**，GitHub Release 已发布。Release 目标
+远端提交为 `d666280ea3dba2a099a8f074bc6236f437384ab1`，内容树与本地代码
+提交 `5a1582e` 一致；后续文档提交继续推进 `main`。
 
 - Release：
   `https://github.com/rngt713-art/caxa-drawing-tools/releases/tag/v1.3.0`
