@@ -1,14 +1,17 @@
 # 项目交接记录（HANDOFF）
 
-**状态**：上一正式版本为 **`v1.3.0`**；当前发布候选为 **`v1.3.1`**。
-v1.3.1 修正查询性能口径并移除聚合查询中的慢速诊断路径。
+**状态**：正式版本为 **`v1.3.1`**，GitHub Release 已发布。Release 目标远端
+提交为 `bcdb72b1b0e5052e081ec4262c8adda9ec94b13e`，内容树与本地代码提交
+`9d17dd0` 一致；后续文档提交继续推进 `main`。
 
+- v1.3.1 Release：
+  `https://github.com/rngt713-art/caxa-drawing-tools/releases/tag/v1.3.1`
 - v1.3.0 Release（历史）：
   `https://github.com/rngt713-art/caxa-drawing-tools/releases/tag/v1.3.0`
 - 稳定更新资产：`CAXA-Drawing-Uploader.exe`
 - 版本兼容资产：`CAXA-Drawing-Uploader-v1.3.0.exe`
 - GitHub 资产 SHA-256：
-  `46e035aafc379fb23aa6f63377ed38a87bb153b1725aec59b0fa2614143a4a7e`
+  `3373bd95d9568235ba6d1380ce398f579e36ad43b59379ebda4d0262945428bf`
 
 > 继续改代码、重构或处理外部评审前，请先读 [`BUSINESS_REQUIREMENTS.md`](BUSINESS_REQUIREMENTS.md)、[`IMPLEMENTATION.md`](IMPLEMENTATION.md)，涉及 helper/CAXA 接口时加读 [`CAXA_INTERNALS.md`](CAXA_INTERNALS.md)。
 
