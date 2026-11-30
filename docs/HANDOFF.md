@@ -1,8 +1,11 @@
 # 项目交接记录（HANDOFF）
 
-**状态**：上一正式版本为 **`v1.3.2`**；当前发布候选为 **`v1.3.3`**，
-将“复制图纸”修正为真实 Windows 文件剪贴板。
+**状态**：正式版本为 **`v1.3.3`**，GitHub Release 已发布。Release 目标远端
+提交为 `7bcb90ba7b3d4f0fe0c011f772c83b331ee3eea6`，内容树与本地代码提交
+`7fc1b3f` 一致；后续文档提交继续推进 `main`。
 
+- v1.3.3 Release：
+  `https://github.com/rngt713-art/caxa-drawing-tools/releases/tag/v1.3.3`
 - v1.3.2 Release（历史）：
   `https://github.com/rngt713-art/caxa-drawing-tools/releases/tag/v1.3.2`
 - v1.3.1 Release（历史）：
@@ -11,7 +14,7 @@
   `https://github.com/rngt713-art/caxa-drawing-tools/releases/tag/v1.3.0`
 - 稳定更新资产：`CAXA-Drawing-Uploader.exe`
 - 版本兼容资产：`CAXA-Drawing-Uploader-v1.3.0.exe`
-- 当前候选 SHA-256：
+- GitHub 资产 SHA-256：
   `5eb1eb7f6fd813cdf0e996a80a970ad2f66aa51f09d3a11044d0fec5c40a5419`
 
 > 继续改代码、重构或处理外部评审前，请先读 [`BUSINESS_REQUIREMENTS.md`](BUSINESS_REQUIREMENTS.md)、[`IMPLEMENTATION.md`](IMPLEMENTATION.md)，涉及 helper/CAXA 接口时加读 [`CAXA_INTERNALS.md`](CAXA_INTERNALS.md)。
