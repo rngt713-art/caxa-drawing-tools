@@ -1,10 +1,9 @@
 # 项目交接记录（HANDOFF）
 
-**状态**：正式版本为 **`v1.3.2`**，GitHub Release 已发布。Release 目标远端
-提交为 `c499fda54984c99b52eb2523190c989b4492aeb3`，内容树与本地代码提交
-`c053538` 一致；后续文档提交继续推进 `main`。
+**状态**：上一正式版本为 **`v1.3.2`**；当前发布候选为 **`v1.3.3`**，
+将“复制图纸”修正为真实 Windows 文件剪贴板。
 
-- v1.3.2 Release：
+- v1.3.2 Release（历史）：
   `https://github.com/rngt713-art/caxa-drawing-tools/releases/tag/v1.3.2`
 - v1.3.1 Release（历史）：
   `https://github.com/rngt713-art/caxa-drawing-tools/releases/tag/v1.3.1`
@@ -12,8 +11,8 @@
   `https://github.com/rngt713-art/caxa-drawing-tools/releases/tag/v1.3.0`
 - 稳定更新资产：`CAXA-Drawing-Uploader.exe`
 - 版本兼容资产：`CAXA-Drawing-Uploader-v1.3.0.exe`
-- GitHub 资产 SHA-256：
-  `6486bededee35b9a2d6290788543dd52d0680af61a669d1668b0294f49784bd1`
+- 当前候选 SHA-256：
+  `5eb1eb7f6fd813cdf0e996a80a970ad2f66aa51f09d3a11044d0fec5c40a5419`
 
 > 继续改代码、重构或处理外部评审前，请先读 [`BUSINESS_REQUIREMENTS.md`](BUSINESS_REQUIREMENTS.md)、[`IMPLEMENTATION.md`](IMPLEMENTATION.md)，涉及 helper/CAXA 接口时加读 [`CAXA_INTERNALS.md`](CAXA_INTERNALS.md)。
 
@@ -51,7 +50,7 @@
 
 ## 2. 当前待办：工作机真机验收
 
-当前工作树已完成 **348 项离线测试全绿**（275 单测、2 项可选识图依赖跳过；
+当前工作树已完成 **349 项离线测试全绿**（276 单测、2 项可选识图依赖跳过；
 73 项独立/边界/Tk 验收），并在本机 CAXA 客户端完成查询页只读实测。上传写入
 仍按 [`BUILD_AND_TEST.md`](BUILD_AND_TEST.md) §4 与
 [`VALIDATION.md`](VALIDATION.md) §3 完成小批真机复核：
@@ -100,5 +99,5 @@
   - helper 源码 `9cf17b8de1844de343a87082fa5fa34ff7060741c98ead95f549a5ce4488f372`
   - helper EXE `fae493f7d8da76b48fb7dca02048485aae349fa945bb7740d9c5092316400a4b`
   - `dist/图纸上传助手.exe`
-    `6486bededee35b9a2d6290788543dd52d0680af61a669d1668b0294f49784bd1`
+    `5eb1eb7f6fd813cdf0e996a80a970ad2f66aa51f09d3a11044d0fec5c40a5419`
 - 当前待办仅为现场业务验收，并按现场策略决定是否发版。

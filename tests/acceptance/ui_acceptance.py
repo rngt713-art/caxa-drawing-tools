@@ -39,18 +39,9 @@ class UIAcceptance(unittest.TestCase):
             for i in range(a.query_view.document_menu.index('end')+1)
             if a.query_view.document_menu.type(i)=='command'
         ]
-        self.assertEqual(labels,['查看','工作版本','流程','复制'])
-        document={
-            'object_id':22869,'class_id':1002,
-            'name':'04.22.HX18E20H-01 排气组件.PDF',
-        }
+        self.assertEqual(labels,['查看','工作版本','流程','复制图纸'])
         tree=a.query_view._doc_trees['drawing']
-        tree.insert('','end',iid='copy-row',values=(1,document['name'],'','','','','',''))
-        tree.selection_set('copy-row');tree.focus('copy-row')
-        a.query_view._document_by_tree[('drawing','copy-row')]=document
-        a.query_view._current_document=document
-        a.query_view._copy_selected_document()
-        self.assertEqual(a.clipboard_get(),document['name'])
+        self.assertTrue(tree.bind('<Control-c>'))
         before=a.ip_var.get()
         a.query_view.reuse_var.set(False)
         a.query_view._refresh_config_mode()

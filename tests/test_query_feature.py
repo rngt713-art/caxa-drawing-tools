@@ -8,6 +8,7 @@ import importlib.util
 
 import _support
 
+import clipboard_files
 import query_logic
 from query_service import CaxaQueryService, display_filename
 
@@ -207,6 +208,21 @@ class FakeBridge:
 
 
 class QueryServiceTests(unittest.TestCase):
+    @unittest.skipUnless(os.name == "nt", "requires Windows clipboard")
+    def test_file_clipboard_contains_real_file_drop(self):
+        with _support.temp_dir("clipboard_file_") as root:
+            path = os.path.join(
+                root, "01.21.01.SFD2-17-01 防爆箱主体.pdf"
+            )
+            with open(path, "wb") as handle:
+                handle.write(b"%PDF-clipboard")
+            copied = clipboard_files.set_file_clipboard([path])
+            self.assertEqual(copied, [os.path.abspath(path)])
+            self.assertEqual(
+                clipboard_files.get_file_clipboard(),
+                [os.path.abspath(path)],
+            )
+
     def test_partial_code_search_accepts_displayed_filename(self):
         with _support.temp_dir("query_search_") as cache_root:
             bridge = FakeBridge()

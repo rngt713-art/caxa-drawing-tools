@@ -161,8 +161,9 @@ app/
   和子项统计等属性。
 - 查询输入由 `normalize_query_input()` 兼容图号、`图号 中文名称.pdf` 和名称片段。
   多个命中时通过 `choose_part_search_result()` 打开有限结果表，避免静默选择。
-- 文档表右键菜单和 `Ctrl+C` 共用 `_copy_selected_document()`，复制当前行的
-  CAXA 显示文件名。
+- 文档表右键菜单和 `Ctrl+C` 共用 `_copy_selected_document()`：先下载当前版本
+  PDF/EXB/DWG 等原文件到查询缓存，再通过 `clipboard_files.set_file_clipboard()`
+  写入 Windows `CF_HDROP`，同时提供 Unicode 路径文本格式。
 - 查询页复用上传页的 `Panel.TFrame`、`Upload.TButton`、`Toolbar.TButton`、
   `Drawings.Treeview` 和 `Panel.TCheckbutton` 样式。
 

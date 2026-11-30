@@ -10,6 +10,7 @@ import traceback
 from tkinter import messagebox, ttk
 
 import config
+import clipboard_files
 import query_logic
 from query_service import CaxaQueryService, QueryServiceError
 
@@ -396,7 +397,7 @@ class DrawingQueryView(ttk.Frame):
         )
         self.document_menu.add_separator()
         self.document_menu.add_command(
-            label="复制",
+            label="复制图纸",
             command=self._copy_selected_document,
         )
         right.add(document_frame, weight=1)
@@ -1139,18 +1140,26 @@ class DrawingQueryView(ttk.Frame):
             document = self._current_document
         if document is None:
             return "break"
-        name = str(
-            document.get("name")
-            or document.get("file_name")
-            or ""
-        ).strip()
-        if not name:
+        if not document:
             return "break"
-        self.clipboard_clear()
-        self.clipboard_append(name)
-        self.update_idletasks()
-        self.status_var.set("已复制图纸名称：%s" % name)
+        self.status_var.set(
+            "正在准备图纸文件：%s…"
+            % (document.get("name") or document.get("file_name") or "")
+        )
+        threading.Thread(
+            target=self._copy_file_worker,
+            args=(document,),
+            daemon=True,
+        ).start()
         return "break"
+
+    def _copy_file_worker(self, document):
+        try:
+            path = self._service_instance().download_version(document)
+            clipboard_files.set_file_clipboard([path])
+            self._events.put(("copy_file_ready", (document, path)))
+        except Exception as exc:
+            self._events.put(("copy_file_error", (document, exc)))
 
     def _preview_document(self, document):
         self._current_document = document
@@ -1519,6 +1528,19 @@ class DrawingQueryView(ttk.Frame):
                     _document, exc = payload
                     messagebox.showerror(
                         "查看文件失败", str(exc), parent=self
+                    )
+                elif kind == "copy_file_ready":
+                    document, path = payload
+                    self.status_var.set(
+                        "已复制图纸文件：%s（可在资源管理器或邮件中粘贴）"
+                        % os.path.basename(path)
+                    )
+                    self._current_document = document
+                elif kind == "copy_file_error":
+                    _document, exc = payload
+                    self.status_var.set("复制图纸文件失败")
+                    messagebox.showerror(
+                        "复制图纸失败", str(exc), parent=self
                     )
         except queue.Empty:
             pass
