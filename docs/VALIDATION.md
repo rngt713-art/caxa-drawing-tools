@@ -6,12 +6,12 @@
 
 ## 1. 当前验证基线与构建指纹
 
+- **当前正式发布版本**：`v1.3.2`
+- **GitHub Release**：
+  `https://github.com/rngt713-art/caxa-drawing-tools/releases/tag/v1.3.2`
+- **Release 目标远端提交**：`c499fda54984c99b52eb2523190c989b4492aeb3`
+  （内容树与本地代码提交 `c053538` 一致；后续文档提交继续推进 `main`）
 - **上一个正式发布版本**：`v1.3.1`
-- **当前发布候选版本**：`v1.3.2`
-- **v1.3.1 GitHub Release**：
-  `https://github.com/rngt713-art/caxa-drawing-tools/releases/tag/v1.3.1`
-- **Release 目标远端提交**：`bcdb72b1b0e5052e081ec4262c8adda9ec94b13e`
-  （内容树与本地代码提交 `9d17dd0` 一致；后续文档提交继续推进 `main`）
 - **上一个正式发布版本**：`v1.3.0`
 - **最新构建产物指纹**（无代码修改之下的对应构建）：
 
