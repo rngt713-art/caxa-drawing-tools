@@ -19,6 +19,7 @@ param(
     [switch]$Helper,
     [switch]$Uploader,
     [switch]$Recognizer,
+    [switch]$QtPreview,
     [switch]$Force,
     [switch]$PlanOnly,
     [string]$OutRoot = ""
@@ -37,8 +38,8 @@ if (-not $pwsh) {
 }
 
 if ($All) { $Helper = $true; $Uploader = $true; $Recognizer = $true }
-if (-not ($Helper -or $Uploader -or $Recognizer)) {
-    Write-Host "未指定构建目标。使用 -All 或 -Helper/-Uploader/-Recognizer。" -ForegroundColor Yellow
+if (-not ($Helper -or $Uploader -or $Recognizer -or $QtPreview)) {
+    Write-Host "未指定构建目标。使用 -All 或 -Helper/-Uploader/-Recognizer/-QtPreview。" -ForegroundColor Yellow
     exit 2
 }
 
@@ -57,7 +58,7 @@ $python = (Get-Command python -ErrorAction SilentlyContinue)
 if (-not $python) { throw "找不到 python，请先安装 Python 3.11+ 并加入 PATH。" }
 Write-Host ("Python：{0} ({1})" -f (& python --version 2>&1), $python.Source)
 
-if ($Uploader -or $Recognizer) {
+if ($Uploader -or $Recognizer -or $QtPreview) {
     $pyinstaller = ""
     $previousPreference = $ErrorActionPreference
     $ErrorActionPreference = "Continue"
@@ -112,8 +113,7 @@ function Invoke-PyInstaller(
         "--paths", $AppDir,
         "--distpath", $OutRoot,
         "--workpath", (Join-Path $Root "build\$DistName"),
-        "--specpath", (Join-Path $Root "build\spec"),
-        "--collect-all", "tkinterdnd2"
+        "--specpath", (Join-Path $Root "build\spec")
     )
     $arguments += $ExtraArguments
     $arguments += $Entry
@@ -125,9 +125,7 @@ function Invoke-PyInstaller(
     Write-Host ("产物：{0}  SHA256={1}" -f $target, (Get-Sha256 $target))
 }
 
-if ($Uploader) {
-    Write-Host "`n== 上传端（upload_main.py） =="
-    Assert-File (Join-Path $AppDir "upload_main.py") "上传端入口"
+function Resolve-VerifiedHelperExe {
     $helperExe = Join-Path $HelperDir "caxa_helper.exe"
     if (-not $PlanOnly) {
         Assert-File $helperExe "已按当前源码编译的 CAXA helper"
@@ -147,11 +145,19 @@ if ($Uploader) {
             throw "helper 与当前源码的编译记录不匹配，请先运行 .\build_all.ps1 -Helper -Force。"
         }
     }
+    return $helperExe
+}
+
+if ($Uploader) {
+    Write-Host "`n== 上传端（upload_main.py） =="
+    Assert-File (Join-Path $AppDir "upload_main.py") "上传端入口"
+    $helperExe = Resolve-VerifiedHelperExe
     $iconIco = Join-Path $AppDir "assets\app-icon.ico"
     $iconPng = Join-Path $AppDir "assets\app-icon.png"
     Assert-File $iconIco "上传端 ICO 图标"
     Assert-File $iconPng "上传端 PNG 图标"
     $uploaderExtra = @(
+        "--collect-all", "tkinterdnd2",
         "--icon", $iconIco,
         "--add-data", "$iconIco;assets",
         "--add-data", "$iconPng;assets",
@@ -168,10 +174,42 @@ if ($Uploader) {
         $uploaderExtra
 }
 
+if ($QtPreview) {
+    Write-Host "`n== Qt6 预览版（qt_main.py） =="
+    Assert-File (Join-Path $AppDir "qt_main.py") "Qt6 预览版入口"
+    $helperExe = Resolve-VerifiedHelperExe
+    $iconIco = Join-Path $AppDir "assets\app-icon.ico"
+    $iconPng = Join-Path $AppDir "assets\app-icon.png"
+    Assert-File $iconIco "Qt6 预览版 ICO 图标"
+    Assert-File $iconPng "Qt6 预览版 PNG 图标"
+    $qtExtra = @(
+        "--icon", $iconIco,
+        "--add-data", "$iconIco;assets",
+        "--add-data", "$iconPng;assets",
+        "--collect-all", "pypdfium2",
+        "--exclude-module", "tkinter",
+        "--exclude-module", "_tkinter",
+        "--exclude-module", "tkinterdnd2"
+    )
+    if (Test-Path $helperExe) {
+        $qtExtra += "--add-binary"
+        $qtExtra += "$helperExe;caxa/caxa_helper"
+    }
+    Invoke-PyInstaller `
+        (Join-Path $AppDir "qt_main.py") `
+        "CAXA-Drawing-Uploader-Qt6-Preview" `
+        "qt_preview" `
+        $qtExtra
+}
+
 if ($Recognizer) {
     Write-Host "`n== 识别端（recognize_main.py） =="
     Assert-File (Join-Path $AppDir "recognize_main.py") "识别端入口"
-    Invoke-PyInstaller (Join-Path $AppDir "recognize_main.py") "图纸识别助手" "recognizer"
+    Invoke-PyInstaller `
+        (Join-Path $AppDir "recognize_main.py") `
+        "图纸识别助手" `
+        "recognizer" `
+        @("--collect-all", "tkinterdnd2")
 }
 
 Write-Host "`n完成。产物在 $OutRoot；发布源码请用 pack_source.ps1（默认排除旧 exe）。"
