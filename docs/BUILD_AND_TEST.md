@@ -26,7 +26,9 @@
 
 ## 2. 编译命令
 
-环境要求：PowerShell 7（`pwsh`）、Python 3.11+、PyInstaller、`tkinterdnd2` 与 `.NET Framework 4` x86 `csc.exe`。
+环境要求：PowerShell 7（`pwsh`）、Python 3.11+、PyInstaller、
+`tkinterdnd2`、`Pillow`、`pypdfium2` 与 `.NET Framework 4` x86 `csc.exe`。
+上传端的 PDF 第一页预览通过 `--collect-all pypdfium2` 打包。
 
 ### 2.1 编译 `caxa_helper.exe`（x86）
 
@@ -106,6 +108,7 @@ Get-Content "$env:TEMP\caxa_autoconfirmer.log" -Tail 50
 | **T4** | **独立发起流程与待核实恢复** | 模拟/筛选仅确认上传与关系的记录，或制造 `OP_PENDING` 后使用「核实待定结果」与「发起审核打印」 | 核实窗口不需手填内部 ID，后台自动回读证据或批确认未写入；独立「发起审核打印」不重传 PDF 仅补发关联 `1002+1003` 文档的流程 |
 | **T5** | **仅限本批新建借用原地撤回** *(新增)* | 同批上传并新建一条借用到错误 `03` 整机，**未发流程前**右键选择「撤回 CAXA 借用（仅限本批）…」；另验证已有借用、`reference=False` 归属及已发流程后右键行为 | 仅本批新建 `borrow` 边允许撤回，写前按 `parent_id` 回读且服务端校验 `require_reference=true`；撤回后 CAXA 中该借用边消失而父子 Part/图纸均完好；历史借用、归属边及已发流程任务不可撤回 |
 | **T6** | **弹窗边界与空密码/依赖 PATH** | 清空密码登录未设密测试账号；上传期间手工在 CAXA 客户端开启其他无关弹窗 | 空密码可保存并登录；无关人工弹窗与缺失 EAP PATH 机器均不发生误点或 `0x8007007E` |
+| **T7** | **只读图纸查询与预览** | 分别查询一个 `03` 整机、一个 `04` 组件和一个 `01` 子件；点击左树其他 Part，查看文档表、属性、PDF 预览、工作版本、流程和右键“查看” | 初始树只显示归属上级；点击其他 Part 后右侧切换其文档并显示属性；PDF 第一页可预览；右键打开的文件名与显示名一致；版本大小来自显式下载；流程只显示 `WFProcessInst` |
 
 ---
 

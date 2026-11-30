@@ -1,0 +1,234 @@
+"""Read-only drawing query presentation, cache, and session boundaries."""
+
+from __future__ import annotations
+
+import os
+import unittest
+import importlib.util
+
+import _support
+
+import query_logic
+from query_service import CaxaQueryService, display_filename
+
+
+class QueryLogicTests(unittest.TestCase):
+    def test_cache_filename_uses_display_name_and_sanitizes_windows_chars(self):
+        self.assertEqual(
+            display_filename({"name": "正式 图纸.PDF"}, ".pdf"),
+            "正式 图纸.PDF",
+        )
+        self.assertEqual(
+            display_filename({"name": "A:B/图纸"}, ".pdf"),
+            "A_B_图纸.pdf",
+        )
+
+    def navigation(self):
+        return {
+            "part": {
+                "object_id": 31911,
+                "identity": "04.22.HX18E20H-01",
+                "name": "排气组件",
+            },
+            "own_parents": [
+                {
+                    "parent_id": 300,
+                    "parent_identity": "04.22.HX18E20H",
+                    "parent_name": "一级组件",
+                    "reference": False,
+                }
+            ],
+            "products": [
+                {
+                    "product_id": 1377,
+                    "product_identity": "03.HX21.E20H-01",
+                    "product_name": "HX21 产品",
+                    "folder_paths": ["HX系列"],
+                }
+            ],
+            "children": [
+                {
+                    "child_id": 400,
+                    "child_identity": "04.22.HX18E20H-02",
+                    "child_name": "归属子件",
+                    "reference": False,
+                },
+                {
+                    "child_id": 401,
+                    "child_identity": "04.22.HX18E20H-03",
+                    "child_name": "借用子件",
+                    "reference": True,
+                },
+            ],
+        }
+
+    def test_navigation_shows_only_direct_owned_context_and_both_child_types(self):
+        rows = query_logic.build_navigation_rows(self.navigation())
+        texts = [row["text"] for row in rows]
+        self.assertTrue(any("HX系列" in text for text in texts))
+        self.assertTrue(any("03.HX21.E20H-01" in text for text in texts))
+        self.assertTrue(any("04.22.HX18E20H 一级组件" in text for text in texts))
+        self.assertTrue(any("[归属] 04.22.HX18E20H-02" in text for text in texts))
+        self.assertTrue(any("[借用] 04.22.HX18E20H-03" in text for text in texts))
+        self.assertFalse(any(row["kind"] == "borrow_parent" for row in rows))
+
+    def test_document_categories_and_columns(self):
+        documents = query_logic.normalize_documents(
+            {
+                "documents": [
+                    {
+                        "object_id": 1,
+                        "class_id": 1002,
+                        "name": "A.PDF",
+                        "file_type": "PDF",
+                        "file_size": 2048,
+                    },
+                    {
+                        "object_id": 2,
+                        "class_id": 1003,
+                        "name": "Z03.01.pdf",
+                    },
+                    {
+                        "object_id": 3,
+                        "class_id": 9001,
+                        "class_name": "Drawing3D",
+                        "name": "model.3d",
+                    },
+                    {
+                        "object_id": 4,
+                        "class_id": 9002,
+                        "class_name": "Other",
+                        "name": "other.bin",
+                    },
+                ]
+            }
+        )
+        grouped = query_logic.documents_by_category(documents)
+        self.assertEqual(len(grouped["drawing"]), 1)
+        self.assertEqual(len(grouped["process"]), 1)
+        self.assertEqual(len(grouped["model_3d"]), 1)
+        self.assertEqual(len(grouped["other"]), 1)
+        self.assertEqual(query_logic.format_file_size(2048), "2.0 KB")
+        self.assertTrue(query_logic.is_pdf_document(grouped["drawing"][0]))
+
+    def test_workflow_filters_non_process_objects_and_maps_template(self):
+        workflows = query_logic.normalize_workflows(
+            {
+                "items": [
+                    {
+                        "class_name": "WFProcessInst",
+                        "object_id": 10990,
+                        "name": "",
+                        "state": "2",
+                        "template_id": "1",
+                    },
+                    {
+                        "class_name": "WFWorkitem",
+                        "object_id": 55,
+                    },
+                ]
+            }
+        )
+        self.assertEqual(len(workflows), 1)
+        self.assertEqual(workflows[0]["process_instance_id"], 10990)
+        self.assertEqual(workflows[0]["template"], "审核打印")
+
+
+class FakeBridge:
+    def __init__(self):
+        self.login_calls = []
+        self.calls = []
+        self.stopped = False
+
+    def login(self, server_ip, server_port, user, password):
+        self.login_calls.append((server_ip, server_port, user, password))
+        return {"ok": True}
+
+    def call(self, command, timeout=0):
+        self.calls.append((dict(command), timeout))
+        if command["cmd"] == "download_document_version":
+            output = command["output_dir"]
+            path = os.path.join(output, "测试图纸.PDF")
+            with open(path, "wb") as handle:
+                handle.write(b"%PDF-query")
+            return {
+                "ok": True,
+                "file_path": path,
+                "file_size": 10,
+            }
+        raise AssertionError("unexpected command: %r" % command)
+
+    def stop(self):
+        self.stopped = True
+
+
+class QueryServiceTests(unittest.TestCase):
+    def test_query_session_is_independent_and_download_uses_explicit_cache(self):
+        with _support.temp_dir("query_") as cache_root:
+            bridge = FakeBridge()
+            service = CaxaQueryService(
+                bridge_factory=lambda: bridge,
+                cache_root=cache_root,
+                log=lambda _message: None,
+            )
+            settings = {
+                "server_ip": "offline.invalid",
+                "server_port": 8900,
+                "user": "query-user",
+                "password": "",
+            }
+            service.connect(settings)
+            service.connect(settings)
+            self.assertEqual(
+                bridge.login_calls,
+                [("offline.invalid", 8900, "query-user", "")],
+            )
+            path = service.download_version(
+                {"object_id": 22869, "class_id": 1002, "name": "A.PDF"}
+            )
+            self.assertTrue(os.path.isfile(path))
+            self.assertTrue(path.lower().endswith(".pdf"))
+            self.assertEqual(os.path.basename(path), "A.PDF")
+            self.assertIn(
+                os.path.join("documents", "1002_22869", "vcurrent", "10"),
+                path,
+            )
+            self.assertEqual(
+                bridge.calls[0][0]["cmd"], "download_document_version"
+            )
+            self.assertFalse(
+                any(
+                    os.path.basename(name).startswith(".download-")
+                    for name in os.listdir(service.cache_root)
+                )
+            )
+            service.close()
+            self.assertTrue(bridge.stopped)
+
+    @unittest.skipUnless(
+        importlib.util.find_spec("pypdfium2") is not None,
+        "requires optional pypdfium2 PDF renderer",
+    )
+    def test_pdf_first_page_renders_to_png(self):
+        from PIL import Image
+
+        with _support.temp_dir("query_render_") as root:
+            pdf_path = os.path.join(root, "one-page.pdf")
+            Image.new("RGB", (160, 100), "white").save(
+                pdf_path, "PDF"
+            )
+            service = CaxaQueryService(
+                cache_root=root,
+                log=lambda _message: None,
+            )
+            preview = service.render_pdf_preview(
+                pdf_path, max_width=400, max_height=300
+            )
+            self.assertTrue(os.path.isfile(preview))
+            with Image.open(preview) as image:
+                self.assertGreater(image.width, 0)
+                self.assertGreater(image.height, 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

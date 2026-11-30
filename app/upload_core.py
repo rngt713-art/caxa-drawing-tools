@@ -2717,6 +2717,39 @@ def _task_has_workflow_lock(journal: journal_module.TaskJournal, task_id: str) -
     )
 
 
+def _batch_related_tasks(
+    manifest: dict,
+    account: dict,
+    journal: journal_module.TaskJournal,
+) -> dict[str, dict]:
+    server = str(account.get("ip") or "")
+    port = int(account.get("port") or 0)
+    user = str(account.get("user") or "")
+    tasks_by_id: dict[str, dict] = {}
+    try:
+        digest = content_digest(manifest, account)
+    except Exception:
+        digest = ""
+    if digest:
+        for task in journal.tasks_for_digest(
+            digest=digest, server=server, port=port, user=user
+        ):
+            tasks_by_id[task["task_id"]] = task
+    for rel in (manifest or {}).get("relations") or ():
+        explicit_tid = str(rel.get("batch_task_id") or "").strip()
+        if not explicit_tid or explicit_tid in tasks_by_id:
+            continue
+        task = journal.get_task(explicit_tid)
+        if (
+            task is not None
+            and str(task.get("server") or "") == server
+            and int(task.get("port") or 0) == port
+            and str(task.get("login_user") or "") == user
+        ):
+            tasks_by_id[explicit_tid] = task
+    return tasks_by_id
+
+
 def batch_undoable_borrows(
     manifest: dict,
     account: dict,
@@ -2725,34 +2758,10 @@ def batch_undoable_borrows(
     journal_path: str | None = None,
 ) -> dict[tuple[str, str], dict]:
     """Return batch-created borrow relations that belong to this batch and account."""
-    server = str(account.get("ip") or "")
-    port = int(account.get("port") or 0)
-    user = str(account.get("user") or "")
     owns_journal = journal is None
     journal = journal or journal_module.TaskJournal(journal_path)
     try:
-        tasks_by_id: dict[str, dict] = {}
-        try:
-            digest = content_digest(manifest, account)
-        except Exception:
-            digest = ""
-        if digest:
-            for task in journal.tasks_for_digest(
-                digest=digest, server=server, port=port, user=user
-            ):
-                tasks_by_id[task["task_id"]] = task
-        for rel in (manifest or {}).get("relations") or ():
-            explicit_tid = str(rel.get("batch_task_id") or "").strip()
-            if not explicit_tid or explicit_tid in tasks_by_id:
-                continue
-            task = journal.get_task(explicit_tid)
-            if (
-                task is not None
-                and str(task.get("server") or "") == server
-                and int(task.get("port") or 0) == port
-                and str(task.get("login_user") or "") == user
-            ):
-                tasks_by_id[explicit_tid] = task
+        tasks_by_id = _batch_related_tasks(manifest, account, journal)
 
         result: dict[tuple[str, str], dict] = {}
         for task_id, task in tasks_by_id.items():
@@ -2800,6 +2809,64 @@ def batch_undoable_borrows(
             journal.close()
 
 
+def batch_unlinked_borrows(
+    manifest: dict,
+    account: dict,
+    *,
+    journal=None,
+    journal_path: str | None = None,
+) -> dict[tuple[str, str], dict]:
+    """Return borrow relations already confirmed unlinked for this batch."""
+    owns_journal = journal is None
+    journal = journal or journal_module.TaskJournal(journal_path)
+    try:
+        result: dict[tuple[str, str], dict] = {}
+        reattached_pairs: set[tuple[str, str]] = set()
+        for task_id, task in _batch_related_tasks(
+            manifest, account, journal
+        ).items():
+            for row in journal.operations(task_id, "relation"):
+                if str(row.get("link_type") or "") != "borrow":
+                    continue
+                parent = drawing_bundle.normalize_code(row.get("parent_code"))
+                child = drawing_bundle.normalize_code(row.get("child_code"))
+                if not parent or not child:
+                    continue
+                pair = (parent, child)
+                if row.get("status") == journal_module.OP_OK:
+                    reattached_pairs.add(pair)
+                    continue
+                if row.get("status") != journal_module.OP_UNLINKED:
+                    continue
+                if pair in reattached_pairs:
+                    continue
+                payload = _safe_json_dict(row.get("detail"))
+                if not payload.get("unlinked"):
+                    continue
+                try:
+                    unlinked_link_id = int(
+                        payload.get("unlinked_link_id")
+                        or row.get("remote_id")
+                        or 0
+                    )
+                except (TypeError, ValueError):
+                    unlinked_link_id = 0
+                result.setdefault(
+                    (parent, child),
+                    {
+                        "task_id": task_id,
+                        "task_digest": str(task.get("digest") or ""),
+                        "parent_code": parent,
+                        "child_code": child,
+                        "link_id": unlinked_link_id,
+                    },
+                )
+        return result
+    finally:
+        if owns_journal:
+            journal.close()
+
+
 def undo_batch_borrow(
     manifest: dict,
     account: dict,
@@ -2833,7 +2900,11 @@ def undo_batch_borrow(
                 content_lock = journal.run_lock(content_lock_key(digest, account))
                 content_lock.__enter__()
             except journal_module.JournalBusy as exc:
-                raise PendingVerificationError(str(exc)) from exc
+                raise CaxaError(
+                    "当前批次正在执行其他任务，暂不能撤回借用；请稍后重试",
+                    stage="undo_borrow_busy",
+                    detail=str(exc),
+                ) from exc
 
         undoable = batch_undoable_borrows(manifest, account, journal=journal)
         desc = undoable.get((parent_code, child_code))
@@ -2853,11 +2924,19 @@ def undo_batch_borrow(
             lock = journal.run_lock(target_task_id)
             lock.__enter__()
         except journal_module.JournalBusy as exc:
-            raise PendingVerificationError(str(exc)) from exc
+            raise CaxaError(
+                "目标任务正在执行其他操作，暂不能撤回借用；请稍后重试",
+                stage="undo_borrow_busy",
+                detail=str(exc),
+            ) from exc
 
         pending = journal.pending_operations(target_task_id)
         if pending:
-            raise _pending_error(pending)
+            raise CaxaError(
+                "本批存在 %d 项待核实操作，请先在“核实待定结果”中处理后再撤回借用"
+                % len(pending),
+                stage="undo_borrow_pending_block",
+            )
 
         bridge = CaxaBridge()
         prepare_device_plm_com_registration(bridge, journal, log=log)

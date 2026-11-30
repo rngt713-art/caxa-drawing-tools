@@ -154,7 +154,8 @@ if ($Uploader) {
     $uploaderExtra = @(
         "--icon", $iconIco,
         "--add-data", "$iconIco;assets",
-        "--add-data", "$iconPng;assets"
+        "--add-data", "$iconPng;assets",
+        "--collect-all", "pypdfium2"
     )
     if (Test-Path $helperExe) {
         $uploaderExtra += "--add-binary"

@@ -3,11 +3,13 @@
 import json
 import os
 import unittest
+from unittest.mock import patch
 
 import _support
 import journal as journal_module
 import recovery_verifier
 import upload_core
+import upload_ui_logic
 from caxa.bridge import CaxaError
 from caxa.uploader import CaxaUploader
 
@@ -222,11 +224,28 @@ class UndoBatchBorrowTests(unittest.TestCase):
             manifest, _support.ACCOUNT, journal_path=self.journal_path
         )
         self.assertEqual(undoable_after, {})
+        unlinked = upload_core.batch_unlinked_borrows(
+            manifest, _support.ACCOUNT, journal_path=self.journal_path
+        )
+        self.assertIn(("03.HW.001", "04.001"), unlinked)
+        reloaded = upload_ui_logic.remove_unlinked_relation(
+            manifest["relations"],
+            manifest.get("manual_borrows") or [],
+            "03.HW.001",
+            "04.001",
+        )
+        self.assertEqual(reloaded["relations"], [])
 
         # Re-uploading with the corrected plan cleanly recreates the borrow link.
         re_result = self._run_real_uploader(manifest, bridge)
         self.assertTrue(re_result["ok"])
         self.assertEqual(len(bridge.links_by_parent.get(100) or []), 1)
+        unlinked_after_reattach = upload_core.batch_unlinked_borrows(
+            manifest, _support.ACCOUNT, journal_path=self.journal_path
+        )
+        self.assertNotIn(
+            ("03.HW.001", "04.001"), unlinked_after_reattach
+        )
 
     def test_existing_borrow_and_own_relations_are_refused(self):
         bridge = _BatchBorrowFakeBridge()
@@ -364,6 +383,112 @@ class UndoBatchBorrowTests(unittest.TestCase):
             )
             with self.assertRaises(recovery_verifier.RecoveryEvidenceError):
                 verifier.verify_relation(op)
+
+    def test_busy_lock_blocks_without_creating_pending_relation(self):
+        manifest = _support.make_manifest([], relations=[])
+        manifest["batch_id"] = "busy-batch"
+        with patch.object(
+            journal_module.TaskJournal,
+            "run_lock",
+            side_effect=journal_module.JournalBusy("busy"),
+        ):
+            with self.assertRaises(CaxaError) as caught:
+                upload_core.undo_batch_borrow(
+                    manifest,
+                    _support.ACCOUNT,
+                    "03.HW.001",
+                    "04.001",
+                    journal_path=os.path.join(self.root, "busy.sqlite3"),
+                    log=lambda *a: None,
+                )
+        self.assertEqual(caught.exception.stage, "undo_borrow_busy")
+        self.assertNotIsInstance(
+            caught.exception, upload_core.PendingVerificationError
+        )
+
+    def test_existing_pending_operation_blocks_without_unlink_attempt(self):
+        bridge = _BatchBorrowFakeBridge()
+        item_p = _support.make_item(
+            self.root, "03.HW.001", "整机", kind="machine_drawing", machine="03.HW.001"
+        )
+        item_c = _support.make_item(self.root, "04.001", "组件", kind="component")
+        manifest = _support.make_manifest(
+            [item_p, item_c],
+            relations=[
+                _support.relation("03.HW.001", "04.001", "borrow", manual_override=True)
+            ],
+        )
+        result = self._run_real_uploader(manifest, bridge)
+        with journal_module.TaskJournal(self.journal_path) as state:
+            state.record_operation(
+                result["task_id"],
+                "upload",
+                "other-pending",
+                status=journal_module.OP_PENDING,
+            )
+        with _support.patch_core(fake_bridge=bridge, fake_uploader_cls=CaxaUploader):
+            with self.assertRaises(CaxaError) as caught:
+                upload_core.undo_batch_borrow(
+                    manifest,
+                    _support.ACCOUNT,
+                    "03.HW.001",
+                    "04.001",
+                    journal_path=self.journal_path,
+                    log=lambda *a: None,
+                )
+        self.assertEqual(
+            caught.exception.stage, "undo_borrow_pending_block"
+        )
+        self.assertEqual(bridge.unlink_calls, [])
+
+    def test_newer_successful_reattach_overrides_older_unlink_tombstone(self):
+        manifest = _support.make_manifest(
+            [],
+            relations=[
+                _support.relation(
+                    "03.HW.001", "04.001", "borrow", manual_override=True
+                )
+            ],
+        )
+        manifest["batch_id"] = "reattach-batch"
+        digest = upload_core.content_digest(manifest, _support.ACCOUNT)
+        with journal_module.TaskJournal(self.journal_path) as state:
+            old_task = state.create_task(
+                digest=digest,
+                server=_support.ACCOUNT["ip"],
+                port=_support.ACCOUNT["port"],
+                user=_support.ACCOUNT["user"],
+            )
+            new_task = state.create_task(
+                digest=digest,
+                server=_support.ACCOUNT["ip"],
+                port=_support.ACCOUNT["port"],
+                user=_support.ACCOUNT["user"],
+            )
+            state.record_operation(
+                old_task["task_id"],
+                "relation",
+                "03.HW.001|04.001",
+                status=journal_module.OP_UNLINKED,
+                parent_code="03.HW.001",
+                child_code="04.001",
+                link_type="borrow",
+                detail=json.dumps({"unlinked": True}),
+            )
+            state.record_operation(
+                new_task["task_id"],
+                "relation",
+                "03.HW.001|04.001",
+                status=journal_module.OP_OK,
+                parent_code="03.HW.001",
+                child_code="04.001",
+                link_type="borrow",
+                detail=json.dumps({"created_by_batch": True}),
+            )
+        unlinked = upload_core.batch_unlinked_borrows(
+            manifest, _support.ACCOUNT, journal_path=self.journal_path
+        )
+        self.assertNotIn(("03.HW.001", "04.001"), unlinked)
 
 
 if __name__ == "__main__":

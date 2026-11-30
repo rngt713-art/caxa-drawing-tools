@@ -24,6 +24,49 @@ class UIAcceptance(unittest.TestCase):
         a.add_pdfs([str(self.f)]); self.assertEqual(len(a.items),1)
         self.assertTrue(all(str(b.cget('state'))=='disabled' for b in a.action_buttons))
         a.set_busy(False); self.assertTrue(all(str(b.cget('state'))=='normal' for b in a.action_buttons))
+    def test_query_tab_uses_independent_busy_state_and_fixed_menu(self):
+        a=self.app
+        tabs=[a.notebook.tab(tab,'text') for tab in a.notebook.tabs()]
+        self.assertEqual(tabs,['上传','图纸查询'])
+        a.set_busy(True)
+        self.assertEqual(str(a.query_view.search_button.cget('state')),'normal')
+        self.assertEqual(str(a.query_view.cget('style')),'Workspace.TFrame')
+        self.assertEqual(str(a.query_view.search_button.cget('style')),'Upload.TButton')
+        self.assertEqual(str(a.query_view.nav_tree.cget('style')),'Drawings.Treeview')
+        self.assertTrue(a.query_view.nav_tree.bind('<<TreeviewSelect>>'))
+        labels=[a.query_view.document_menu.entrycget(i,'label') for i in range(3)]
+        self.assertEqual(labels,['查看','工作版本','流程'])
+        self.assertEqual(a.query_view.document_menu.index('end'),2)
+        before=a.ip_var.get()
+        a.query_view.reuse_var.set(False)
+        a.query_view._refresh_config_mode()
+        self.assertEqual(
+            a.query_view._independent_widgets[0].winfo_manager(),
+            "grid",
+        )
+        self.assertEqual(a.ip_var.get(),before)
+        a.query_view._show_part_properties({
+            'part': {
+                'object_id': 44510,
+                'identity': '03.HX21.E20H-03L',
+                'name': '呼吸空气压缩机',
+                'MaterialNo': '03.HX21.E20H-03L',
+            },
+            'own_parents': [],
+            'children': [
+                {'reference': False},
+                {'reference': True},
+            ],
+            'products': [{
+                'product_identity': '03.HX21.E20H-01',
+                'product_name': 'HX345E',
+                'folder_paths': ['HX系列'],
+            }],
+        })
+        self.assertIn(
+            '所选零件属性',
+            a.query_view.lower_title_var.get(),
+        )
     def test_collapsible_panels_preserve_settings_and_log(self):
         a = self.app
         self.assertEqual(a.settings_frame.winfo_manager(), "pack")
@@ -65,13 +108,14 @@ class UIAcceptance(unittest.TestCase):
         with patch.object(ui.drawing_bundle,'load_bundle') as loader:
             a._load_bundle_from_path('unused');self.assertFalse(loader.called)
     def test_event_handler_error_still_reschedules_polling(self):
-        a=self.app
+        a=self.app; scheduled=a._poll_after_id
         a.events.put(('refresh',None))
         with patch.object(a,'refresh_tree',side_effect=RuntimeError('boom')), patch.object(
             a,'after',return_value='next'
         ) as after:
             a._poll_events()
         after.assert_called_once_with(150,a._poll_events)
+        a._poll_after_id=scheduled
     def test_duplicate_policy_uses_chinese_labels(self):
         a=self.app
         self.assertEqual(tuple(a.duplicate_combo.cget('values')),('升版','复用'))
@@ -728,4 +772,31 @@ class UIAcceptance(unittest.TestCase):
                 self.assertIn('撤回 CAXA 借用（仅限本批）…',fake.labels)
             else:
                 self.assertNotIn('撤回 CAXA 借用（仅限本批）…',fake.labels)
+    def test_reload_removes_persisted_unlinked_batch_borrow(self):
+        a=self.app
+        parent=Path(self.tmp.name)/'03.HW.001 整机.pdf'
+        child=Path(self.tmp.name)/'04.001 组件.pdf'
+        parent.write_bytes(b'PDF-P')
+        child.write_bytes(b'PDF-C')
+        a.add_pdfs([str(parent)])
+        a.add_pdfs([str(child)],parent_code='03.HW.001')
+        relation=next(
+            rel for rel in a.relations
+            if rel['parent_code']=='03.HW.001' and rel['child_code']=='04.001'
+        )
+        relation['link_type']='borrow'
+        relation['manual_override']=True
+        a.ip_var.set('192.0.2.1')
+        a.user_var.set('test')
+        a.port_var.set('8900')
+        with patch.object(
+            ui,'batch_unlinked_borrows',
+            return_value={('03.HW.001','04.001'):{'task_id':'T1'}},
+        ), patch.object(ui,'batch_undoable_borrows',return_value={}):
+            a._hydrate_batch_undoable_borrows()
+        self.assertFalse(any(
+            rel.get('parent_code')=='03.HW.001'
+            and rel.get('child_code')=='04.001'
+            for rel in a.relations
+        ))
 if __name__=='__main__':unittest.main(verbosity=2)

@@ -35,6 +35,7 @@ import upload_ui_logic as ui_logic  # noqa: E402
 from upload_core import (  # noqa: E402
     PendingVerificationError,
     apply_manual_borrows,
+    batch_unlinked_borrows,
     batch_undoable_borrows,
     collect_machine_targets,
     content_digest,
@@ -50,6 +51,7 @@ from recovery_verifier import (  # noqa: E402
 )
 import update_checker  # noqa: E402
 from version import __version__  # noqa: E402
+from query_view import DrawingQueryView  # noqa: E402
 
 
 KIND_LABEL = drawing_bundle.ITEM_KIND_LABELS
@@ -323,7 +325,7 @@ def choose_pending_recovery_action(parent, pending_tasks):
 class UploadApp(TkinterDnD.Tk):
     def __init__(self):
         super().__init__()
-        self.title("CAXA 图纸上传助手 v%s" % __version__)
+        self.title("CAXA 图纸工具 v%s" % __version__)
         self.geometry("1240x780")
         self.cfg = config.load()
         self.manifest_path = None
@@ -427,7 +429,13 @@ class UploadApp(TkinterDnD.Tk):
             foreground=[("selected", "#122d46")],
         )
 
-        workspace = ttk.Frame(self, padding=12, style="Workspace.TFrame")
+        self.notebook = ttk.Notebook(self)
+        self.notebook.pack(fill="both", expand=True)
+        self.upload_page = ttk.Frame(self.notebook)
+        self.notebook.add(self.upload_page, text="上传")
+        workspace = ttk.Frame(
+            self.upload_page, padding=12, style="Workspace.TFrame"
+        )
         workspace.pack(fill="both", expand=True)
         self.top_frame = ttk.Frame(workspace, style="Panel.TFrame")
         self.top_frame.pack(fill="x")
@@ -512,6 +520,8 @@ class UploadApp(TkinterDnD.Tk):
         self.dnd_bind("<<DropEnter>>", self._on_drop_hover, add="+")
         self.dnd_bind("<<DropPosition>>", self._on_drop_hover, add="+")
         self.dnd_bind("<<DropLeave>>", lambda _event: self._set_drag_target(""), add="+")
+        self.query_view = DrawingQueryView(self.notebook, self)
+        self.notebook.add(self.query_view, text="图纸查询")
 
     def _build_connection_settings(self):
         settings = ttk.Frame(self.top_frame, style="Panel.TFrame", padding=(14, 2, 14, 12))
@@ -681,6 +691,9 @@ class UploadApp(TkinterDnD.Tk):
 
     def _poll_events(self):
         try:
+            query_view = getattr(self, "query_view", None)
+            if query_view is not None:
+                query_view.poll_events_once()
             while True:
                 kind, payload = self.events.get_nowait()
                 if kind == "log":
@@ -1111,6 +1124,12 @@ class UploadApp(TkinterDnD.Tk):
                 pass
 
     def destroy(self):
+        query_view = getattr(self, "query_view", None)
+        if query_view is not None:
+            try:
+                query_view.shutdown()
+            except Exception:
+                pass
         if self._update_after_id is not None:
             try:
                 self.after_cancel(self._update_after_id)
@@ -1454,6 +1473,12 @@ class UploadApp(TkinterDnD.Tk):
         messagebox.showerror("更新启动失败", message)
 
     def _on_drop(self, event):
+        try:
+            if self.notebook.select() != str(self.upload_page):
+                self.status_var.set("请切换到“上传”页后再拖入 PDF。")
+                return
+        except (AttributeError, tk.TclError):
+            pass
         try:
             paths = self.tk.splitlist(event.data)
         except Exception:
@@ -3603,9 +3628,27 @@ class UploadApp(TkinterDnD.Tk):
         if not ip or not user or port <= 0:
             return
         try:
+            account = {"ip": ip, "port": port, "user": user, "password": ""}
+            unlinked = batch_unlinked_borrows(
+                self.bundle,
+                account,
+            )
+            for parent_code, child_code in sorted(unlinked):
+                cleaned = ui_logic.remove_unlinked_relation(
+                    self.relations,
+                    self.manual_borrows,
+                    parent_code,
+                    child_code,
+                )
+                self.relations = cleaned["relations"]
+                self.manual_borrows = cleaned["manual_borrows"]
+            if unlinked:
+                self.bundle["relations"] = self.relations
+                self.bundle["manual_borrows"] = self.manual_borrows
+                self._sync_relation_item_fields()
             undoable = batch_undoable_borrows(
                 self.bundle,
-                {"ip": ip, "port": port, "user": user, "password": ""},
+                account,
             )
             ui_logic.hydrate_batch_undoable_borrows(self.relations, undoable)
         except Exception:

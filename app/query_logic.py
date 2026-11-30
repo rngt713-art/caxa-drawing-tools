@@ -1,0 +1,494 @@
+"""Pure presentation logic for the read-only CAXA drawing query page."""
+
+from __future__ import annotations
+
+import os
+from collections.abc import Iterable
+
+
+DOCUMENT_TABS = (
+    ("drawing", "图纸"),
+    ("process", "工艺文档"),
+    ("model_3d", "3D文档"),
+    ("other", "其它"),
+)
+
+DOCUMENT_COLUMNS = (
+    "index",
+    "name",
+    "file_state",
+    "file_type",
+    "file_size",
+    "redline",
+    "creation_date",
+    "creator",
+)
+
+VERSION_COLUMNS = (
+    "index",
+    "iterator_no",
+    "creator",
+    "creation_date",
+    "description",
+    "file_size",
+    "baseline",
+)
+
+WORKFLOW_COLUMNS = (
+    "index",
+    "name",
+    "description",
+    "state",
+    "creator",
+    "creation_date",
+    "template",
+)
+
+
+def _text(value) -> str:
+    return str(value or "").strip()
+
+
+def _int_id(value) -> int:
+    try:
+        return int(value or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _dict_rows(values) -> list[dict]:
+    if not isinstance(values, Iterable) or isinstance(values, (str, bytes, dict)):
+        return []
+    return [dict(value) for value in values if isinstance(value, dict)]
+
+
+def _dedupe(values, *, casefold: bool = False) -> list[str]:
+    result = []
+    seen = set()
+    for value in values:
+        text = _text(value)
+        if not text:
+            continue
+        key = text.casefold() if casefold else text
+        if key in seen:
+            continue
+        seen.add(key)
+        result.append(text)
+    return result
+
+
+def normalize_folder_paths(product: dict) -> list[str]:
+    paths = []
+    for value in list(product.get("folder_paths") or []) + [
+        product.get("folder_path")
+    ]:
+        normalized = "/".join(
+            part.strip()
+            for part in _text(value).replace("\\", "/").split("/")
+            if part.strip()
+        )
+        if normalized:
+            paths.append(normalized)
+    return _dedupe(paths, casefold=True)
+
+
+def normalize_navigation(payload: dict) -> dict:
+    """Normalize helper output while preserving all evidence fields."""
+    part = dict(payload.get("part") or {})
+    part["object_id"] = _int_id(part.get("object_id") or payload.get("part_id"))
+    part["identity"] = _text(part.get("identity"))
+    part["name"] = _text(part.get("name"))
+
+    own_parents = []
+    for raw in _dict_rows(payload.get("own_parents")):
+        row = dict(raw)
+        if bool(row.get("reference")):
+            continue
+        row["parent_id"] = _int_id(
+            row.get("parent_id") or row.get("sub_id") or row.get("object_id")
+        )
+        row["parent_identity"] = _text(
+            row.get("parent_identity") or row.get("identity")
+        )
+        row["parent_name"] = _text(row.get("parent_name") or row.get("name"))
+        own_parents.append(row)
+
+    children = []
+    for raw in _dict_rows(payload.get("children")):
+        row = dict(raw)
+        row["child_id"] = _int_id(
+            row.get("child_id") or row.get("sub_id") or row.get("object_id")
+        )
+        row["child_identity"] = _text(
+            row.get("child_identity") or row.get("sub_identity")
+        )
+        row["child_name"] = _text(
+            row.get("child_name") or row.get("sub_name")
+        )
+        row["reference"] = bool(row.get("reference"))
+        children.append(row)
+
+    products = []
+    seen_products = set()
+    for raw in _dict_rows(payload.get("products")):
+        row = dict(raw)
+        product_id = _int_id(row.get("product_id") or row.get("object_id"))
+        if product_id <= 0:
+            continue
+        row["product_id"] = product_id
+        row["product_identity"] = _text(
+            row.get("product_identity") or row.get("identity")
+        )
+        row["product_name"] = _text(
+            row.get("product_name") or row.get("name")
+        )
+        row["folder_paths"] = normalize_folder_paths(row)
+        key = (product_id, tuple(row["folder_paths"]))
+        if key in seen_products:
+            continue
+        seen_products.add(key)
+        products.append(row)
+
+    return {
+        "part": part,
+        "own_parents": own_parents,
+        "children": children,
+        "products": products,
+        "warnings": [
+            _text(value)
+            for value in payload.get("warnings") or []
+            if _text(value)
+        ],
+    }
+
+
+def _part_label(identity: str, name: str, prefix: str = "") -> str:
+    details = " ".join(value for value in (_text(identity), _text(name)) if value)
+    return (prefix + " " + details).strip() if prefix else details
+
+
+def build_navigation_rows(navigation: dict) -> list[dict]:
+    """Build the finite ProductFolder/Product/parent/part/children tree."""
+    navigation = normalize_navigation(navigation)
+    part = navigation["part"]
+    part_id = part["object_id"]
+    rows = []
+    seen_folder_paths = set()
+
+    def add_row(iid, parent, text, kind, data=None, tags=()):
+        rows.append(
+            {
+                "iid": iid,
+                "parent": parent,
+                "text": text,
+                "kind": kind,
+                "data": data or {},
+                "tags": tuple(tags),
+            }
+        )
+
+    def add_folder_path(path):
+        segments = [value for value in path.split("/") if value]
+        parent = ""
+        accumulated = []
+        for segment in segments:
+            accumulated.append(segment)
+            key = "/".join(accumulated)
+            iid = "folder:" + key.casefold()
+            if key.casefold() not in seen_folder_paths:
+                add_row(iid, parent, segment, "folder", {"path": key}, ("folder",))
+                seen_folder_paths.add(key.casefold())
+            parent = iid
+        return parent
+
+    inserted_parts = set()
+
+    def add_search_part(parent_iid, suffix):
+        search_iid = "part:%s" % suffix
+        if search_iid in inserted_parts:
+            return
+        inserted_parts.add(search_iid)
+        add_row(
+            search_iid,
+            parent_iid,
+            _part_label(part["identity"], part["name"], "原件"),
+            "part",
+            part,
+            ("part",),
+        )
+        for child_index, child in enumerate(navigation["children"]):
+            relation = "借用" if child["reference"] else "归属"
+            add_row(
+                "child:%s:%s:%s" % (suffix, child["child_id"], child_index),
+                search_iid,
+                _part_label(
+                    child["child_identity"],
+                    child["child_name"],
+                    "[%s]" % relation,
+                ),
+                "child_borrow" if child["reference"] else "child_own",
+                child,
+                (
+                    "child_borrow"
+                    if child["reference"]
+                    else "child_own"
+                ),
+            )
+
+    product_contexts = navigation["products"]
+    if not product_contexts:
+        product_contexts = [
+            {
+                "product_id": 0,
+                "product_identity": "",
+                "product_name": "",
+                "folder_paths": [],
+            }
+        ]
+
+    for product_index, product in enumerate(product_contexts):
+        product_id = int(product["product_id"])
+        paths = product.get("folder_paths") or [""]
+        for path_index, path in enumerate(paths):
+            folder_parent = add_folder_path(path)
+            product_key = "%s:%s:%s" % (product_id, path_index, product_index)
+            product_iid = "product:" + product_key
+            if product_id:
+                product_text = _part_label(
+                    product.get("product_identity"),
+                    product.get("product_name"),
+                    "产品",
+                )
+                add_row(
+                    product_iid,
+                    folder_parent,
+                    product_text,
+                    "product",
+                    product,
+                    ("product",),
+                )
+                part_parent = product_iid
+            else:
+                part_parent = ""
+
+            own_parents = navigation["own_parents"]
+            if own_parents:
+                for parent_index, parent in enumerate(own_parents):
+                    parent_id = parent["parent_id"]
+                    parent_iid = "parent:%s:%s" % (
+                        product_key,
+                        parent_id or parent_index,
+                    )
+                    add_row(
+                        parent_iid,
+                        part_parent,
+                        _part_label(
+                            parent["parent_identity"],
+                            parent["parent_name"],
+                            "归属上级",
+                        ),
+                        "parent",
+                        parent,
+                        ("parent",),
+                    )
+                    add_search_part(
+                        parent_iid,
+                        product_key + ":" + str(parent_index),
+                    )
+            else:
+                add_search_part(part_parent, product_key + ":root")
+
+    if not any(row["kind"] == "part" for row in rows):
+        add_search_part("", "fallback")
+
+    return rows
+
+
+def format_file_size(value) -> str:
+    try:
+        size = int(value)
+    except (TypeError, ValueError):
+        return ""
+    if size < 0:
+        return ""
+    units = ("B", "KB", "MB", "GB", "TB")
+    amount = float(size)
+    for unit in units:
+        if amount < 1024 or unit == units[-1]:
+            if unit == "B":
+                return "%d B" % size
+            return "%.1f %s" % (amount, unit)
+        amount /= 1024.0
+    return "%d B" % size
+
+
+def document_category(document: dict) -> str:
+    class_id = _int_id(document.get("class_id"))
+    class_name = _text(document.get("class_name")).casefold()
+    file_type = _text(document.get("file_type")).casefold()
+    if class_id == 1003 or "capp" in class_name or "process" in class_name:
+        return "process"
+    if "3d" in class_name or "三维" in class_name:
+        return "model_3d"
+    if class_id == 1002 or "drawing" in class_name or file_type in (
+        "pdf",
+        "exb",
+        "dwg",
+        "dxf",
+    ):
+        return "drawing"
+    return "other"
+
+
+def normalize_documents(payload: dict) -> list[dict]:
+    documents = []
+    seen = set()
+    for raw in _dict_rows(payload.get("documents")):
+        document = dict(raw)
+        object_id = _int_id(document.get("object_id"))
+        if object_id <= 0:
+            continue
+        class_id = _int_id(document.get("class_id"))
+        key = (class_id, object_id)
+        if key in seen:
+            continue
+        seen.add(key)
+        document["object_id"] = object_id
+        document["class_id"] = class_id
+        document["name"] = _text(
+            document.get("name") or document.get("file_name")
+        )
+        document["file_name"] = _text(document.get("file_name"))
+        document["file_type"] = _text(
+            document.get("file_type")
+            or os.path.splitext(document["name"])[1].lstrip(".")
+        ).upper()
+        document["file_state"] = _text(
+            document.get("file_state")
+            or document.get("state")
+            or document.get("WfState")
+        )
+        document["creator"] = _text(document.get("creator"))
+        document["creation_date"] = _text(document.get("creation_date"))
+        document["description"] = _text(document.get("description"))
+        document["redline"] = _text(
+            document.get("redline")
+            or document.get("red_line")
+            or document.get("annotation")
+        )
+        document["file_size"] = _int_id(document.get("file_size"))
+        document["category"] = document_category(document)
+        documents.append(document)
+    documents.sort(
+        key=lambda row: (
+            DOCUMENT_TABS.index(
+                next(
+                    item
+                    for item in DOCUMENT_TABS
+                    if item[0] == row["category"]
+                )
+            ),
+            row["name"].casefold(),
+            row["object_id"],
+        )
+    )
+    return documents
+
+
+def documents_by_category(documents: Iterable[dict]) -> dict[str, list[dict]]:
+    result = {key: [] for key, _label in DOCUMENT_TABS}
+    for document in documents:
+        result.setdefault(document_category(document), []).append(document)
+    return result
+
+
+def is_pdf_document(document: dict) -> bool:
+    file_type = _text(document.get("file_type")).casefold()
+    name = _text(document.get("name") or document.get("file_name"))
+    return file_type == "pdf" or name.casefold().endswith(".pdf")
+
+
+def template_label(value) -> str:
+    text = _text(value)
+    if text == "1":
+        return "审核打印"
+    return ("模板 %s" % text) if text else ""
+
+
+def workflow_state_label(value) -> str:
+    text = _text(value)
+    return {
+        "0": "未启动/已创建",
+        "1": "排队中",
+        "2": "运行中",
+        "3": "已完成",
+        "OPEN__RUNNING": "运行中",
+        "CLOSED__COMPLETED": "已完成",
+    }.get(text.upper(), text)
+
+
+def history_baseline(row: dict) -> str:
+    for key in ("baseline", "Baseline", "is_baseline", "IsBaseline"):
+        if key not in row:
+            continue
+        value = row.get(key)
+        if isinstance(value, bool):
+            return "是" if value else "否"
+        text = _text(value)
+        if text:
+            return text
+    source = _text(row.get("SourceIterator") or row.get("source_iterator"))
+    return "源版本 %s" % source if source and source != "-1" else ""
+
+
+def normalize_versions(payload: dict, downloaded_sizes: dict[int, int]) -> list[dict]:
+    versions = []
+    for raw in _dict_rows(payload.get("history")):
+        row = dict(raw)
+        object_id = _int_id(row.get("ObjectID") or row.get("object_id"))
+        row["object_id"] = object_id
+        row["iterator_no"] = _text(
+            row.get("IteratorNo") or row.get("iterator_no")
+        )
+        row["creator"] = _text(row.get("Creator") or row.get("creator"))
+        row["creation_date"] = _text(
+            row.get("CreationDate") or row.get("creation_date")
+        )
+        row["description"] = _text(
+            row.get("Description") or row.get("description")
+        )
+        row["baseline"] = history_baseline(row)
+        row["file_size"] = _int_id(downloaded_sizes.get(object_id))
+        versions.append(row)
+    return versions
+
+
+def normalize_workflows(payload: dict) -> list[dict]:
+    workflows = []
+    for raw in _dict_rows(payload.get("items")):
+        row = dict(raw)
+        if _text(row.get("class_name")).casefold() != "wfprocessinst":
+            continue
+        process_id = _int_id(
+            row.get("process_instance_id")
+            or row.get("object_id")
+        )
+        if process_id <= 0:
+            continue
+        row["process_instance_id"] = process_id
+        row["name"] = _text(row.get("name"))
+        row["description"] = _text(row.get("description"))
+        row["state"] = workflow_state_label(
+            row.get("state") or row.get("process_state")
+        )
+        row["creator"] = _text(row.get("creator"))
+        row["creation_date"] = _text(
+            row.get("creation_date")
+            or row.get("creationdate")
+            or row.get("start_time")
+        )
+        template_id = row.get("template_id")
+        row["template_id"] = _text(template_id)
+        row["template"] = template_label(template_id)
+        workflows.append(row)
+    return workflows

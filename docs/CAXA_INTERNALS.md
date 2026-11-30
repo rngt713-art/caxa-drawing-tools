@@ -109,3 +109,108 @@
 - 高级查询 SQL 抓包原文：[caxa_advanced_search_capture_20261126.md](archive/caxa_advanced_search_capture_20261126.md)
 - `LinkSubPart` 空引用事故日志：[INCIDENT_20261121_LINKSUBPART.md](archive/INCIDENT_20261121_LINKSUBPART.md)
 - 早期业务与真机发现原文：[BUSINESS_AND_CAXA_FINDINGS_20261106.md](archive/BUSINESS_AND_CAXA_FINDINGS_20261106.md)
+
+## 8. 图纸查询、版本、流程与本地查看
+
+### 8.1 Drawing/CappDocument 属性
+
+`class_attributes(1002)` 和 `class_attributes(1003)` 均包含：
+
+- `drawno`, `location`, `filetype`, `pageno`, `pagesize`, `checker`,
+  `verifyman`, `name`, `description`, `creator`, `creationdate`,
+  `lastmodifier`, `lastmodifydate`, `state`, `checkoutflag`, `WfState`。
+
+现场 Drawing `22869` 的 `WfState=结束`、`creator=王迟瑞`、
+`filetype=PDF`，说明列表状态和创建信息可直接读取。
+
+### 8.2 历史版本与临时文件
+
+`drawing_history` 返回 `EAP2DDrawingIteratorEntity`。每个历史项包含：
+
+- `ObjectID`
+- `IteratorNo`
+- `Creator` / `CreationDate`
+- `Description`
+- `FileType`
+- `TempFilePath`
+
+样例：
+
+`...\CAXA EAP\1.0\temp~~\3221-62940\04.22.HX18E20H-01 排气组件.PDF`
+
+2026-11-30 再次现场只读核验时，样例的三个 `TempFilePath` 已经全部不存在，
+证明该路径只能当临时线索，不能作为长期缓存或“查看”源。
+
+#### 8.2.1 `DownLoadFile` 参数与版本下载
+
+`IEAPDrawingEntity.DownLoadFile(string filePath, bool IsConvert)` 和
+`IEAPDrawingIteratorEntity.DownLoadFile(string filePath, bool IsConvert)`
+的参数名虽然是 `filePath`，但其内部先调用 `Path.GetDirectoryName(filepath)`，
+随后交给 `IDocmentManager.DownloadIterationFile(iterator, filepath, IsConvert)`。
+因此必须传入**完整目标文件路径**，不能传目录；传目录时返回失败且不生成文件。
+
+查询页为每次下载创建唯一的 `.download-*` 临时目录，helper 返回真实写入文件后，
+Python 再以 `document_id + version_object_id + size + extension` 命名移动到
+`%LOCALAPPDATA%\caxa_query_cache`。历史版本分别调用对应
+`EAP2DDrawingIteratorEntity`，当前版本调用 `IEAPDrawingEntity`。
+
+### 8.3 Part 真实上级与 Product 上下文
+
+- `IEAPPartEntity.ParentParts()` 在 2011r3 的部分对象上返回字段全空的占位行；
+  `ParentProducts()` 也可能为空。
+- 真实上级使用 `PartPartLink(1037)` 高级查询：
+  - `condition.QueriedClassID = 1037`
+  - 查询角色 B 为 `SubAssemblyPart`，目标 Part 类为 `Part`，
+    `IdentityNo` 精确匹配
+  - 原始查询角色 A 为 `ParentAssemblyPart`
+  - 结果 `RoleAObject` 是真实上级 Part，`RoleBObject` 是查询 Part
+  - Part2Part 借用标志属性名是小写 `reference`
+- 整机/根 Part 的实际 Product 使用 `ProductPartLink(1036)`：
+  - 查询角色 B `TopAssemblyInProd` 精确匹配总装 Part
+  - 原始查询角色 A `ProdWithTopAssembly` 返回 Product
+- `01/02/04` 固定 Product 先按 Product `IdentityNo` 精确查询；未命中时才走
+  总装关系全库查询。现场 `03.HT.HGB05-05025B` 命中 Product `687`，
+  `03.HX21.E20H-03L` 命中 Product `1377`。
+- 查询页向上寻找 Product 时只沿 `reference=False` 的归属边；借用上级不进入
+  初始左树。
+- ProductFolder 路径不能为一次查询递归构建全库目录索引。实测首次查询因此耗时
+  约 `34.9s`，同会话第二次因索引已缓存降到 `0.195s`。正确快路径是：
+  - `IEAPProductEntity.RelatedProductFolders()` 取当前 Product 的直接目录；
+  - `IEAPProductFolderEntity.Parent` 逐级向上拼接实际路径；
+  - 只在已有完整目录索引时才复用索引兜底，不为查询强制扫描全部目录。
+  改动后同一首轮 `query_part_navigation` 约 `0.34s`。
+
+### 8.4 图纸关联流程
+
+对 Drawing/CappDocument 使用
+`related_objects(class_id, object_id, role_name="DocumentOfWFInstance")`
+可以取得关联流程对象。返回集合会同时混入：
+
+- `WFProcessInst`
+- `WFActivityInst`
+- `WFWorkitem`
+
+查询页只保留 `WFProcessInst`。类属性包含：
+
+`process_def_id`, `state`, `start_time`, `end_time`, `template_id`,
+`name`, `description`, `creator`, `creationdate`。
+
+当前审核打印流程样例 `template_id=1`。
+
+### 8.5 外部查看与缩略图
+
+`viewermap.xml` 同时存在三种方式：
+
+- `opentype=0`：ActiveX COM，例如 `CAXAVIEW.CaxaViewCtrl.1`；
+- `opentype=1`：ShellExecute；
+- `opentype=2`：CreateProcess。
+
+本机 PDF 使用 PdfCraft 外部 EXE；EXB/DWG 使用 CAXA ActiveX，XML 中没有
+外部 EXE。Windows Shell `IShellItemImageFactory` 对 PDF/EXB/DWG 实测都只
+返回文件类型图标，不是图纸内容缩略图。
+
+因此查询页首版：
+
+- 只嵌入预览 PDF 第一页；
+- EXB/DWG 及其它文件提示右键“查看”；
+- “查看”遵循 Windows 文件关联。

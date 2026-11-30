@@ -1,6 +1,7 @@
 # 项目交接记录（HANDOFF）
 
-**状态**：正式已发布版本为 **`v1.2.6`**；`main` 分支最新开发基线为 **`79e5c28`**（**尚未发 Release**，待工作机真机小批测试通过后打 tag 发版）。
+**状态**：上一个正式版本为 **`v1.2.6`**；当前发布候选为 **`v1.3.0`**，
+包含借用撤回边界补强与只读“图纸查询”，已完成测试、现场只读验证和最终构建。
 
 > 继续改代码、重构或处理外部评审前，请先读 [`BUSINESS_REQUIREMENTS.md`](BUSINESS_REQUIREMENTS.md)、[`IMPLEMENTATION.md`](IMPLEMENTATION.md)，涉及 helper/CAXA 接口时加读 [`CAXA_INTERNALS.md`](CAXA_INTERNALS.md)。
 
@@ -17,12 +18,31 @@
 3. **P3 仓库卫生与文档按主题整合**：
    - 清理仓库历史残留大二进制与重复审查文件，对齐 `pack_source.ps1` / `.bat` / `config.example.json` / `smoke.cs`。
    - 将原 16 份交叉重复文档整合重写为 7 份专题活跃文档，并将历史过程文档移入 [`docs/archive/`](archive/) 保留追溯。
+4. **2026-11-30 借用撤回边界补强**：
+   - 任务锁忙碌或已有待核实操作时只阻止撤回并保留撤回入口，不再误改关系状态；
+   - 重新加载原始清单时读取 `OP_UNLINKED` 墓碑，已撤回借用不会自动复活；
+   - 原地撤回仍标记为测试功能，README 已要求上传前先预检并核对关系；
+   - 按用户要求未提升版本号，未重跑全量测试；定向回归 52 项通过
+     （8 项撤回核心、2 项 UI 逻辑、42 项真实 Tk UI）。
+5. **2026-11-30 图纸查询页**：
+   - 已新增 helper 只读聚合、完整文档属性、显式版本下载、流程反查和
+     ProductPartLink 兜底命令；
+   - 已新增独立 `CaxaQueryService`、有限关系树、分类文档表、PDF 第一页预览、
+     工作版本、流程表和 Windows 文件关联查看；
+   - 查询使用独立 helper 会话，不需要上传任务锁或 journal；
+   - 现场只读验证了 `04.22.HX18E20H-01`、`03.HT.HGB05-05025B`、
+     `03.HX21.E20H-03L`、`01.21.01.SFD2-17-01-01` 与
+     `04.13.HX21E20H-06` 的 Part/Product/归属/子项/文档/版本/流程；
+   - 按用户要求仍保持 `v1.2.6`，未提升版本。
 
 ---
 
 ## 2. 当前待办：工作机真机验收
 
-`79e5c28` 已完成 **334 项离线测试全绿**（263 单测 + 71 验收），下一步请在安装有 CAXA 客户端的工作机按 [`BUILD_AND_TEST.md`](BUILD_AND_TEST.md) §4 与 [`VALIDATION.md`](VALIDATION.md) §3 完成小批真机验证：
+当前工作树已完成 **346 项离线测试全绿**（273 单测、2 项可选识图依赖跳过；
+73 项独立/边界/Tk 验收），并在本机 CAXA 客户端完成查询页只读实测。上传写入
+仍按 [`BUILD_AND_TEST.md`](BUILD_AND_TEST.md) §4 与
+[`VALIDATION.md`](VALIDATION.md) §3 完成小批真机复核：
 
 1. 重点验证 **T5（仅限本批新建借用原地撤回）**、**T3（重复图号 UIA 弹窗与版次刷新回读）** 与 **T4（待核实自动恢复及独立发起流程）**。
 2. 确认真机小批无误后，再按 [`BUILD_AND_TEST.md`](BUILD_AND_TEST.md) §5 升级 `VERSION`、`app/version.py`、打包构建最终 EXE 并发布 GitHub Release。
@@ -38,6 +58,35 @@
 
 ---
 
-## 4. 下一阶段规划
+## 5. 2026-11-30 图纸与装配关系查询新功能
 
-- 待工作机真机验收完成并发布下一稳定版本后，按需评估将 CAXA 装配关系与图纸只读查询（以及既有轻量查图体验）抽取或整合为独立工具 / 只读视图，不与上传写操作事务耦合。
+状态：**已实现，已完成本机现场只读验证，尚未打包发布**。
+
+- 新增顶级“图纸查询”标签页，只读，与上传页完全分离。
+- Part 图号精确唯一查询；左侧显示
+  ProductFolder → Product → 归属上级 → 原件 → 全部直接子级。
+- 初版不显示原件借用上级；子级同时显示归属与借用。
+- 文档只显示右侧分类表，不进入左树。
+- PDF 第一页嵌入预览；EXB/DWG 及其它文件不嵌入预览，提示右键查看。
+- 文档右键固定“查看 / 工作版本 / 流程”。
+- 查看全部遵循 Windows 文件关联；文件先由 helper 下载到应用缓存。
+- 工作版本、流程列按 CAXA 截图显示；图号反查流程使用
+  `DocumentOfWFInstance` 后筛 `WFProcessInst`。
+- 查询页支持复用上传配置；取消后使用独立 CAXA 配置。
+- 左树点击其他 Part 会切换其直接文档，并显示物料编码、产品目录、归属上级和
+  子项统计；右键“查看”缓存文件保留图纸显示名；页面样式与上传页统一。
+- CAXA 临时文件已在本机全部过期，正式实现使用
+  `DownLoadFile(完整目标文件路径, false)` + 独立查询缓存。
+- 当前代码新增：
+  - `app/query_logic.py`
+  - `app/query_service.py`
+  - `app/query_view.py`
+  - helper 命令 `query_part_navigation`、`query_part_documents`、
+    `download_document_version`、`drawing_workflows`、
+    `find_products_by_part`
+- 当前构建：
+  - helper 源码 `af05fbdd426af4f541fd3e3493157fb73164df9dad9402f9c469d7b8e192e50c`
+  - helper EXE `93210c77311d41fa5abc17e61f4ff2a35e5d2e601d22025dc44a7c4033433aac`
+  - `dist/图纸上传助手.exe`
+    `46e035aafc379fb23aa6f63377ed38a87bb153b1725aec59b0fa2614143a4a7e`
+- 当前待办仅为现场业务验收，并按现场策略决定是否发版。

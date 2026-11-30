@@ -6,33 +6,108 @@
 
 ## 1. 当前验证基线与构建指纹
 
-- **已正式发布版本**：`v1.2.6`
-- **当前主干功能基线**：提交 `79e5c28`（包含 P0/P1/P3 缺陷修复、仅限本批新建借用原地撤回及本轮重新编译的 helper；**尚未打 tag / 发 Release，待工作机真机测试通过后发版**）
+- **上一个正式发布版本**：`v1.2.6`
+- **当前发布候选版本**：`v1.3.0`（已完成离线测试、真机只读验证和单文件构建，
+  正在执行 GitHub 提交与发布）
 - **最新构建产物指纹**（无代码修改之下的对应构建）：
 
 | 工件路径 | SHA-256 | 说明 |
 | --- | --- | --- |
-| `app/caxa/caxa_helper/caxa_helper.cs` | `73950d7eb8add5713ddf6dbf0615d63130c4edec13497c5fd4e8083a4e9d9edc` | helper 源码（含本批借用撤回 `require_reference` 与 P0/P1 修复） |
-| `app/caxa/caxa_helper/caxa_helper.exe` | `5a439f23bb775c037229ec367f58edff654e2482f94609a894a91c9032d5e3d2` | 本地基于私有 CAXA 2011r3 7-DLL 引用编通的 x86 二进制 |
+| `app/caxa/caxa_helper/caxa_helper.cs` | `af05fbdd426af4f541fd3e3493157fb73164df9dad9402f9c469d7b8e192e50c` | helper 源码（显示文件名 + 零件属性 + 查询快路径） |
+| `app/caxa/caxa_helper/caxa_helper.exe` | `93210c77311d41fa5abc17e61f4ff2a35e5d2e601d22025dc44a7c4033433aac` | 本地基于 CAXA 2011r3 引用编通的 x86 helper |
+| `dist/图纸上传助手.exe` | `46e035aafc379fb23aa6f63377ed38a87bb153b1725aec59b0fa2614143a4a7e` | v1.3.0 统一查询样式、显示名缓存和当前 helper 的 64 位单文件构建 |
 
 ---
 
-## 2. 最新离线全量验证（2026-11-27，基于提交 `79e5c28`）
+## 2. 当前离线全量验证（2026-11-30）
 
-以下套件全部在隔离离线环境中运行通过（**合计 334 项用例通过**，未连接实际 CAXA 服务）：
+以下套件全部运行通过（**合计 346 项用例通过**；未连接 CAXA 服务）：
 
 | 套件 | 执行命令 | 结果 | 覆盖说明 |
 | --- | --- | --- | --- |
 | 字节码编译检查 | `python -m compileall -q app` | **通过** | 全部 Python 模块语法无误 |
-| 单元测试与回归 | `python -m unittest discover -s tests -q` | **263 通过**（`skipped=2`） | 覆盖文件名、归属/借用、系列目录索引、SQLite 日志/防重、本批借用撤回护栏、DPAPI 与更新器校验（2 个跳过为本机未装可选 `pypdf`/`pypdfium2` 依赖） |
+| 单元测试与回归 | `python -m unittest discover -s tests -q` | **273 通过**（`skipped=2`） | 新增查询树、文档分类、显示名缓存、PDF 第一页和独立查询会话回归；2 个跳过仍为可选识图依赖 |
 | 独立验收 | `python tests\run_external_acceptance.py tests\acceptance\independent_acceptance.py` | **19 通过** | 核心上传业务契约与故障路径 |
 | 边界与 C# 源码提取 | `python tests\run_external_acceptance.py tests\acceptance\boundary_acceptance.py` | **9 通过** | 提取真实 `caxa_helper.cs` 方法独立编译及故障注入校验 |
-| 真实 Tk UI 验收 | `python tests\run_external_acceptance.py tests\acceptance\ui_acceptance.py` | **41 通过** | 层级树编辑、拖拽、已有原件切换、核实窗口、仅限本批借用撤回菜单与 busy 冻结 |
+| 真实 Tk UI 验收 | `python tests\run_external_acceptance.py tests\acceptance\ui_acceptance.py` | **43 通过** | 层级树编辑、拖拽、已有原件切换、核实窗口、借用撤回、查询页独立 busy 与固定右键菜单 |
 | 仅工艺文档 Tk UI | `python tests\run_external_acceptance.py tests\acceptance\process_only_ui_acceptance.py` | **2 通过** | 纯 `Z02`/`Z03` 工艺文档批次界面与补建逻辑 |
 
-> 注：以上测试用例不连接真实 CAXA 服务、不启动 `caxa_helper.exe` 连库，也未在本地构建完整单文件 `图纸上传助手.exe`。
+> 注：以上离线测试不连接真实 CAXA；实际只读查询另行在 CAXA 客户端验证。
 
 ---
+
+### 2.1 2026-11-30 借用撤回边界补强
+
+- 任务锁忙碌或本批已有待核实操作时，撤回只返回阻止错误，不修改关系状态；
+  回归覆盖 `undo_borrow_busy`、`undo_borrow_pending_block` 且不调用远端解绑。
+- 撤回成功后的 `OP_UNLINKED` 作为本批墓碑；重新加载原始清单时移除对应关系，
+  显式重新挂接成功后墓碑失效。
+- 定向回归：`test_undo_batch_borrow` 8 项、`BatchBorrowUndoLogicTests` 2 项、
+  真实 Tk UI 验收 42 项通过。按用户要求未重新执行全量测试。
+- 原地撤回仍属于测试功能，必须在工作机小批验收后再扩大使用范围。
+
+### 2.2 2026-11-30 图纸查询功能可行性核验
+
+- `query_parts` 精确命中 Part `31911 / 04.22.HX18E20H-01`。
+- `part_drawings` 返回 Drawing `22869` 及当前版次 `b.2`。
+- `drawing_history` 返回 `a.1/b.1/b.2`、创建人、创建时间和历史对象 ID；
+  `TempFilePath` 可作为临时线索，但正式实现应显式缓存下载。
+- Drawing 反查 `DocumentOfWFInstance` 成功取得 `WFProcessInst`
+  `10990/10991/11003/14163`；需过滤 activity/workitem。
+- `WFProcessInst` 类属性包含 `template_id`、状态、创建人和时间。
+- Windows Shell 对 PDF/EXB/DWG 只返回文件图标，不能用作嵌入预览。
+- 由此确定首版只嵌入预览 PDF 第一页；其它文件统一提示右键查看，外部打开
+  遵循 Windows 文件关联。
+
+### 2.3 2026-11-30 图纸查询功能实现验证
+
+- 公共 Notebook 已加入“上传 / 图纸查询”；上传 busy 不改变查询按钮状态，
+  查询页右键固定为“查看 / 工作版本 / 流程”。
+- helper x86 重新编译成功；新增命令全部纳入 `READ_COMMANDS`，定向协议测试覆盖
+  `query_part_navigation`、`query_part_documents`、
+  `download_document_version`、`drawing_workflows` 和
+  `find_products_by_part`。
+- 现场只读结果：
+  - `04.22.HX18E20H-01 / Part 31911`：实际 Product `04 虚拟件`，
+    ProductFolder `通用件`，真实归属上级 `04.22`；两个借用整机上级不进入初始树。
+  - `03.HT.HGB05-05025B / Part 44135`：通过 ProductPartLink 命中 Product
+    `687`，目录 `HT合同特殊/HGB系列`。
+  - `03.HX21.E20H-03L / Part 44510`：命中 Product `1377`，目录 `HX系列`；
+    4 个直接借用子项的图号与名称均由 Part2Part 端点补齐。
+  - `01.21.01.SFD2-17-01-01 / Part 44309`：真实归属上级
+    `01.21.01.SFD2-17-01 / 44308`，Product `01 通用件`。
+  - `04.13.HX21E20H-06 / Part 44511`：只显示非借用归属 `04.13` 和 Product
+    `04 虚拟件`；借用整机 `03.HX21.E20H-03L` 被过滤。
+- Drawing `22869` 当前版与历史 `a.1 / 47928`、`b.1 / 62939`、
+  `b.2 / 62940` 均通过完整目标文件路径成功下载；大小分别为
+  `344258 / 344258 / 363619` 字节。`pypdfium2` 第一页渲染成 PNG 后目视确认
+  为真实排气组件图纸，不是文件图标。
+- `DocumentOfWFInstance` 返回 4 个 `WFProcessInst`
+  `10990 / 10991 / 11003 / 14163`，均映射模板 `审核打印`；
+  activity/workitem 被过滤。
+- 真实 Tk 查询页现场截图验证了 `HX系列 → 产品 → 整机 → 借用子项`、
+  分类文档表、当前文件大小补全和 PDF 第一页预览。
+- 性能定位与修复：
+  - 原首次 `query_part_navigation` 为 `34.909s`，同一 helper 会话第二次
+    `0.195s`；身份、Part 和 Document 查询均低于 `0.7s`，说明不是 CAXA 数据
+    本身或本地元数据缓存陈旧。
+  - 慢点在首次查询触发 `EnsureProductFolderPaths()`，递归构建全库 ProductFolder
+    索引。改为当前 Product 的 `RelatedProductFolders()` + `Parent` 快路径后，
+    新 helper 会话首轮为 `0.34s`。
+  - 查询页只持久缓存显式下载文件和预览 PNG；Part/文档/版本/流程元数据每次
+    搜索实时读取。
+- UI 复核：右侧文档表与预览/版本区已调整为主窗口高度约 `38% / 62%`；
+  工作版本表全部列在默认宽度内可见，PDF 第一页可完整缩放进放大后的预览区。
+- 查看缓存文件改用图纸显示名保存，单元测试覆盖中文名称、扩展名保留和 Windows
+  非法字符清理；内部唯一性由 `documents/class_id_drawing_id/version/size`
+  目录保证。
+- 现场点击 `03.HX21.E20H-03L` 下的借用子项 `01.75.HX300E-B 说明书` 后，
+  右侧文档表切换为该零件的 2 个文档，下方属性显示物料编码、Product `01 通用件`、
+  ProductFolder `通用件`、真实归属上级和子项统计。
+- 查询页已套用上传页的白色面板、蓝色查询按钮、Toolbar 按钮、Treeview 标题和
+  勾选控件样式。
+- 离线验证：273 项单元测试通过（2 项可选识图依赖跳过）；独立验收 19 项、
+  边界/C# 源码提取 9 项、真实 Tk UI 43 项、工艺专用 Tk UI 2 项通过。
 
 ## 3. 真机验证状态矩阵
 

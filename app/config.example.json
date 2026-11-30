@@ -17,5 +17,10 @@
   "workflow_template_id": 1,
   "workflow_template_instance_id": 31,
   "workflow_process_def_id": "2",
-  "workflow_activity_def_id": "4"
+  "workflow_activity_def_id": "4",
+  "query_reuse_upload_config": true,
+  "query_caxa_server_ip": "",
+  "query_caxa_server_port": 8900,
+  "query_caxa_user": "",
+  "query_caxa_password_enc": ""
 }

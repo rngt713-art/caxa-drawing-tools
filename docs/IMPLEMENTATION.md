@@ -11,6 +11,9 @@
 ```text
 app/
 ├── upload_main.py            # Tk 层级树界面、事件循环、busy 冻结、拖放与右键菜单
+├── query_view.py             # 独立只读查询 Notebook 页、文档表、预览/版本/流程视图
+├── query_service.py          # 独立 CAXA 查询会话、版本缓存与 PDF 第一页渲染
+├── query_logic.py            # 查询树、文档分类、版本/流程展示的纯逻辑
 ├── upload_ui_logic.py        # 冻结快照、层级树展示模型、图号迁移、待核实业务文案格式化
 ├── upload_core.py            # 核心编排：预检、分类落盘、三阶段执行、补链回读、本批借用撤回
 ├── relations.py              # canonical relations 建模、成环/多归属检查、动态系列目录匹配
@@ -94,6 +97,18 @@ app/
    - 结果不确定时写回 `OP_PENDING`（`relation_unlink_uncertain`）；
    - 撤回成功后把 `operations` 记录更新为 `OP_UNLINKED`，`upload_main.py` 右键菜单「**撤回 CAXA 借用（仅限本批）…**」在受 `set_busy()` 保护的状态下完成二次确认对话框后清理本地对应关系边，不引发重新挂接复活。
 
+补充实现边界：
+
+- `undo_batch_borrow()` 在取得锁之前不执行任何远端写。`JournalBusy` 与
+  已有待核实操作改为 `undo_borrow_busy` / `undo_borrow_pending_block`
+  阻止错误，不抛出 `PendingVerificationError`，因此 UI 不会误把目标关系
+  改成待核实，也不会丢失 `created_by_batch` 撤回入口。
+- `batch_unlinked_borrows()` 读取本批当前时点的 `OP_UNLINKED` 墓碑。
+  加载清单时先移除对应本地关系，再恢复仍可撤回的 `OP_OK` 关系；
+  原始 `manifest.json` 重新打开不会复活已撤回借用。
+- 墓碑使用当前 upsert 后的 operations 记录：同一关系重新挂接成功并写入
+  `OP_OK` 后，旧墓碑自然失效，允许后续按新证据再次撤回。
+
 ---
 
 ## 6. `CaxaBridge` 与 `caxa_helper.exe`（`bridge.py`、`caxa_helper.cs`）
@@ -122,3 +137,99 @@ app/
 1. **Part 优先免扫全库**：已有 `03` 整机不再加载全库上千个 Product 索引，直接精确查 Part。
 2. **会话内索引与回读缓存**：helper 在单次连接会话中缓存 `product_folder_index` 与 `product_folder_paths`；每轮关系补齐回读内缓存节点查重但不跨轮缓存关系证据（保障每次回读真实有效）。
 3. **单次长连接复用**：同批上传与后续回读尽量复用同一登录进程，只在出现 `EAP` 会话不可逆故障或显式超时时才重建 helper 进程。
+
+## 9. 图纸与装配关系查询标签页（已实现）
+
+### 9.1 UI 结构
+
+- 主窗口顶部使用 `ttk.Notebook`：
+  - `上传`：保持现有上传界面和状态机；
+  - `图纸查询`：由 `app/query_view.py::DrawingQueryView` 实现的独立只读页。
+- 查询页主体已经落地：
+  - 顶部：图号输入、查询、账号复用复选框及独立账号配置；
+  - 中部：左右分栏，左树右表；
+  - 右侧：上文档表、下预览/工作版本/流程；
+  - 右侧垂直分栏初始约 `38% / 62%`，文档区更小，预览/版本区更大；
+    用户仍可拖动分割条调整。
+  - 右键菜单：查看、工作版本、流程。
+- 查询页使用独立 `CaxaQueryService`、`CaxaBridge`、忙状态和后台线程，不读写
+  上传 `manifest`、上传 journal 任务锁或待核实列表。
+- `app/query_logic.py` 负责有限层级树、文档分类、大小/状态文案、版本和流程
+  归一化；该模块可离线单测。
+- 左树选择事件会区分目录、产品、原件和直接子项。选择 Part 时后台重新读取其
+  直接文档，右侧表格同步切换，并在下方显示图号、物料编码、产品目录、归属上级
+  和子项统计等属性。
+- 查询页复用上传页的 `Panel.TFrame`、`Upload.TButton`、`Toolbar.TButton`、
+  `Drawings.Treeview` 和 `Panel.TCheckbutton` 样式。
+
+### 9.2 helper 只读命令
+
+实际新增或聚合以下只读命令：
+
+1. `query_part_navigation`
+   - 精确查唯一 Part；
+   - `Part.ParentParts()` 在当前 EAP 2011r3 常返回空占位；真实归属上级通过
+     `PartPartLink(1037)` + `ParentAssemblyPart` / `SubAssemblyPart` 精确反查，
+     并读取小写 `reference` 属性过滤借用上级；
+   - 显示器 Product 上下文沿真实归属链向上寻找，`ProductPartLink(1036)` 负责
+     `03.*` 整机与实际 Product 的关联；`01/02/04` 固定产品先走精确 Product
+     查询，避免每次都执行全库总装关系查询；
+   - 借用上级初版不返回，但借用子级必须返回。
+2. `query_part_documents`
+   - 返回 `1002/1003`、3D 和其它文档的当前属性；
+   - 至少包括名称、文件状态、文件类型、创建人、创建时间、描述、复查员、
+     核对、历史数、临时元数据文件大小。
+3. `download_document_version`
+   - 将指定 Drawing/CappDocument 的当前或历史版本显式下载到应用缓存；
+   - CAXA SDK `DownLoadFile(filePath, IsConvert)` 的参数是完整目标文件路径，
+     不能传目录；实践优先由 `IDocmentManager.DownloadIterationFile` 写入唯一
+     临时缓存目录；
+   - 不依赖 `CAXA EAP\1.0\temp~~` 长期存在；
+   - 文件名和扩展名保留，供 Windows 文件关联打开。
+4. `drawing_workflows`
+   - 通过 Drawing 的 `DocumentOfWFInstance` 关系反查；
+   - 仅返回 `WFProcessInst`；
+   - 返回状态、创建人、创建时间、描述、`template_id`。
+5. `find_products_by_part`
+   - 使用 `ProductPartLink(1036)` 的
+     `ProdWithTopAssembly` / `TopAssemblyInProd` 角色反查 Product；
+   - 作为 Part 直属 Product 关系为空时的只读兜底。
+
+`product_folder_paths`、`part_info`、`drawing_history`、`related_objects`
+和现有 `query_objects` 继续复用。新增命令全部登记在
+`bridge.READ_COMMANDS`，丢失响应时可安全重试。
+
+查询性能的关键路径不使用全库 `product_folder_paths`。`query_part_navigation`
+从 Product 的 `RelatedProductFolders()` 直接向上读取 `Parent`，避免首次查询
+构建完整目录索引。现场同一查询从约 `34.9s` 降至约 `0.34s`。
+
+### 9.3 PDF 预览
+
+- 只渲染 PDF 第一页；`CaxaQueryService.render_pdf_preview()` 在后台 worker
+  使用 `pypdfium2 + Pillow` 生成 PNG，Tk 主线程只创建 `PhotoImage`。
+- 查询页先显式下载到 `%LOCALAPPDATA%\caxa_query_cache`，再渲染；CAXA 临时
+  目录只作 SDK 内部中间路径。
+- EXB/DWG 及其它类型不进入嵌入预览；选择后显示“右键查看”，避免引入
+  ActiveX 嵌入和额外 CAD 渲染依赖。
+- PyInstaller 上传端通过 `--collect-all pypdfium2` 打包 PDFium 运行文件。
+
+### 9.4 外部打开
+
+- 所有“查看”统一调用 Windows 文件关联。
+- 下载缓存必须保留原扩展名，例如 `.pdf`、`.exb`、`.dwg`。
+- Windows 关联失败时提示配置关联，不静默改用其他程序。
+
+### 9.5 缓存与并发
+
+- 缓存按 `document_id + version_object_id + extension + size` 命名，避免不同
+  版本混用。
+- 唯一缓存目录仍包含文档/版本/大小键，但缓存文件本身按 CAXA 显示名称保存，
+  例如 `03.HX21.E20H-03 呼吸空气压缩机.pdf`；Windows 文件关联打开时显示同一名称。
+- 不缓存可变的 Part/文档元数据；每次搜索仍读取当前 CAXA 结果。持久缓存仅保存
+  已显式下载的文件和 PDF 预览 PNG，避免显示过期图纸或流程状态。
+- 查询初始列表先用 CAXA 现有元数据快速显示；缺失文件大小在后台逐项下载当前
+  版本补齐，切换新查询后旧补全任务在下一文件前退出。
+- helper 下载、外部打开和查询均可超时；查询失败不清空已有结果。
+- UI 使用独立后台 worker，不阻塞上传页，也不复用上传 helper 进程。
+- “工作版本”和“流程”表按当前右侧宽度重新分配列宽，避免描述、文件大小和
+  基线列在默认窗口中只显示半列。

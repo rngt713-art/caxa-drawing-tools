@@ -69,6 +69,17 @@ class BridgeProtocolTests(unittest.TestCase):
     def test_product_folder_index_is_idempotent_read_command(self):
         self.assertIn("product_folder_index", bridge_module.READ_COMMANDS)
 
+    def test_drawing_query_download_and_workflow_commands_are_idempotent_reads(self):
+        for name in (
+            "query_part_navigation",
+            "query_part_documents",
+            "download_document_version",
+            "drawing_workflows",
+            "find_products_by_part",
+        ):
+            with self.subTest(name=name):
+                self.assertIn(name, bridge_module.READ_COMMANDS)
+
     def test_stop_closes_pipes_and_waits_for_logout(self):
         proc = SimpleNamespace(
             stdin=Mock(),
