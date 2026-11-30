@@ -13,6 +13,29 @@ from query_service import CaxaQueryService, display_filename
 
 
 class QueryLogicTests(unittest.TestCase):
+    def test_query_filename_extracts_code_before_space_and_chinese(self):
+        parsed = query_logic.normalize_query_input(
+            "  01.21.01.SFD2-17-01 防爆箱主体.pdf "
+        )
+        self.assertEqual(parsed["code"], "01.21.01.SFD2-17-01")
+        self.assertEqual(parsed["name_query"], "")
+        self.assertTrue(parsed["has_display_name"])
+        self.assertEqual(
+            query_logic.normalize_query_input(
+                "01.21.01.SFD2-17-01.PDF"
+            )["code"],
+            "01.21.01.SFD2-17-01",
+        )
+        self.assertFalse(
+            query_logic.normalize_query_input(
+                "01.21.01.SFD2-17-01.PDF"
+            )["has_display_name"]
+        )
+        self.assertEqual(
+            query_logic.normalize_query_input("防爆箱主体")["name_query"],
+            "防爆箱主体",
+        )
+
     def test_cache_filename_uses_display_name_and_sanitizes_windows_chars(self):
         self.assertEqual(
             display_filename({"name": "正式 图纸.PDF"}, ".pdf"),
@@ -146,6 +169,27 @@ class FakeBridge:
 
     def call(self, command, timeout=0):
         self.calls.append((dict(command), timeout))
+        if command["cmd"] == "query_parts":
+            return {
+                "ok": True,
+                "items": [
+                    {
+                        "object_id": 44308,
+                        "identity": "01.21.01.SFD2-17-01",
+                        "name": "防爆箱主体",
+                    },
+                    {
+                        "object_id": 44309,
+                        "identity": "01.21.01.SFD2-17-01-01",
+                        "name": "左侧板",
+                    },
+                    {
+                        "object_id": 99999,
+                        "identity": "99.99.OTHER",
+                        "name": "无关零件",
+                    },
+                ],
+            }
         if command["cmd"] == "download_document_version":
             output = command["output_dir"]
             path = os.path.join(output, "测试图纸.PDF")
@@ -163,6 +207,38 @@ class FakeBridge:
 
 
 class QueryServiceTests(unittest.TestCase):
+    def test_partial_code_search_accepts_displayed_filename(self):
+        with _support.temp_dir("query_search_") as cache_root:
+            bridge = FakeBridge()
+            service = CaxaQueryService(
+                bridge_factory=lambda: bridge,
+                cache_root=cache_root,
+            )
+            service.connect(
+                {
+                    "server_ip": "offline.invalid",
+                    "server_port": 8900,
+                    "user": "query-user",
+                    "password": "",
+                }
+            )
+            result = service.search_parts(
+                "01.21.01.SFD2-17 防爆箱主体.pdf"
+            )
+            service.close()
+        self.assertEqual(
+            result["query"]["code"],
+            "01.21.01.SFD2-17",
+        )
+        self.assertTrue(result["query"]["has_display_name"])
+        self.assertEqual(
+            [row["identity"] for row in result["matches"]],
+            [
+                "01.21.01.SFD2-17-01",
+                "01.21.01.SFD2-17-01-01",
+            ],
+        )
+
     def test_query_session_is_independent_and_download_uses_explicit_cache(self):
         with _support.temp_dir("query_") as cache_root:
             bridge = FakeBridge()

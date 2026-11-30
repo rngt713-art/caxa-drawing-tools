@@ -14,6 +14,113 @@ import query_logic
 from query_service import CaxaQueryService, QueryServiceError
 
 
+def choose_part_search_result(parent, query_text, matches):
+    dialog = tk.Toplevel(parent)
+    dialog.title("选择查询结果（%d 项）" % len(matches))
+    dialog.transient(parent.winfo_toplevel())
+    dialog.grab_set()
+    dialog.resizable(True, True)
+    try:
+        dialog.attributes("-topmost", True)
+    except tk.TclError:
+        pass
+
+    frame = ttk.Frame(dialog, padding=12, style="Panel.TFrame")
+    frame.pack(fill="both", expand=True)
+    frame.columnconfigure(0, weight=1)
+    frame.rowconfigure(1, weight=1)
+    ttk.Label(
+        frame,
+        text="查询“%s”匹配到多个零件，请选择要查看的原件。" % query_text,
+        style="Panel.TLabel",
+    ).grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 8))
+
+    tree = ttk.Treeview(
+        frame,
+        columns=("index", "name", "identity"),
+        show="headings",
+        selectmode="browse",
+        style="Drawings.Treeview",
+        height=min(20, max(8, len(matches))),
+    )
+    for column, title, width, stretch in (
+        ("index", "序号", 50, False),
+        ("name", "名称", 220, True),
+        ("identity", "代号", 230, True),
+    ):
+        tree.heading(column, text=title)
+        tree.column(
+            column,
+            width=width,
+            minwidth=50,
+            stretch=stretch,
+        )
+    for index, match in enumerate(matches, 1):
+        tree.insert(
+            "",
+            "end",
+            iid=str(index),
+            values=(
+                index,
+                match.get("name") or "",
+                match.get("identity") or "",
+            ),
+        )
+    y_scroll = ttk.Scrollbar(
+        frame, orient="vertical", command=tree.yview
+    )
+    tree.configure(yscrollcommand=y_scroll.set)
+    tree.grid(row=1, column=0, sticky="nsew")
+    y_scroll.grid(row=1, column=1, sticky="ns")
+    children = tree.get_children()
+    if children:
+        tree.selection_set(children[0])
+        tree.focus(children[0])
+
+    result = {"identity": ""}
+    button_row = ttk.Frame(frame, style="Panel.TFrame")
+    button_row.grid(
+        row=2, column=0, columnspan=2, sticky="e", pady=(10, 0)
+    )
+
+    def choose(_event=None):
+        selection = tree.selection()
+        if not selection:
+            return "break"
+        index = int(selection[0]) - 1
+        result["identity"] = matches[index]["identity"]
+        dialog.destroy()
+        return "break"
+
+    ttk.Button(
+        button_row,
+        text="确定",
+        command=choose,
+        style="Upload.TButton",
+    ).pack(side="left", padx=(0, 6))
+    ttk.Button(
+        button_row,
+        text="取消",
+        command=dialog.destroy,
+        style="Toolbar.TButton",
+    ).pack(side="left")
+    tree.bind("<Double-1>", choose)
+    tree.bind("<Return>", choose)
+    dialog.protocol("WM_DELETE_WINDOW", dialog.destroy)
+    dialog.update_idletasks()
+    try:
+        parent.upload_app._center_dialog_on_parent(dialog)
+    except (AttributeError, tk.TclError):
+        pass
+    try:
+        dialog.lift()
+        dialog.focus_force()
+    except tk.TclError:
+        pass
+    parent.wait_window(dialog)
+    return result["identity"]
+
+
 class DrawingQueryView(ttk.Frame):
     def __init__(self, master, upload_app, *, service_factory=CaxaQueryService):
         super().__init__(master, padding=10, style="Workspace.TFrame")
@@ -272,6 +379,8 @@ class DrawingQueryView(ttk.Frame):
             x_scroll.grid(row=1, column=0, sticky="ew")
             tree.bind("<<TreeviewSelect>>", self._on_document_select)
             tree.bind("<Button-3>", self._show_document_menu)
+            tree.bind("<Control-c>", self._copy_selected_document)
+            tree.bind("<Control-C>", self._copy_selected_document)
             self.document_notebook.add(frame, text=label)
             self._doc_trees[category] = tree
 
@@ -284,6 +393,11 @@ class DrawingQueryView(ttk.Frame):
         )
         self.document_menu.add_command(
             label="流程", command=lambda: self._document_action("workflows")
+        )
+        self.document_menu.add_separator()
+        self.document_menu.add_command(
+            label="复制",
+            command=self._copy_selected_document,
         )
         right.add(document_frame, weight=1)
 
@@ -487,10 +601,12 @@ class DrawingQueryView(ttk.Frame):
 
     def search(self):
         self._refresh_config_mode()
-        identity = self.identity_var.get().strip().upper()
-        if not identity:
+        query_text = self.identity_var.get().strip()
+        if not query_text:
             messagebox.showwarning(
-                "图纸查询", "请输入完整 Part 图号。", parent=self
+                "图纸查询",
+                "请输入图号、图纸文件名或名称片段。",
+                parent=self,
             )
             return
         try:
@@ -503,18 +619,83 @@ class DrawingQueryView(ttk.Frame):
         self._preview_request += 1
         request_id = self._query_request
         self._set_query_busy(True)
-        self.status_var.set("正在连接 CAXA 并查询 %s…" % identity)
-        self._show_placeholder("正在查询装配关系与文档…")
+        self.status_var.set("正在连接 CAXA 并查询 %s…" % query_text)
+        self._show_placeholder("正在匹配图号或文件名…")
         threading.Thread(
             target=self._search_worker,
-            args=(request_id, identity, settings),
+            args=(request_id, query_text, settings),
             daemon=True,
         ).start()
 
-    def _search_worker(self, request_id, identity, settings):
+    def _search_worker(self, request_id, query_text, settings):
         try:
             service = self._service_instance()
             service.connect(settings)
+            result = service.search_parts(query_text)
+            matches = result["matches"]
+            identities = {row["identity"] for row in matches}
+            if not matches:
+                raise QueryServiceError("未找到匹配的零件")
+            parsed = result["query"]
+            if parsed.get("has_display_name") and parsed.get("code"):
+                exact_matches = [
+                    row
+                    for row in matches
+                    if row["identity"] == parsed["code"]
+                ]
+                if len(exact_matches) == 1:
+                    matches = exact_matches
+            if len(identities) == 1 and len(matches) > 1:
+                raise QueryServiceError(
+                    "图号 %s 对应多个 Part，请先人工清理重复零件"
+                    % next(iter(identities))
+                )
+            if len(matches) > 1:
+                self._events.put(
+                    (
+                        "search_choices",
+                        (request_id, query_text, matches),
+                    )
+                )
+                return
+            identity = matches[0]["identity"]
+            navigation = service.navigate(identity)
+            documents = service.documents(navigation["part"]["object_id"])
+            self._events.put(
+                ("search_done", (request_id, identity, navigation, documents))
+            )
+        except Exception as exc:
+            self._events.put(
+                ("search_error", (request_id, query_text, exc))
+            )
+
+    def _on_search_choices(self, payload):
+        request_id, query_text, matches = payload
+        if request_id != self._query_request:
+            return
+        self._set_query_busy(False)
+        selected = choose_part_search_result(
+            self,
+            query_text,
+            matches,
+        )
+        if not selected:
+            self.status_var.set(
+                "查询匹配到 %d 个零件，已取消选择。" % len(matches)
+            )
+            return
+        self._set_query_busy(True)
+        self.status_var.set("正在加载 %s…" % selected)
+        self._show_placeholder("正在加载所选零件的装配关系和文档…")
+        threading.Thread(
+            target=self._load_search_identity_worker,
+            args=(request_id, selected),
+            daemon=True,
+        ).start()
+
+    def _load_search_identity_worker(self, request_id, identity):
+        try:
+            service = self._service_instance()
             navigation = service.navigate(identity)
             documents = service.documents(navigation["part"]["object_id"])
             self._events.put(
@@ -952,6 +1133,25 @@ class DrawingQueryView(ttk.Frame):
         elif action == "workflows":
             self._show_workflows(document)
 
+    def _copy_selected_document(self, _event=None):
+        document = self._document_from_event()
+        if document is None:
+            document = self._current_document
+        if document is None:
+            return "break"
+        name = str(
+            document.get("name")
+            or document.get("file_name")
+            or ""
+        ).strip()
+        if not name:
+            return "break"
+        self.clipboard_clear()
+        self.clipboard_append(name)
+        self.update_idletasks()
+        self.status_var.set("已复制图纸名称：%s" % name)
+        return "break"
+
     def _preview_document(self, document):
         self._current_document = document
         if not query_logic.is_pdf_document(document):
@@ -1244,6 +1444,8 @@ class DrawingQueryView(ttk.Frame):
                         self._preconnect_started_key = None
                 elif kind == "search_done":
                     self._on_search_done(payload)
+                elif kind == "search_choices":
+                    self._on_search_choices(payload)
                 elif kind == "search_error":
                     request_id, identity, exc = payload
                     if request_id != self._query_request:

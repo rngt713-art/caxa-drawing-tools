@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import os
+import re
+import unicodedata
 from collections.abc import Iterable
 
 
@@ -44,9 +46,38 @@ WORKFLOW_COLUMNS = (
     "template",
 )
 
+_QUERY_CODE_RE = re.compile(r"^([0-9A-Za-z][0-9A-Za-z._-]*)")
+_DRAWING_EXTENSION_RE = re.compile(
+    r"\.(?:pdf|exb|dwg|dxf|docx?|xlsx?)$",
+    re.IGNORECASE,
+)
+
 
 def _text(value) -> str:
     return str(value or "").strip()
+
+
+def normalize_query_input(value) -> dict:
+    """Extract the drawing code from a displayed filename or free-form query."""
+    raw = _text(value)
+    normalized = unicodedata.normalize("NFKC", raw).strip()
+    without_extension = _DRAWING_EXTENSION_RE.sub("", normalized).strip()
+    match = _QUERY_CODE_RE.match(without_extension)
+    code = match.group(1).strip("._-").upper() if match else ""
+    if code and any(character.isdigit() for character in code):
+        remainder = without_extension[match.end():].strip(" ._-")
+        return {
+            "raw": raw,
+            "code": code,
+            "name_query": "",
+            "has_display_name": bool(remainder),
+        }
+    return {
+        "raw": raw,
+        "code": "",
+        "name_query": normalized.casefold(),
+        "has_display_name": False,
+    }
 
 
 def _int_id(value) -> int:

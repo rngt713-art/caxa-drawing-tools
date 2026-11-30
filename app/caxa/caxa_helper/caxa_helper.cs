@@ -2221,6 +2221,8 @@ class CaxaHelper
     {
         if (_svc == null || !_svc.HasLogin) return Err("not logged in");
         string keyword = Convert.ToString(a["keyword"]);
+        int limit = a.ContainsKey("limit")
+            ? Math.Max(1, Convert.ToInt32(a["limit"])) : 500;
         var engine = CAXA.A5.EAP.CommonLibrary.EAPLibEngine.Instance;
         var session = engine != null ? engine.CurSession : null;
         if (session == null) return Err("session unavailable");
@@ -2237,7 +2239,15 @@ class CaxaHelper
             cond.AddWhere(where);
             bool ok = q.Run();
             var qr = q.QueryResult;
-            var items = TryEnumerate(qr.GetAllObjectBases() as System.Collections.IEnumerable);
+            var items = new List<object>();
+            var all = qr.GetAllObjectBases() as System.Collections.IEnumerable;
+            foreach (object raw in all ?? new object[0])
+            {
+                if (items.Count >= limit) break;
+                var single = TryEnumerate(new object[] { raw }) as List<object>;
+                if (single != null && single.Count > 0)
+                    items.Add(single[0]);
+            }
             return Ok(new Dictionary<string, object> { { "run", ok }, { "count", qr.Count }, { "items", items } });
         }
         catch (Exception ex)

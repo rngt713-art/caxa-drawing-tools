@@ -6,8 +6,9 @@
 
 ## 1. 当前验证基线与构建指纹
 
-- **当前正式发布版本**：`v1.3.1`
-- **GitHub Release**：
+- **上一个正式发布版本**：`v1.3.1`
+- **当前发布候选版本**：`v1.3.2`
+- **v1.3.1 GitHub Release**：
   `https://github.com/rngt713-art/caxa-drawing-tools/releases/tag/v1.3.1`
 - **Release 目标远端提交**：`bcdb72b1b0e5052e081ec4262c8adda9ec94b13e`
   （内容树与本地代码提交 `9d17dd0` 一致；后续文档提交继续推进 `main`）
@@ -16,20 +17,20 @@
 
 | 工件路径 | SHA-256 | 说明 |
 | --- | --- | --- |
-| `app/caxa/caxa_helper/caxa_helper.cs` | `e7a96f86ef1290f1beb36d94847826b11bbd800b67aa226af8bfe62250644f7c` | v1.3.1 角色直取、精简导航和分段计时 |
-| `app/caxa/caxa_helper/caxa_helper.exe` | `12b0f0a9b974d53519af9af329fc50a8292b21e8c7a664365cb4017c577eb051` | 本地基于 CAXA 2011r3 引用编通的 x86 helper |
-| `dist/图纸上传助手.exe` | `3373bd95d9568235ba6d1380ce398f579e36ad43b59379ebda4d0262945428bf` | v1.3.1 查询预连接、精简导航和当前 helper 的 64 位单文件构建 |
+| `app/caxa/caxa_helper/caxa_helper.cs` | `9cf17b8de1844de343a87082fa5fa34ff7060741c98ead95f549a5ce4488f372` | v1.3.2 文件名解析、前缀查询和精简导航 |
+| `app/caxa/caxa_helper/caxa_helper.exe` | `fae493f7d8da76b48fb7dca02048485aae349fa945bb7740d9c5092316400a4b` | 本地基于 CAXA 2011r3 引用编通的 x86 helper |
+| `dist/图纸上传助手.exe` | `6486bededee35b9a2d6290788543dd52d0680af61a669d1668b0294f49784bd1` | v1.3.2 复制、文件名查询和结果选择表的 64 位单文件构建 |
 
 ---
 
 ## 2. 当前离线全量验证（2026-11-30）
 
-以下套件全部运行通过（**合计 346 项用例通过**；未连接 CAXA 服务）：
+以下套件全部运行通过（**合计 348 项用例通过**；未连接 CAXA 服务）：
 
 | 套件 | 执行命令 | 结果 | 覆盖说明 |
 | --- | --- | --- | --- |
 | 字节码编译检查 | `python -m compileall -q app` | **通过** | 全部 Python 模块语法无误 |
-| 单元测试与回归 | `python -m unittest discover -s tests -q` | **273 通过**（`skipped=2`） | 新增查询树、文档分类、显示名缓存、PDF 第一页和独立查询会话回归；2 个跳过仍为可选识图依赖 |
+| 单元测试与回归 | `python -m unittest discover -s tests -q` | **275 通过**（`skipped=2`） | 新增文件名解析、前缀查询、显示名缓存、查询树和 PDF 预览回归；2 个跳过仍为可选识图依赖 |
 | 独立验收 | `python tests\run_external_acceptance.py tests\acceptance\independent_acceptance.py` | **19 通过** | 核心上传业务契约与故障路径 |
 | 边界与 C# 源码提取 | `python tests\run_external_acceptance.py tests\acceptance\boundary_acceptance.py` | **9 通过** | 提取真实 `caxa_helper.cs` 方法独立编译及故障注入校验 |
 | 真实 Tk UI 验收 | `python tests\run_external_acceptance.py tests\acceptance\ui_acceptance.py` | **43 通过** | 层级树编辑、拖拽、已有原件切换、核实窗口、借用撤回、查询页独立 busy 与固定右键菜单 |
@@ -115,9 +116,14 @@
 - 现场点击 `03.HX21.E20H-03L` 下的借用子项 `01.75.HX300E-B 说明书` 后，
   右侧文档表切换为该零件的 2 个文档，下方属性显示物料编码、Product `01 通用件`、
   ProductFolder `通用件`、真实归属上级和子项统计。
+- v1.3.2 现场验证：
+  - 查询 `01.21.01.SFD2-17` 返回 21 个名称/代号匹配项，选择
+    `01.21.01.SFD2-17-01 / 防爆箱主体` 后约 `1.3s` 加载。
+  - 粘贴 `01.21.01.SFD2-17-01 防爆箱主体.pdf` 后约 `1.0s` 直接加载。
+  - 右键“复制”和 `Ctrl+C` 均复制当前图纸显示名。
 - 查询页已套用上传页的白色面板、蓝色查询按钮、Toolbar 按钮、Treeview 标题和
   勾选控件样式。
-- 离线验证：273 项单元测试通过（2 项可选识图依赖跳过）；独立验收 19 项、
+- 离线验证：275 项单元测试通过（2 项可选识图依赖跳过）；独立验收 19 项、
   边界/C# 源码提取 9 项、真实 Tk UI 43 项、工艺专用 Tk UI 2 项通过。
 
 ## 3. 真机验证状态矩阵

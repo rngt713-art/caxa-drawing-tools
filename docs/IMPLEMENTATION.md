@@ -159,6 +159,10 @@ app/
 - 左树选择事件会区分目录、产品、原件和直接子项。选择 Part 时后台重新读取其
   直接文档，右侧表格同步切换，并在下方显示图号、物料编码、产品目录、归属上级
   和子项统计等属性。
+- 查询输入由 `normalize_query_input()` 兼容图号、`图号 中文名称.pdf` 和名称片段。
+  多个命中时通过 `choose_part_search_result()` 打开有限结果表，避免静默选择。
+- 文档表右键菜单和 `Ctrl+C` 共用 `_copy_selected_document()`，复制当前行的
+  CAXA 显示文件名。
 - 查询页复用上传页的 `Panel.TFrame`、`Upload.TButton`、`Toolbar.TButton`、
   `Drawings.Treeview` 和 `Panel.TCheckbutton` 样式。
 

@@ -167,6 +167,72 @@ class CaxaQueryService:
             )
         return navigation
 
+    def search_parts(self, query_text: str, *, limit: int = 100) -> dict:
+        parsed = query_logic.normalize_query_input(query_text)
+        keyword = parsed["code"] or parsed["name_query"]
+        if not keyword:
+            raise QueryServiceError("请输入图号或图纸文件名")
+        if parsed["code"]:
+            response = self._call(
+                {
+                    "cmd": "query_parts",
+                    "keyword": parsed["code"],
+                    "limit": max(1, int(limit)),
+                },
+                timeout=120.0,
+            )
+            raw_matches = response.get("items") or []
+        else:
+            response = self._call(
+                {
+                    "cmd": "find_part",
+                    "keyword": parsed["name_query"],
+                    "limit": max(1, int(limit)),
+                },
+                timeout=180.0,
+            )
+            raw_matches = response.get("found") or []
+
+        matches = []
+        seen = set()
+        for raw in raw_matches:
+            if not isinstance(raw, dict):
+                continue
+            try:
+                object_id = int(
+                    raw.get("object_id") or raw.get("part_id") or 0
+                )
+            except (TypeError, ValueError):
+                object_id = 0
+            identity = str(raw.get("identity") or "").strip().upper()
+            name = str(raw.get("name") or "").strip()
+            if object_id <= 0 or object_id in seen:
+                continue
+            if parsed["code"]:
+                if parsed["code"] not in identity:
+                    continue
+            elif parsed["name_query"] not in name.casefold():
+                continue
+            seen.add(object_id)
+            matches.append(
+                {
+                    "object_id": object_id,
+                    "identity": identity,
+                    "name": name,
+                }
+            )
+        matches.sort(
+            key=lambda row: (
+                len(row["identity"]),
+                row["identity"],
+                row["name"].casefold(),
+            )
+        )
+        return {
+            "query": parsed,
+            "matches": matches[: max(1, int(limit))],
+        }
+
     def documents(self, part_id: int) -> list[dict]:
         response = self._call(
             {"cmd": "query_part_documents", "part_id": int(part_id)},
