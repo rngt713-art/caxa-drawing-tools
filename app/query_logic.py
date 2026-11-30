@@ -523,3 +523,97 @@ def normalize_workflows(payload: dict) -> list[dict]:
         row["template"] = template_label(template_id)
         workflows.append(row)
     return workflows
+
+
+EXPORT_SCOPES = (
+    ("part_only", "仅当前零件"),
+    ("direct_children", "当前零件 + 全部直接子项"),
+    ("recursive", "递归包含全部下级组件"),
+)
+
+EXPORT_FILE_TYPES = (
+    ("pdf_only", "仅 PDF"),
+    ("pdf_and_cad", "PDF + CAD (EXB / DWG / DXF)"),
+    ("all", "全部文件类型"),
+)
+
+EXPORT_STATE_FILTERS = (
+    ("all", "全部状态"),
+    ("released_only", "仅“发布”状态（防错发草稿）"),
+)
+
+_CAD_OR_PDF_TYPES = frozenset({"pdf", "exb", "dwg", "dxf"})
+_INVALID_FILENAME_CHARS = '<>:"/\\|?*'
+
+
+def is_cad_or_pdf_document(document: dict) -> bool:
+    file_type = _text(document.get("file_type")).casefold()
+    if file_type in _CAD_OR_PDF_TYPES:
+        return True
+    name = _text(document.get("name") or document.get("file_name")).casefold()
+    ext = os.path.splitext(name)[1].lstrip(".")
+    return ext in _CAD_OR_PDF_TYPES
+
+
+def is_released_document(document: dict) -> bool:
+    state = _text(
+        document.get("file_state")
+        or document.get("state")
+        or document.get("WfState")
+    )
+    return "发布" in state
+
+
+def document_matches_export_filter(
+    document: dict,
+    *,
+    categories: Iterable[str] = ("drawing", "process"),
+    file_type_mode: str = "pdf_only",
+    state_filter: str = "all",
+) -> bool:
+    allowed_categories = set(categories or ())
+    if allowed_categories and document_category(document) not in allowed_categories:
+        return False
+    mode = _text(file_type_mode).casefold() or "pdf_only"
+    if mode == "pdf_only":
+        if not is_pdf_document(document):
+            return False
+    elif mode == "pdf_and_cad":
+        if not is_cad_or_pdf_document(document):
+            return False
+    elif mode != "all":
+        raise ValueError("Unsupported file_type_mode: %s" % file_type_mode)
+
+    sfilter = _text(state_filter).casefold() or "all"
+    if sfilter == "released_only":
+        if not is_released_document(document):
+            return False
+    elif sfilter != "all":
+        raise ValueError("Unsupported state_filter: %s" % state_filter)
+    return True
+
+
+def sanitize_folder_segment(value: str, *, fallback: str = "part") -> str:
+    text = _text(value)
+    cleaned = "".join(
+        "_" if ch in _INVALID_FILENAME_CHARS or ord(ch) < 32 else ch
+        for ch in text
+    ).strip(" .")
+    if len(cleaned) > 80:
+        cleaned = cleaned[:80].rstrip(" .")
+    return cleaned or fallback
+
+
+def unique_export_filename(
+    desired_name: str,
+    used_names_casefold: set[str],
+) -> str:
+    base_name = sanitize_folder_segment(desired_name, fallback="drawing")
+    stem, ext = os.path.splitext(base_name)
+    candidate = base_name
+    counter = 2
+    while candidate.casefold() in used_names_casefold:
+        candidate = "%s_(%d)%s" % (stem, counter, ext)
+        counter += 1
+    used_names_casefold.add(candidate.casefold())
+    return candidate

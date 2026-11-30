@@ -877,4 +877,49 @@ class UIAcceptance(unittest.TestCase):
         self.assertIn('Checkmark.indicator',style.element_names())
         self.assertIn('Checkmark.indicator',repr(style.layout('Panel.TCheckbutton')))
         self.assertEqual(len(a._checkbutton_images),6)
+    def test_query_preview_rotation_and_multipage_controls(self):
+        from PIL import Image
+        qv=self.app.query_view
+        png=Path(self.tmp.name)/'page2.png'
+        Image.new('RGB',(600,400),'white').save(png,'PNG')
+        doc={'object_id':5,'class_id':1002,'name':'01.02 multi.pdf'}
+        qv._show_preview_image(str(png),doc,page_index=1,page_count=3)
+        self.assertIn('第 2/3 页',qv.lower_title_var.get())
+        self.assertEqual(qv._preview_page_var.get(),'2 / 3 页')
+        self.assertEqual(str(qv._preview_page_prev_btn.cget('state')),'normal')
+        self.assertEqual(str(qv._preview_page_next_btn.cget('state')),'normal')
+        qv._preview_rotate(90)
+        self.assertEqual(qv._preview_rotation,90)
+        self.assertEqual(qv._preview_rot_var.get(),'旋转 90°')
+        qv._preview_document_obj=doc
+        qv._lower_request+=1
+        req=qv._lower_request
+        qv._events.put(('preview_done',(req,doc,'',str(png),'',0,3)))
+        qv.poll_events_once()
+        self.assertEqual(qv._preview_rotation,90)
+        self.assertEqual(qv._preview_page_var.get(),'1 / 3 页')
+    def test_query_export_button_and_nav_menu_entry(self):
+        qv=self.app.query_view
+        self.assertEqual(str(qv.export_button.cget('state')),'disabled')
+        nav={
+            'part':{'object_id':10,'identity':'01.A','name':'零件A'},
+            'own_parents':[],
+            'products':[{'product_id':1,'product_identity':'01','product_name':'通用件','folder_paths':['通用件']}],
+            'children':[],
+        }
+        qv._query_request+=1
+        qv._on_search_done((qv._query_request,'01.A',nav,[],True))
+        self.assertEqual(str(qv.export_button.cget('state')),'normal')
+        menu_labels=[
+            qv.nav_menu.entrycget(i,'label')
+            for i in range(qv.nav_menu.index('end')+1)
+            if qv.nav_menu.type(i)=='command'
+        ]
+        self.assertIn('打包导出图纸…',menu_labels)
+        doc_labels=[
+            qv.document_menu.entrycget(i,'label')
+            for i in range(qv.document_menu.index('end')+1)
+            if qv.document_menu.type(i)=='command'
+        ]
+        self.assertEqual(doc_labels,['查看','工作版本','流程','复制图纸'])
 if __name__=='__main__':unittest.main(verbosity=2)

@@ -12,6 +12,7 @@ import clipboard_files
 import query_logic
 from query_service import (
     CaxaQueryService,
+    QueryServiceError,
     default_bridge_factory,
     display_filename,
     fixture_root,
@@ -162,6 +163,85 @@ class QueryLogicTests(unittest.TestCase):
         self.assertEqual(len(workflows), 1)
         self.assertEqual(workflows[0]["process_instance_id"], 10990)
         self.assertEqual(workflows[0]["template"], "审核打印")
+
+    def test_export_filter_and_unique_filename(self):
+        pdf_released = {
+            "object_id": 1,
+            "class_id": 1002,
+            "name": "01.01 零件.pdf",
+            "file_type": "PDF",
+            "file_state": "发布",
+        }
+        pdf_design = {
+            "object_id": 2,
+            "class_id": 1002,
+            "name": "01.02 草稿.pdf",
+            "file_type": "PDF",
+            "file_state": "设计",
+        }
+        exb_released = {
+            "object_id": 3,
+            "class_id": 1002,
+            "name": "01.03 模型.EXB",
+            "file_type": "EXB",
+            "file_state": "发布",
+        }
+        capp_released = {
+            "object_id": 4,
+            "class_id": 1003,
+            "name": "Z03.01.pdf",
+            "file_type": "PDF",
+            "file_state": "发布",
+        }
+        self.assertTrue(
+            query_logic.document_matches_export_filter(
+                pdf_released,
+                categories=("drawing",),
+                file_type_mode="pdf_only",
+                state_filter="released_only",
+            )
+        )
+        self.assertFalse(
+            query_logic.document_matches_export_filter(
+                pdf_design,
+                categories=("drawing",),
+                file_type_mode="pdf_only",
+                state_filter="released_only",
+            )
+        )
+        self.assertFalse(
+            query_logic.document_matches_export_filter(
+                exb_released,
+                categories=("drawing",),
+                file_type_mode="pdf_only",
+                state_filter="all",
+            )
+        )
+        self.assertTrue(
+            query_logic.document_matches_export_filter(
+                exb_released,
+                categories=("drawing",),
+                file_type_mode="pdf_and_cad",
+                state_filter="released_only",
+            )
+        )
+        self.assertTrue(
+            query_logic.document_matches_export_filter(
+                capp_released,
+                categories=("drawing", "process"),
+                file_type_mode="pdf_only",
+                state_filter="released_only",
+            )
+        )
+        used = set()
+        self.assertEqual(
+            query_logic.unique_export_filename("A:B/图.pdf", used),
+            "A_B_图.pdf",
+        )
+        self.assertEqual(
+            query_logic.unique_export_filename("a_b_图.pdf", used),
+            "a_b_图_(2).pdf",
+        )
 
 
 class FakeBridge:
@@ -365,6 +445,249 @@ class QueryServiceTests(unittest.TestCase):
             with Image.open(preview) as image:
                 self.assertGreater(image.width, 0)
                 self.assertGreater(image.height, 0)
+
+    def test_render_pdf_page_multipage_with_stub(self):
+        import sys
+        from types import SimpleNamespace
+        from PIL import Image
+
+        class FakeBitmap:
+            def __init__(self, color):
+                self.color = color
+
+            def to_pil(self):
+                return Image.new("RGB", (200, 120), self.color)
+
+        class FakePage:
+            def __init__(self, color):
+                self.color = color
+                self.closed = False
+
+            def get_size(self):
+                return (200.0, 120.0)
+
+            def render(self, scale=1.0):
+                return FakeBitmap(self.color)
+
+            def close(self):
+                self.closed = True
+
+        class FakePdfDoc:
+            def __init__(self, _path):
+                self.colors = ["white", "red", "blue"]
+
+            def __len__(self):
+                return len(self.colors)
+
+            def __getitem__(self, idx):
+                return FakePage(self.colors[idx])
+
+            def close(self):
+                pass
+
+        with _support.temp_dir("query_multipage_") as root:
+            pdf_path = os.path.join(root, "multi.pdf")
+            with open(pdf_path, "wb") as handle:
+                handle.write(b"%PDF-1.4 fake-multipage")
+            service = CaxaQueryService(cache_root=root)
+            fake_mod = SimpleNamespace(PdfDocument=FakePdfDoc)
+            previous = sys.modules.get("pypdfium2")
+            sys.modules["pypdfium2"] = fake_mod
+            try:
+                self.assertEqual(service.pdf_page_count(pdf_path), 3)
+                p0, idx0, total0 = service.render_pdf_page(
+                    pdf_path, page_index=0
+                )
+                p2, idx2, total2 = service.render_pdf_page(
+                    pdf_path, page_index=99
+                )
+                self.assertEqual((idx0, total0), (0, 3))
+                self.assertEqual((idx2, total2), (2, 3))
+                self.assertNotEqual(p0, p2)
+                self.assertTrue(os.path.isfile(p0))
+                self.assertTrue(os.path.isfile(p2))
+                with Image.open(p2) as img:
+                    self.assertEqual(img.getpixel((10, 10)), (0, 0, 255))
+                with self.assertRaises(QueryServiceError):
+                    service.render_pdf_preview(pdf_path, page_index=5)
+            finally:
+                if previous is None:
+                    sys.modules.pop("pypdfium2", None)
+                else:
+                    sys.modules["pypdfium2"] = previous
+
+    def test_export_drawings_package_scopes_filters_manifest_and_zip(self):
+        import csv
+        import json
+        import threading
+        import zipfile
+        from caxa.fixture_bridge import FixtureBridge
+
+        with _support.temp_dir("query_export_") as root:
+            snap = os.path.join(root, "snap")
+            out_base = os.path.join(root, "exports")
+            cache_dir = os.path.join(root, "cache")
+            os.makedirs(os.path.join(snap, "templates"))
+            os.makedirs(out_base)
+            files = {
+                "product-folders.jsonl": [
+                    {"object_id": 1, "name": "通用件", "path": "通用件"}
+                ],
+                "products.jsonl": [
+                    {
+                        "object_id": 10,
+                        "identity": "01",
+                        "name": "通用件",
+                        "folder_paths": ["通用件"],
+                    }
+                ],
+                "product-part-links.jsonl": [
+                    {"link_id": 1, "product_id": 10, "part_id": 100}
+                ],
+                "parts.jsonl": [
+                    {
+                        "object_id": 100,
+                        "identity": "03.TEST.ROOT",
+                        "name": "总装",
+                        "class_id": 1019,
+                    },
+                    {
+                        "object_id": 101,
+                        "identity": "01.TEST.CHILD",
+                        "name": "一级组件",
+                        "class_id": 1019,
+                    },
+                    {
+                        "object_id": 102,
+                        "identity": "01.TEST.GRAND",
+                        "name": "二级零件",
+                        "class_id": 1019,
+                    },
+                ],
+                "part-part-links.jsonl": [
+                    {
+                        "link_id": 2,
+                        "parent_id": 100,
+                        "child_id": 101,
+                        "reference": True,
+                    },
+                    {
+                        "link_id": 3,
+                        "parent_id": 101,
+                        "child_id": 102,
+                        "reference": False,
+                    },
+                    {
+                        "link_id": 4,
+                        "parent_id": 102,
+                        "child_id": 100,
+                        "reference": True,
+                    },
+                ],
+                "documents.jsonl": [
+                    {
+                        "object_id": 200,
+                        "part_id": 100,
+                        "class_id": 1002,
+                        "class_name": "Drawing",
+                        "name": "03.TEST.ROOT 总装.pdf",
+                        "file_name": "03.TEST.ROOT 总装.pdf",
+                        "file_type": "PDF",
+                        "file_state": "发布",
+                        "template_file": "templates/drawing.pdf",
+                    },
+                    {
+                        "object_id": 201,
+                        "part_id": 101,
+                        "class_id": 1002,
+                        "class_name": "Drawing",
+                        "name": "01.TEST.CHILD 草稿.pdf",
+                        "file_name": "01.TEST.CHILD 草稿.pdf",
+                        "file_type": "PDF",
+                        "file_state": "设计",
+                        "template_file": "templates/drawing.pdf",
+                    },
+                    {
+                        "object_id": 202,
+                        "part_id": 102,
+                        "class_id": 1003,
+                        "class_name": "CappDocument",
+                        "name": "Z01.TEST.GRAND.pdf",
+                        "file_name": "Z01.TEST.GRAND.pdf",
+                        "file_type": "PDF",
+                        "file_state": "发布",
+                        "template_file": "templates/drawing.pdf",
+                    },
+                    {
+                        "object_id": 203,
+                        "part_id": 102,
+                        "class_id": 1002,
+                        "class_name": "Drawing",
+                        "name": "01.TEST.GRAND.EXB",
+                        "file_name": "01.TEST.GRAND.EXB",
+                        "file_type": "EXB",
+                        "file_state": "发布",
+                        "template_file": "templates/drawing.exb",
+                    },
+                ],
+                "drawing-history.jsonl": [],
+                "workflows.jsonl": [],
+            }
+            for name, rows in files.items():
+                with open(os.path.join(snap, name), "w", encoding="utf-8") as fh:
+                    for row in rows:
+                        fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+            with open(os.path.join(snap, "manifest.json"), "w", encoding="utf-8") as fh:
+                json.dump({"schema_version": 1}, fh)
+            with open(os.path.join(snap, "templates", "drawing.pdf"), "wb") as fh:
+                fh.write(b"%PDF-1.4 sample")
+            with open(os.path.join(snap, "templates", "drawing.exb"), "wb") as fh:
+                fh.write(b"EXB-SAMPLE")
+
+            service = CaxaQueryService(
+                bridge_factory=lambda: FixtureBridge(snap),
+                cache_root=cache_dir,
+            )
+            service.connect(fixture_settings())
+            try:
+                summary = service.export_drawings_package(
+                    "03.TEST.ROOT",
+                    out_base,
+                    scope="recursive",
+                    categories=("drawing", "process"),
+                    file_type_mode="pdf_only",
+                    state_filter="released_only",
+                    layout="by_part",
+                    write_manifest=True,
+                    create_zip=True,
+                )
+                self.assertEqual(summary["parts_scanned"], 3)
+                self.assertEqual(summary["exported_count"], 2)
+                self.assertEqual(summary["skipped_count"], 2)
+                self.assertEqual(summary["failed_count"], 0)
+                self.assertFalse(summary["cancelled"])
+                self.assertTrue(os.path.isfile(summary["manifest_path"]))
+                self.assertTrue(os.path.isfile(summary["zip_path"]))
+                with open(summary["manifest_path"], "r", encoding="utf-8-sig") as mf:
+                    csv_rows = list(csv.reader(mf))
+                self.assertEqual(len(csv_rows), 3)
+                with zipfile.ZipFile(summary["zip_path"], "r") as zf:
+                    names = zf.namelist()
+                self.assertIn("export_manifest.csv", names)
+                self.assertEqual(len(names), 3)
+
+                cancel_event = threading.Event()
+                cancel_event.set()
+                cancelled_summary = service.export_drawings_package(
+                    "03.TEST.ROOT",
+                    out_base,
+                    scope="direct_children",
+                    cancel_event=cancel_event,
+                )
+                self.assertTrue(cancelled_summary["cancelled"])
+                self.assertEqual(cancelled_summary["exported_count"], 0)
+            finally:
+                service.close()
 
 
 if __name__ == "__main__":

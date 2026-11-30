@@ -7,7 +7,7 @@ import queue
 import threading
 import tkinter as tk
 import traceback
-from tkinter import messagebox, ttk
+from tkinter import filedialog, messagebox, ttk
 
 import clipboard_files
 import config
@@ -247,16 +247,26 @@ class DrawingQueryView(ttk.Frame):
         self._current_document = None
         self._photo = None
         self._preview_source_path = ""
+        self._preview_pdf_path = ""
+        self._preview_page_index = 0
+        self._preview_page_count = 1
+        self._preview_rotation = 0
+        self._preview_label_suffix = ""
         self._preview_pil_image = None
         self._preview_document_obj = None
         self._preview_zoom_mode = "fit"
         self._preview_scale = 1.0
         self._preview_canvas = None
         self._preview_zoom_var = None
+        self._preview_page_var = None
+        self._preview_rot_var = None
+        self._preview_page_prev_btn = None
+        self._preview_page_next_btn = None
         self._preview_resize_after_id = None
         self._doc_trees = {}
         self._doc_action_buttons = []
         self._part_props_button = None
+        self.export_button = None
         self._lower_mode_buttons = {}
         self._active_lower_mode = "preview"
         self._query_busy = False
@@ -502,13 +512,25 @@ class DrawingQueryView(ttk.Frame):
             style="Panel.TFrame",
         )
         left.columnconfigure(0, weight=1)
+        left.columnconfigure(1, weight=0)
         left.rowconfigure(1, weight=1)
         self.nav_title_var = tk.StringVar(value="装配关系（仅直接层级）")
+        nav_header = ttk.Frame(left, style="Panel.TFrame")
+        nav_header.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 6))
+        nav_header.columnconfigure(0, weight=1)
         ttk.Label(
-            left,
+            nav_header,
             textvariable=self.nav_title_var,
             style="QuerySection.TLabel",
-        ).grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 6))
+        ).grid(row=0, column=0, sticky="w")
+        self.export_button = ttk.Button(
+            nav_header,
+            text="打包导出…",
+            command=self._open_export_dialog_for_current,
+            style="QueryMini.TButton",
+            state="disabled",
+        )
+        self.export_button.grid(row=0, column=1, sticky="e", padx=(6, 0))
 
         self.nav_tree = ttk.Treeview(
             left,
@@ -557,6 +579,10 @@ class DrawingQueryView(ttk.Frame):
         self.nav_menu.add_command(
             label="以此零件重新查询",
             command=self._requery_selected_nav_part,
+        )
+        self.nav_menu.add_command(
+            label="打包导出图纸…",
+            command=self._open_export_dialog_for_nav,
         )
         self.nav_menu.add_separator()
         self.nav_menu.add_command(
@@ -1462,6 +1488,10 @@ class DrawingQueryView(ttk.Frame):
             else "disabled",
         )
         self.nav_menu.entryconfigure(
+            "打包导出图纸…",
+            state="normal" if (is_part and has_code) else "disabled",
+        )
+        self.nav_menu.entryconfigure(
             "复制图号", state="normal" if has_code else "disabled"
         )
         self.nav_menu.entryconfigure(
@@ -1930,13 +1960,25 @@ class DrawingQueryView(ttk.Frame):
         except Exception as exc:
             self._events.put(("copy_file_error", (document, exc)))
 
-    def _preview_document(self, document, *, version_object_id=None, label_suffix=""):
+    def _preview_document(
+        self,
+        document,
+        *,
+        version_object_id=None,
+        label_suffix="",
+        page_index: int = 0,
+        preserve_rotation: bool = False,
+    ):
         self._current_document = document
         self._update_doc_action_buttons()
         self._set_active_lower_mode("preview")
         self._lower_request += 1
         self._preview_request = self._lower_request
         request_id = self._lower_request
+        if not preserve_rotation:
+            self._preview_rotation = 0
+        self._preview_page_index = max(0, int(page_index))
+        self._preview_label_suffix = label_suffix
         doc_title = (document.get("name") or "") + label_suffix
         if not query_logic.is_pdf_document(document):
             self._set_lower_busy(False)
@@ -1949,24 +1991,57 @@ class DrawingQueryView(ttk.Frame):
             return
         self._set_lower_busy(True)
         self.lower_title_var.set("预览 · " + doc_title)
-        self._show_placeholder("正在下载 PDF 并渲染第一页…")
+        self._show_placeholder("正在下载 PDF 并渲染预览…")
         threading.Thread(
             target=self._preview_worker,
-            args=(request_id, document, version_object_id, label_suffix),
+            args=(
+                request_id,
+                document,
+                version_object_id,
+                label_suffix,
+                self._preview_page_index,
+                None,
+            ),
             daemon=True,
         ).start()
 
-    def _preview_worker(self, request_id, document, version_object_id=None, label_suffix=""):
+    def _preview_worker(
+        self,
+        request_id,
+        document,
+        version_object_id=None,
+        label_suffix="",
+        page_index: int = 0,
+        existing_pdf_path: str | None = None,
+    ):
         try:
             service = self._service_instance()
-            pdf_path = service.download_version(
-                document, version_object_id=version_object_id
+            pdf_path = (
+                existing_pdf_path
+                if (existing_pdf_path and os.path.isfile(existing_pdf_path))
+                else service.download_version(
+                    document, version_object_id=version_object_id
+                )
             )
-            preview_path = service.render_pdf_preview(pdf_path)
+            if hasattr(service, "render_pdf_page"):
+                preview_path, actual_index, total_pages = service.render_pdf_page(
+                    pdf_path, page_index=page_index
+                )
+            else:
+                preview_path = service.render_pdf_preview(pdf_path)
+                actual_index, total_pages = 0, 1
             self._events.put(
                 (
                     "preview_done",
-                    (request_id, document, pdf_path, preview_path, label_suffix),
+                    (
+                        request_id,
+                        document,
+                        pdf_path,
+                        preview_path,
+                        label_suffix,
+                        actual_index,
+                        total_pages,
+                    ),
                 )
             )
         except Exception as exc:
@@ -2056,6 +2131,10 @@ class DrawingQueryView(ttk.Frame):
         self._photo = None
         self._preview_canvas = None
         self._preview_zoom_var = None
+        self._preview_page_var = None
+        self._preview_rot_var = None
+        self._preview_page_prev_btn = None
+        self._preview_page_next_btn = None
         if self._preview_pil_image is not None:
             try:
                 self._preview_pil_image.close()
@@ -2063,6 +2142,7 @@ class DrawingQueryView(ttk.Frame):
                 pass
             self._preview_pil_image = None
         self._preview_source_path = ""
+        self._preview_pdf_path = ""
         self._preview_document_obj = None
 
     def _show_placeholder(self, message):
@@ -2079,13 +2159,37 @@ class DrawingQueryView(ttk.Frame):
             style="Panel.TLabel",
         ).grid(row=0, column=0, sticky="nsew", padx=16, pady=16)
 
-    def _show_preview_image(self, preview_path, document, label_suffix=""):
+    def _preview_title_for_page(self, document, label_suffix, page_index, page_count):
+        base_name = (document.get("name") or "") + (label_suffix or "")
+        if page_count > 1:
+            return "预览（第 %d/%d 页）· %s" % (page_index + 1, page_count, base_name)
+        return "预览（PDF 第一页）· " + base_name
+
+    def _show_preview_image(
+        self,
+        preview_path,
+        document,
+        *,
+        label_suffix="",
+        pdf_path="",
+        page_index: int = 0,
+        page_count: int = 1,
+        preserve_view: bool = False,
+    ):
+        saved_rotation = self._preview_rotation if preserve_view else 0
+        saved_zoom_mode = self._preview_zoom_mode if preserve_view else "fit"
+        saved_scale = self._preview_scale if preserve_view else 1.0
         self._clear_lower()
         self._set_active_lower_mode("preview")
         self._preview_source_path = preview_path
+        self._preview_pdf_path = str(pdf_path or "")
+        self._preview_page_index = max(0, int(page_index))
+        self._preview_page_count = max(1, int(page_count))
+        self._preview_label_suffix = label_suffix
         self._preview_document_obj = document
-        self._preview_zoom_mode = "fit"
-        self._preview_scale = 1.0
+        self._preview_rotation = saved_rotation
+        self._preview_zoom_mode = saved_zoom_mode
+        self._preview_scale = saved_scale
 
         try:
             from PIL import Image, ImageTk  # noqa: F401
@@ -2110,9 +2214,14 @@ class DrawingQueryView(ttk.Frame):
                 self._show_placeholder("PDF 预览载入失败：%s" % exc)
                 return
             self.lower_title_var.set(
-                "预览（PDF 第一页）· " + (document.get("name") or "") + label_suffix
+                self._preview_title_for_page(
+                    document,
+                    label_suffix,
+                    self._preview_page_index,
+                    self._preview_page_count,
+                )
             )
-            self.status_var.set("PDF 第一页预览已载入。")
+            self.status_var.set("PDF 预览已载入。")
             return
 
         self.lower_content.columnconfigure(0, weight=1)
@@ -2121,9 +2230,51 @@ class DrawingQueryView(ttk.Frame):
 
         ctrl = ttk.Frame(self.lower_content, style="Panel.TFrame", padding=(0, 0, 0, 5))
         ctrl.grid(row=0, column=0, columnspan=2, sticky="ew")
+
+        self._preview_page_prev_btn = ttk.Button(
+            ctrl,
+            text="◀",
+            width=3,
+            command=lambda: self._preview_go_page(self._preview_page_index - 1),
+            style="QueryMini.TButton",
+            state="normal" if self._preview_page_index > 0 else "disabled",
+        )
+        self._preview_page_prev_btn.pack(side="left", padx=(0, 3))
+        self._preview_page_var = tk.StringVar(
+            value="%d / %d 页"
+            % (self._preview_page_index + 1, self._preview_page_count)
+        )
+        ttk.Label(
+            ctrl, textvariable=self._preview_page_var, style="QuerySection.TLabel"
+        ).pack(side="left", padx=(2, 4))
+        self._preview_page_next_btn = ttk.Button(
+            ctrl,
+            text="▶",
+            width=3,
+            command=lambda: self._preview_go_page(self._preview_page_index + 1),
+            style="QueryMini.TButton",
+            state="normal"
+            if self._preview_page_index < self._preview_page_count - 1
+            else "disabled",
+        )
+        self._preview_page_next_btn.pack(side="left", padx=(0, 8))
+
+        ttk.Button(
+            ctrl,
+            text="↺ 左转90°",
+            command=lambda: self._preview_rotate(-90),
+            style="QueryMini.TButton",
+        ).pack(side="left", padx=(0, 3))
+        ttk.Button(
+            ctrl,
+            text="↻ 右转90°",
+            command=lambda: self._preview_rotate(90),
+            style="QueryMini.TButton",
+        ).pack(side="left", padx=(0, 8))
+
         ttk.Button(
             ctrl, text="适应窗口", command=self._preview_fit, style="QueryMini.TButton"
-        ).pack(side="left", padx=(0, 4))
+        ).pack(side="left", padx=(0, 3))
         ttk.Button(
             ctrl,
             text="−",
@@ -2144,14 +2295,18 @@ class DrawingQueryView(ttk.Frame):
             width=3,
             command=lambda: self._preview_zoom_step(1.25),
             style="QueryMini.TButton",
-        ).pack(side="left", padx=(0, 8))
+        ).pack(side="left", padx=(0, 6))
         self._preview_zoom_var = tk.StringVar(value="适应窗口")
         ttk.Label(
             ctrl, textvariable=self._preview_zoom_var, style="QuerySection.TLabel"
         ).pack(side="left")
+        self._preview_rot_var = tk.StringVar(value="")
+        ttk.Label(
+            ctrl, textvariable=self._preview_rot_var, style="Source.TLabel"
+        ).pack(side="left", padx=(6, 0))
         ttk.Label(
             ctrl,
-            text="滚轮滚动 · Ctrl+滚轮缩放 · 左键拖拽平移",
+            text="PgUp/PgDn 翻页 · Ctrl+滚轮缩放 · 左键拖拽",
             style="Source.TLabel",
         ).pack(side="right")
 
@@ -2178,13 +2333,58 @@ class DrawingQueryView(ttk.Frame):
         canvas.bind("<MouseWheel>", self._on_preview_mousewheel)
         canvas.bind("<Shift-MouseWheel>", self._on_preview_shift_mousewheel)
         canvas.bind("<Control-MouseWheel>", self._on_preview_ctrl_mousewheel)
-        canvas.bind("<ButtonPress-1>", lambda e: canvas.scan_mark(e.x, e.y))
+        canvas.bind("<Prior>", lambda _e: self._preview_go_page(self._preview_page_index - 1))
+        canvas.bind("<Next>", lambda _e: self._preview_go_page(self._preview_page_index + 1))
+        canvas.bind(
+            "<ButtonPress-1>",
+            lambda e: (canvas.focus_set(), canvas.scan_mark(e.x, e.y)),
+        )
         canvas.bind("<B1-Motion>", lambda e: canvas.scan_dragto(e.x, e.y, gain=1))
 
         self.lower_title_var.set(
-            "预览（PDF 第一页）· " + (document.get("name") or "") + label_suffix
+            self._preview_title_for_page(
+                document,
+                label_suffix,
+                self._preview_page_index,
+                self._preview_page_count,
+            )
         )
-        self.status_var.set("PDF 第一页预览已载入。")
+        self.status_var.set(
+            "PDF 第 %d/%d 页预览已载入。"
+            % (self._preview_page_index + 1, self._preview_page_count)
+        )
+        self._render_preview_canvas()
+
+    def _preview_go_page(self, target_index: int):
+        if self._preview_document_obj is None:
+            return
+        if target_index < 0 or target_index >= self._preview_page_count:
+            return
+        if target_index == self._preview_page_index and self._preview_canvas is not None:
+            return
+        self._lower_request += 1
+        self._preview_request = self._lower_request
+        request_id = self._lower_request
+        self._set_lower_busy(True)
+        self.status_var.set(
+            "正在渲染 PDF 第 %d/%d 页…"
+            % (target_index + 1, self._preview_page_count)
+        )
+        threading.Thread(
+            target=self._preview_worker,
+            args=(
+                request_id,
+                self._preview_document_obj,
+                None,
+                self._preview_label_suffix,
+                target_index,
+                self._preview_pdf_path or None,
+            ),
+            daemon=True,
+        ).start()
+
+    def _preview_rotate(self, delta_degrees: int):
+        self._preview_rotation = (self._preview_rotation + int(delta_degrees)) % 360
         self._render_preview_canvas()
 
     def _on_preview_canvas_configure(self, _event=None):
@@ -2247,7 +2447,12 @@ class DrawingQueryView(ttk.Frame):
         if ch < 60:
             ch = max(280, self.lower_content.winfo_height() - 56)
 
-        src_w, src_h = source.size
+        rotated_source = (
+            source.rotate(-self._preview_rotation, expand=True)
+            if self._preview_rotation % 360 != 0
+            else source
+        )
+        src_w, src_h = rotated_source.size
         if src_w <= 0 or src_h <= 0:
             return
 
@@ -2262,7 +2467,7 @@ class DrawingQueryView(ttk.Frame):
 
         target_w = max(1, int(round(src_w * scale)))
         target_h = max(1, int(round(src_h * scale)))
-        resized = source.resize((target_w, target_h), Image.Resampling.LANCZOS)
+        resized = rotated_source.resize((target_w, target_h), Image.Resampling.LANCZOS)
         photo = ImageTk.PhotoImage(resized, master=self)
         self._photo = photo
 
@@ -2280,6 +2485,9 @@ class DrawingQueryView(ttk.Frame):
                 self._preview_zoom_var.set("适应 (%d%%)" % pct)
             else:
                 self._preview_zoom_var.set("%d%%" % pct)
+        if self._preview_rot_var is not None:
+            rot = self._preview_rotation % 360
+            self._preview_rot_var.set(("旋转 %d°" % rot) if rot else "")
 
     def _show_versions_table(self, document, versions, errors):
         self._clear_lower()
@@ -2551,6 +2759,15 @@ class DrawingQueryView(ttk.Frame):
                 )
             except tk.TclError:
                 pass
+        if self.export_button is not None:
+            try:
+                self.export_button.configure(
+                    state="normal"
+                    if (self._navigation is not None and not self._query_busy)
+                    else "disabled"
+                )
+            except tk.TclError:
+                pass
 
     def _update_progress_bar(self):
         active = self._query_busy or self._lower_busy
@@ -2653,15 +2870,36 @@ class DrawingQueryView(ttk.Frame):
                     self._show_placeholder("读取所选零件属性失败：%s" % exc)
                     self.status_var.set("读取所选零件失败：%s" % identity)
                 elif kind == "preview_done":
-                    if len(payload) == 5:
-                        request_id, document, _pdf_path, preview_path, label_suffix = payload
+                    if len(payload) == 7:
+                        (
+                            request_id,
+                            document,
+                            pdf_path,
+                            preview_path,
+                            label_suffix,
+                            page_index,
+                            page_count,
+                        ) = payload
+                    elif len(payload) == 5:
+                        request_id, document, pdf_path, preview_path, label_suffix = payload
+                        page_index, page_count = 0, 1
                     else:
-                        request_id, document, _pdf_path, preview_path = payload
-                        label_suffix = ""
+                        request_id, document, pdf_path, preview_path = payload
+                        label_suffix, page_index, page_count = "", 0, 1
                     if request_id == self._lower_request:
                         self._set_lower_busy(False)
+                        preserve = (
+                            self._preview_document_obj is document
+                            and self._preview_canvas is not None
+                        )
                         self._show_preview_image(
-                            preview_path, document, label_suffix=label_suffix
+                            preview_path,
+                            document,
+                            label_suffix=label_suffix,
+                            pdf_path=pdf_path,
+                            page_index=page_index,
+                            page_count=page_count,
+                            preserve_view=preserve,
                         )
                 elif kind == "preview_error":
                     request_id, document, exc = payload
@@ -2778,3 +3016,473 @@ class DrawingQueryView(ttk.Frame):
                 name="caxa-query-shutdown",
                 daemon=True,
             ).start()
+
+    def _open_export_dialog_for_current(self):
+        if self._navigation is None:
+            return
+        part = self._navigation.get("part") or {}
+        identity = str(part.get("identity") or "").strip()
+        name = str(part.get("name") or "").strip()
+        if identity:
+            self._open_export_dialog(identity, name)
+
+    def _open_export_dialog_for_nav(self):
+        row = self._selected_nav_row()
+        if not row:
+            return
+        identity = self._nav_row_part_identity(row)
+        name = self._nav_row_part_name(row)
+        if identity:
+            self._open_export_dialog(identity, name)
+
+    def _open_export_dialog(self, root_identity: str, root_name: str = ""):
+        try:
+            settings = self._settings()
+        except QueryServiceError as exc:
+            messagebox.showwarning("打包导出图纸", str(exc), parent=self)
+            return
+        ExportDrawingsDialog(
+            self,
+            self,
+            root_identity=root_identity,
+            root_name=root_name,
+            settings=settings,
+        )
+
+
+class ExportDrawingsDialog(tk.Toplevel):
+    """Modal dialog for batch read-only drawing package export."""
+
+    def __init__(
+        self,
+        parent,
+        query_view: DrawingQueryView,
+        *,
+        root_identity: str,
+        root_name: str,
+        settings: dict,
+    ):
+        super().__init__(parent)
+        self.query_view = query_view
+        self.root_identity = root_identity
+        self.root_name = root_name
+        self.settings = settings
+        self._cancel_event = threading.Event()
+        self._events = queue.Queue()
+        self._running = False
+        self._poll_id = None
+        self._last_export_dir = ""
+        self._last_zip_path = ""
+
+        self.title("打包导出图纸 · %s" % root_identity)
+        self.transient(parent.winfo_toplevel())
+        self.grab_set()
+        self.geometry("620x580")
+        self.minsize(540, 500)
+        self.resizable(True, True)
+        self._build_ui()
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
+        self.bind("<Escape>", lambda _e: self._on_close())
+        self.update_idletasks()
+        try:
+            query_view.upload_app._center_dialog_on_parent(self)
+        except (AttributeError, tk.TclError):
+            pass
+
+    def _build_ui(self):
+        container = ttk.Frame(self, padding=14, style="Workspace.TFrame")
+        container.pack(fill="both", expand=True)
+        container.columnconfigure(0, weight=1)
+        container.rowconfigure(3, weight=1)
+
+        # Target header card
+        header = ttk.Frame(container, padding=(12, 10), style="Panel.TFrame")
+        header.grid(row=0, column=0, sticky="ew", pady=(0, 8))
+        header.columnconfigure(0, weight=1)
+        ttk.Label(
+            header,
+            text="导出目标：%s %s" % (self.root_identity, self.root_name),
+            style="QuerySection.TLabel",
+        ).grid(row=0, column=0, sticky="w")
+        ttk.Label(
+            header,
+            text="只读导出：仅下载并整理副本到本地目录，不修改 CAXA 对象。",
+            style="Source.TLabel",
+        ).grid(row=1, column=0, sticky="w", pady=(2, 0))
+
+        # Options card
+        opts = ttk.Frame(container, padding=(12, 10), style="Panel.TFrame")
+        opts.grid(row=1, column=0, sticky="ew", pady=(0, 8))
+        opts.columnconfigure(1, weight=1)
+
+        # Scope
+        ttk.Label(opts, text="包含范围：", style="QuerySection.TLabel").grid(
+            row=0, column=0, sticky="nw", pady=(0, 8), padx=(0, 10)
+        )
+        scope_box = ttk.Frame(opts, style="Panel.TFrame")
+        scope_box.grid(row=0, column=1, sticky="ew", pady=(0, 8))
+        self.scope_var = tk.StringVar(value="direct_children")
+        for key, label in query_logic.EXPORT_SCOPES:
+            ttk.Radiobutton(
+                scope_box,
+                text=label,
+                variable=self.scope_var,
+                value=key,
+            ).pack(anchor="w", pady=1)
+
+        # Categories
+        ttk.Label(opts, text="文档分类：", style="QuerySection.TLabel").grid(
+            row=1, column=0, sticky="w", pady=(0, 8), padx=(0, 10)
+        )
+        cat_box = ttk.Frame(opts, style="Panel.TFrame")
+        cat_box.grid(row=1, column=1, sticky="ew", pady=(0, 8))
+        self.cat_vars = {}
+        for key, label in query_logic.DOCUMENT_TABS:
+            var = tk.BooleanVar(value=key in ("drawing", "process"))
+            self.cat_vars[key] = var
+            ttk.Checkbutton(
+                cat_box,
+                text=label,
+                variable=var,
+                style="Panel.TCheckbutton",
+            ).pack(side="left", padx=(0, 12))
+
+        # File type mode
+        ttk.Label(opts, text="文件格式：", style="QuerySection.TLabel").grid(
+            row=2, column=0, sticky="nw", pady=(0, 8), padx=(0, 10)
+        )
+        type_box = ttk.Frame(opts, style="Panel.TFrame")
+        type_box.grid(row=2, column=1, sticky="ew", pady=(0, 8))
+        self.file_type_var = tk.StringVar(value="pdf_only")
+        for key, label in query_logic.EXPORT_FILE_TYPES:
+            ttk.Radiobutton(
+                type_box,
+                text=label,
+                variable=self.file_type_var,
+                value=key,
+            ).pack(side="left", padx=(0, 12))
+
+        # State filter
+        ttk.Label(opts, text="状态过滤：", style="QuerySection.TLabel").grid(
+            row=3, column=0, sticky="nw", pady=(0, 8), padx=(0, 10)
+        )
+        state_box = ttk.Frame(opts, style="Panel.TFrame")
+        state_box.grid(row=3, column=1, sticky="ew", pady=(0, 8))
+        self.state_filter_var = tk.StringVar(value="all")
+        for key, label in query_logic.EXPORT_STATE_FILTERS:
+            ttk.Radiobutton(
+                state_box,
+                text=label,
+                variable=self.state_filter_var,
+                value=key,
+            ).pack(side="left", padx=(0, 12))
+
+        # Output dir
+        ttk.Label(opts, text="导出目录：", style="QuerySection.TLabel").grid(
+            row=4, column=0, sticky="w", pady=(0, 8), padx=(0, 10)
+        )
+        dir_box = ttk.Frame(opts, style="Panel.TFrame")
+        dir_box.grid(row=4, column=1, sticky="ew", pady=(0, 8))
+        dir_box.columnconfigure(0, weight=1)
+        default_dir = os.path.join(
+            os.path.expanduser("~"), "Desktop"
+        )
+        if not os.path.isdir(default_dir):
+            default_dir = os.path.expanduser("~")
+        self.output_dir_var = tk.StringVar(value=default_dir)
+        self.output_dir_entry = ttk.Entry(
+            dir_box, textvariable=self.output_dir_var
+        )
+        self.output_dir_entry.grid(row=0, column=0, sticky="ew", padx=(0, 6))
+        self.browse_button = ttk.Button(
+            dir_box,
+            text="浏览…",
+            command=self._choose_dir,
+            style="Toolbar.TButton",
+        )
+        self.browse_button.grid(row=0, column=1)
+
+        # Layout & artifacts
+        ttk.Label(opts, text="输出整理：", style="QuerySection.TLabel").grid(
+            row=5, column=0, sticky="nw", padx=(0, 10)
+        )
+        out_box = ttk.Frame(opts, style="Panel.TFrame")
+        out_box.grid(row=5, column=1, sticky="ew")
+        layout_row = ttk.Frame(out_box, style="Panel.TFrame")
+        layout_row.pack(fill="x")
+        self.layout_var = tk.StringVar(value="flat")
+        ttk.Radiobutton(
+            layout_row,
+            text="全部放在同一文件夹（便于打包发图）",
+            variable=self.layout_var,
+            value="flat",
+        ).pack(side="left", padx=(0, 12))
+        ttk.Radiobutton(
+            layout_row,
+            text="按零件各自建子文件夹",
+            variable=self.layout_var,
+            value="by_part",
+        ).pack(side="left")
+        extra_row = ttk.Frame(out_box, style="Panel.TFrame")
+        extra_row.pack(fill="x", pady=(4, 0))
+        self.manifest_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(
+            extra_row,
+            text="生成导出清单 (export_manifest.csv)",
+            variable=self.manifest_var,
+            style="Panel.TCheckbutton",
+        ).pack(side="left", padx=(0, 12))
+        self.zip_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(
+            extra_row,
+            text="导出完成后压缩为 ZIP 包",
+            variable=self.zip_var,
+            style="Panel.TCheckbutton",
+        ).pack(side="left")
+
+        # Progress bar card
+        prog_card = ttk.Frame(container, padding=(12, 8), style="Panel.TFrame")
+        prog_card.grid(row=2, column=0, sticky="ew", pady=(0, 8))
+        prog_card.columnconfigure(0, weight=1)
+        self.progress_var = tk.StringVar(value="选择条件后点击“开始导出”。")
+        ttk.Label(
+            prog_card, textvariable=self.progress_var, style="Panel.TLabel"
+        ).grid(row=0, column=0, sticky="w", pady=(0, 4))
+        self.progress = ttk.Progressbar(
+            prog_card, mode="determinate", style="Horizontal.TProgressbar"
+        )
+        self.progress.grid(row=1, column=0, sticky="ew")
+
+        # Log / Result area
+        log_card = ttk.Frame(container, padding=(10, 8), style="Panel.TFrame")
+        log_card.grid(row=3, column=0, sticky="nsew", pady=(0, 8))
+        log_card.columnconfigure(0, weight=1)
+        log_card.rowconfigure(0, weight=1)
+        self.result_text = tk.Text(
+            log_card,
+            height=7,
+            wrap="word",
+            relief="flat",
+            background="#f8fafd",
+            foreground="#182d44",
+            font=("Segoe UI", 9),
+            state="disabled",
+        )
+        log_y = ttk.Scrollbar(
+            log_card, orient="vertical", command=self.result_text.yview
+        )
+        self.result_text.configure(yscrollcommand=log_y.set)
+        self.result_text.grid(row=0, column=0, sticky="nsew")
+        log_y.grid(row=0, column=1, sticky="ns")
+
+        # Buttons footer
+        btn_row = ttk.Frame(container, style="Workspace.TFrame")
+        btn_row.grid(row=4, column=0, sticky="ew")
+        self.open_dir_button = ttk.Button(
+            btn_row,
+            text="打开导出文件夹",
+            command=self._open_export_folder,
+            style="Toolbar.TButton",
+            state="disabled",
+        )
+        self.open_dir_button.pack(side="left")
+        self.close_button = ttk.Button(
+            btn_row,
+            text="关闭",
+            command=self._on_close,
+            style="Toolbar.TButton",
+        )
+        self.close_button.pack(side="right")
+        self.start_button = ttk.Button(
+            btn_row,
+            text="开始导出",
+            command=self._start_export,
+            style="Upload.TButton",
+        )
+        self.start_button.pack(side="right", padx=(0, 8))
+
+    def _append_log(self, text: str):
+        self.result_text.configure(state="normal")
+        self.result_text.insert("end", text + "\n")
+        self.result_text.see("end")
+        self.result_text.configure(state="disabled")
+
+    def _choose_dir(self):
+        chosen = filedialog.askdirectory(
+            parent=self,
+            initialdir=self.output_dir_var.get().strip() or os.path.expanduser("~"),
+            title="选择图纸导出保存目录",
+        )
+        if chosen:
+            self.output_dir_var.set(chosen)
+
+    def _start_export(self):
+        if self._running:
+            return
+        categories = [k for k, var in self.cat_vars.items() if var.get()]
+        if not categories:
+            messagebox.showwarning("打包导出图纸", "请至少勾选一类文档。", parent=self)
+            return
+        output_dir = self.output_dir_var.get().strip()
+        if not output_dir:
+            messagebox.showwarning("打包导出图纸", "请选择导出目录。", parent=self)
+            return
+
+        self._cancel_event.clear()
+        self._running = True
+        self.start_button.configure(state="disabled")
+        self.browse_button.configure(state="disabled")
+        self.output_dir_entry.configure(state="disabled")
+        self.open_dir_button.configure(state="disabled")
+        self.close_button.configure(text="取消导出")
+        self.result_text.configure(state="normal")
+        self.result_text.delete("1.0", "end")
+        self.result_text.configure(state="disabled")
+        self.progress.configure(mode="indeterminate", value=0)
+        self.progress.start(12)
+        self._append_log("开始导出：%s %s" % (self.root_identity, self.root_name))
+
+        options = {
+            "scope": self.scope_var.get(),
+            "categories": categories,
+            "file_type_mode": self.file_type_var.get(),
+            "state_filter": self.state_filter_var.get(),
+            "layout": self.layout_var.get(),
+            "write_manifest": bool(self.manifest_var.get()),
+            "create_zip": bool(self.zip_var.get()),
+            "output_dir": output_dir,
+        }
+        threading.Thread(
+            target=self._worker,
+            args=(options,),
+            daemon=True,
+        ).start()
+        self._schedule_poll()
+
+    def _worker(self, options: dict):
+        try:
+            service = self.query_view._service_instance()
+            service.connect(self.settings)
+
+            def on_progress(phase, current, total, message):
+                self._events.put(("progress", (phase, current, total, message)))
+
+            summary = service.export_drawings_package(
+                self.root_identity,
+                options["output_dir"],
+                scope=options["scope"],
+                categories=options["categories"],
+                file_type_mode=options["file_type_mode"],
+                state_filter=options["state_filter"],
+                layout=options["layout"],
+                write_manifest=options["write_manifest"],
+                create_zip=options["create_zip"],
+                cancel_event=self._cancel_event,
+                progress_callback=on_progress,
+            )
+            self._events.put(("done", summary))
+        except Exception as exc:
+            self._events.put(("error", exc))
+
+    def _schedule_poll(self):
+        self._poll_id = self.after(80, self._poll)
+
+    def _poll(self):
+        self._poll_id = None
+        finished = False
+        try:
+            while True:
+                kind, payload = self._events.get_nowait()
+                if kind == "progress":
+                    _phase, current, total, message = payload
+                    self.progress_var.set(message)
+                    if total and total > 0:
+                        if str(self.progress.cget("mode")) != "determinate":
+                            self.progress.stop()
+                            self.progress.configure(mode="determinate", maximum=total)
+                        self.progress.configure(value=min(current, total))
+                elif kind == "done":
+                    finished = True
+                    self._on_export_done(payload)
+                elif kind == "error":
+                    finished = True
+                    self._on_export_error(payload)
+        except queue.Empty:
+            pass
+        if not finished and self._running:
+            self._schedule_poll()
+
+    def _finish_running_state(self):
+        self._running = False
+        self.progress.stop()
+        self.start_button.configure(state="normal")
+        self.browse_button.configure(state="normal")
+        self.output_dir_entry.configure(state="normal")
+        self.close_button.configure(text="关闭")
+
+    def _on_export_done(self, summary: dict):
+        self._finish_running_state()
+        self._last_export_dir = summary.get("export_dir") or ""
+        self._last_zip_path = summary.get("zip_path") or ""
+        if self._last_export_dir and os.path.isdir(self._last_export_dir):
+            self.open_dir_button.configure(state="normal")
+        if summary.get("cancelled"):
+            self.progress_var.set(
+                "已取消导出（已导出 %d 份文档）。" % summary.get("exported_count", 0)
+            )
+        else:
+            self.progress.configure(mode="determinate", maximum=100, value=100)
+            self.progress_var.set(
+                "导出完成：成功 %d 份，过滤跳过 %d 份，失败 %d 份。"
+                % (
+                    summary.get("exported_count", 0),
+                    summary.get("skipped_count", 0),
+                    summary.get("failed_count", 0),
+                )
+            )
+        self._append_log("扫描零件数：%d" % summary.get("parts_scanned", 0))
+        self._append_log(
+            "匹配文档：%d / 总去重文档 %d（过滤跳过 %d）"
+            % (
+                summary.get("matched_documents", 0),
+                summary.get("total_documents", 0),
+                summary.get("skipped_count", 0),
+            )
+        )
+        self._append_log(
+            "成功导出：%d，失败：%d"
+            % (summary.get("exported_count", 0), summary.get("failed_count", 0))
+        )
+        self._append_log("输出目录：%s" % self._last_export_dir)
+        if summary.get("manifest_path"):
+            self._append_log("导出清单：%s" % summary["manifest_path"])
+        if self._last_zip_path:
+            self._append_log("ZIP 压缩包：%s" % self._last_zip_path)
+        for err in summary.get("errors") or []:
+            self._append_log("[失败] %s" % err)
+
+    def _on_export_error(self, exc):
+        self._finish_running_state()
+        self.progress_var.set("导出失败：%s" % exc)
+        self._append_log("[错误] %s" % exc)
+        messagebox.showerror("打包导出失败", str(exc), parent=self)
+
+    def _open_export_folder(self):
+        if self._last_export_dir and os.path.isdir(self._last_export_dir):
+            try:
+                os.startfile(self._last_export_dir)
+            except Exception as exc:
+                messagebox.showerror("打开目录失败", str(exc), parent=self)
+
+    def _on_close(self):
+        if self._running:
+            self._cancel_event.set()
+            self.progress_var.set("正在取消当前导出，请稍候…")
+            return
+        if self._poll_id is not None:
+            try:
+                self.after_cancel(self._poll_id)
+            except tk.TclError:
+                pass
+            self._poll_id = None
+        self.destroy()
