@@ -27,6 +27,7 @@ app/
 ├── version.py                # 版本读取与比较（对应仓库根 VERSION）
 └── caxa/
     ├── bridge.py             # 单锁子进程管线、stderr 300 行排空、非幂等写超时不重放
+    ├── fixture_bridge.py     # 无 CAXA 环境下兼容查询服务的只读快照桥接
     ├── uploader.py           # 面向 CAXA 业务的 Part/Product/Drawing/Relation/Workflow 操作
     └── caxa_helper/
         └── caxa_helper.cs    # .NET Framework 4 / x86 COM 调用 CAXA EAP SDK 与弹窗守卫

@@ -77,6 +77,26 @@ python tests\run_external_acceptance.py tests\acceptance\process_only_ui_accepta
 
 - 缺少 `pypdf`/`pypdfium2` 或 `.NET csc.exe` 时，对应少量用例会自动跳过并在测试摘要如实提示；`boundary_acceptance.py` 会直接抽取 `caxa_helper.cs` 真实方法源码做独立编译与故障注入测试。
 
+### 3.1 无 CAXA 离线夹具
+
+只读结构快照保存在私有开发仓库，不进入本公开仓库。将快照根目录设置到
+`CAXA_FIXTURE_ROOT` 后，查询页会使用 `app/caxa/fixture_bridge.py`，不会启动
+`caxa_helper.exe`、读取上传账号或连接网络：
+
+```powershell
+$env:CAXA_FIXTURE_ROOT = "D:\caxa-drawing-tools-private\fixtures\caxa\2026-11-30"
+python .\app\upload_main.py
+```
+
+离线模式会显示“离线夹具模式”，无需填写服务器、端口和用户名。快照应包含
+`manifest.json`、Product/Part/关系/文档/版次/流程 JSONL 和合成文件模板。
+私有仓库还应提供 `fixtures/verify_snapshot.py` 校验清单及全部 SHA-256。
+
+该环境适用于查询页、文件名解析、树和文档归一化、PDF 预览、Windows 文件
+复制及纯 Python 回归。CAXA SDK、COM、权限、弹窗、缓存刷新、真实写入和网络
+性能仍必须在公司客户端验证。快照禁止包含账号密码、DPAPI 密文、上传日志和
+真实 PDF/EXB/DWG/3D 文件。
+
 ---
 
 ## 4. 工作机真机验证清单与探测脚本

@@ -10,7 +10,13 @@ import _support
 
 import clipboard_files
 import query_logic
-from query_service import CaxaQueryService, display_filename
+from query_service import (
+    CaxaQueryService,
+    default_bridge_factory,
+    display_filename,
+    fixture_root,
+    fixture_settings,
+)
 
 
 class QueryLogicTests(unittest.TestCase):
@@ -208,6 +214,45 @@ class FakeBridge:
 
 
 class QueryServiceTests(unittest.TestCase):
+    def test_fixture_mode_has_offline_configuration(self):
+        previous = os.environ.get("CAXA_FIXTURE_ROOT")
+        with _support.temp_dir("query_fixture_mode_") as snapshot:
+            with open(
+                os.path.join(snapshot, "manifest.json"),
+                "w",
+                encoding="utf-8",
+            ) as stream:
+                stream.write('{"schema_version": 1}')
+            try:
+                os.environ["CAXA_FIXTURE_ROOT"] = snapshot
+                self.assertEqual(
+                    str(fixture_root()),
+                    os.path.abspath(snapshot),
+                )
+                self.assertEqual(
+                    fixture_settings(),
+                    {
+                        "server_ip": "offline-fixture",
+                        "server_port": 1,
+                        "user": "offline-fixture",
+                        "password": "",
+                    },
+                )
+                bridge = default_bridge_factory()
+                self.assertEqual(
+                    bridge.__class__.__name__,
+                    "FixtureBridge",
+                )
+                self.assertEqual(
+                    str(bridge.snapshot_root),
+                    os.path.abspath(snapshot),
+                )
+            finally:
+                if previous is None:
+                    os.environ.pop("CAXA_FIXTURE_ROOT", None)
+                else:
+                    os.environ["CAXA_FIXTURE_ROOT"] = previous
+
     @unittest.skipUnless(os.name == "nt", "requires Windows clipboard")
     def test_file_clipboard_contains_real_file_drop(self):
         with _support.temp_dir("clipboard_file_") as root:

@@ -17,6 +17,22 @@ class QueryServiceError(Exception):
     pass
 
 
+def fixture_root() -> Path | None:
+    value = os.environ.get("CAXA_FIXTURE_ROOT", "").strip()
+    if not value:
+        return None
+    return Path(value).expanduser().resolve()
+
+
+def fixture_settings() -> dict:
+    return {
+        "server_ip": "offline-fixture",
+        "server_port": 1,
+        "user": "offline-fixture",
+        "password": "",
+    }
+
+
 def _account_key(settings: dict) -> tuple:
     return (
         str(settings.get("server_ip") or "").strip(),
@@ -33,6 +49,15 @@ def default_cache_root() -> Path:
         or str(Path.home())
     )
     return Path(base) / "caxa_query_cache"
+
+
+def default_bridge_factory():
+    root = fixture_root()
+    if root is not None:
+        from caxa.fixture_bridge import FixtureBridge
+
+        return FixtureBridge(root)
+    return CaxaBridge()
 
 
 def display_filename(document: dict, extension: str) -> str:
@@ -64,7 +89,7 @@ class CaxaQueryService:
     def __init__(
         self,
         *,
-        bridge_factory=CaxaBridge,
+        bridge_factory=default_bridge_factory,
         cache_root: str | os.PathLike | None = None,
         log=None,
     ):
@@ -211,7 +236,10 @@ class CaxaQueryService:
             if parsed["code"]:
                 if parsed["code"] not in identity:
                     continue
-            elif parsed["name_query"] not in name.casefold():
+            elif (
+                parsed["name_query"] not in name.casefold()
+                and parsed["name_query"] not in identity.casefold()
+            ):
                 continue
             seen.add(object_id)
             matches.append(

@@ -12,7 +12,12 @@ from tkinter import messagebox, ttk
 import config
 import clipboard_files
 import query_logic
-from query_service import CaxaQueryService, QueryServiceError
+from query_service import (
+    CaxaQueryService,
+    QueryServiceError,
+    fixture_root,
+    fixture_settings,
+)
 
 
 def choose_part_search_result(parent, query_text, matches):
@@ -144,6 +149,8 @@ class DrawingQueryView(ttk.Frame):
         self._query_busy = False
         self._closed = False
         self._config = config.load()
+        self._fixture_root = fixture_root()
+        self._fixture_mode = self._fixture_root is not None
         self._pane_initialized = False
         self._preconnect_started_key = None
         self._build_ui()
@@ -423,7 +430,11 @@ class DrawingQueryView(ttk.Frame):
         self.main_pane.add(right, weight=3)
 
         self.status_var = tk.StringVar(
-            value="只读查询：不会上传、创建或修改 CAXA 对象。"
+            value=(
+                "离线夹具模式：只读取 %s。" % self._fixture_root
+                if self._fixture_mode
+                else "只读查询：不会上传、创建或修改 CAXA 对象。"
+            )
         )
         footer = ttk.Frame(self, padding=(10, 6), style="Panel.TFrame")
         footer.grid(row=3, column=0, sticky="ew", pady=(7, 0))
@@ -478,6 +489,28 @@ class DrawingQueryView(ttk.Frame):
             self._refresh_config_mode()
 
     def _refresh_config_mode(self):
+        if self._fixture_mode:
+            self.config_frame.grid()
+            self.settings_button.configure(
+                text="离线夹具", state="disabled"
+            )
+            self.reuse_check.configure(
+                text="离线夹具模式",
+                state="disabled",
+            )
+            self.reuse_summary_var.set(
+                "离线夹具：%s" % self._fixture_root
+            )
+            self.reuse_summary.grid()
+            self.save_query_config_button.grid_remove()
+            for widget in self._independent_widgets:
+                try:
+                    if widget is not self.save_query_config_button:
+                        widget.grid_remove()
+                except tk.TclError:
+                    pass
+            self._set_query_controls()
+            return
         reuse = bool(self.reuse_var.get())
         if not reuse and not self.config_frame.winfo_manager():
             self.config_frame.grid()
@@ -513,6 +546,8 @@ class DrawingQueryView(ttk.Frame):
         self._set_query_controls()
 
     def _settings(self) -> dict:
+        if self._fixture_mode:
+            return fixture_settings()
         if self.reuse_var.get():
             try:
                 server_ip = self.upload_app.ip_var.get().strip()
@@ -620,7 +655,14 @@ class DrawingQueryView(ttk.Frame):
         self._preview_request += 1
         request_id = self._query_request
         self._set_query_busy(True)
-        self.status_var.set("正在连接 CAXA 并查询 %s…" % query_text)
+        self.status_var.set(
+            (
+                "正在读取离线夹具并查询 %s…"
+                if self._fixture_mode
+                else "正在连接 CAXA 并查询 %s…"
+            )
+            % query_text
+        )
         self._show_placeholder("正在匹配图号或文件名…")
         threading.Thread(
             target=self._search_worker,
@@ -1415,11 +1457,19 @@ class DrawingQueryView(ttk.Frame):
         for widget in (
             self.identity_entry,
             self.search_button,
-            self.settings_button,
-            self.reuse_check,
         ):
             try:
                 widget.configure(state=state)
+            except tk.TclError:
+                pass
+        connection_state = (
+            "disabled"
+            if self._query_busy or self._fixture_mode
+            else "normal"
+        )
+        for widget in (self.settings_button, self.reuse_check):
+            try:
+                widget.configure(state=connection_state)
             except tk.TclError:
                 pass
         independent_state = (

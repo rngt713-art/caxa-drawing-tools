@@ -28,12 +28,12 @@
 
 ## 2. 当前离线全量验证（2026-11-30）
 
-以下套件全部运行通过（**合计 349 项用例通过**；未连接 CAXA 服务）：
+以下套件全部运行通过（**合计 351 项用例通过**；未连接 CAXA 服务）：
 
 | 套件 | 执行命令 | 结果 | 覆盖说明 |
 | --- | --- | --- | --- |
 | 字节码编译检查 | `python -m compileall -q app` | **通过** | 全部 Python 模块语法无误 |
-| 单元测试与回归 | `python -m unittest discover -s tests -q` | **276 通过**（`skipped=2`） | 新增 Windows 文件剪贴板、文件名解析、前缀查询、查询树和 PDF 预览回归；2 个跳过仍为可选识图依赖 |
+| 单元测试与回归 | `python -m unittest discover -s tests -q` | **278 通过**（`skipped=2`） | 新增 Windows 文件剪贴板、文件名解析、前缀查询、查询树、离线夹具和 PDF 预览回归；2 个跳过仍为可选识图依赖 |
 | 独立验收 | `python tests\run_external_acceptance.py tests\acceptance\independent_acceptance.py` | **19 通过** | 核心上传业务契约与故障路径 |
 | 边界与 C# 源码提取 | `python tests\run_external_acceptance.py tests\acceptance\boundary_acceptance.py` | **9 通过** | 提取真实 `caxa_helper.cs` 方法独立编译及故障注入校验 |
 | 真实 Tk UI 验收 | `python tests\run_external_acceptance.py tests\acceptance\ui_acceptance.py` | **43 通过** | 层级树编辑、拖拽、已有原件切换、核实窗口、借用撤回、查询页独立 busy 与固定右键菜单 |
@@ -130,8 +130,23 @@
   - 剪贴板回读得到完整文件路径，可在资源管理器或邮件附件区域粘贴。
 - 查询页已套用上传页的白色面板、蓝色查询按钮、Toolbar 按钮、Treeview 标题和
   勾选控件样式。
-- 离线验证：276 项单元测试通过（2 项可选识图依赖跳过）；独立验收 19 项、
+- 离线验证：278 项单元测试通过（2 项可选识图依赖跳过）；独立验收 19 项、
   边界/C# 源码提取 9 项、真实 Tk UI 43 项、工艺专用 Tk UI 2 项通过。
+
+### 2.4 2026-11-30 无 CAXA 离线夹具验证
+
+- 新增 `FixtureBridge`，实现查询页所需的只读导航、文档、版本下载、流程和
+  ProductFolder 快照读取协议。
+- 设置 `CAXA_FIXTURE_ROOT` 后，查询页自动进入“离线夹具模式”，无需填写
+  CAXA 服务器、端口或用户名；查询使用独立 bridge，不启动 helper 子进程。
+- 私有开发快照规模：76 个 ProductFolder、139 个 Product、973 个合成 Part、
+  834 个合成文档、2502 个合成版次和 139 个合成流程；真实文档内容全部替换为
+  明显标注的 `SYNTHETIC` 占位模板。
+- 私有仓库快照清单和全部文件 SHA-256 校验通过。
+- 真实 Tk 界面验证：查询 `SYN.01.ROOT` 返回 4 个文档，加载 PDF 第一页成功，
+  端到端约 `0.157s`。
+- 定向回归：`test_query_feature` 10 项、`test_fixture_bridge` 1 项及
+  `compileall` 通过；私有仓库内再次执行 11 项定向回归和离线 UI 探针通过。
 
 ## 3. 真机验证状态矩阵
 
