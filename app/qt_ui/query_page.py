@@ -38,6 +38,7 @@ from PySide6.QtWidgets import (
 
 import clipboard_files
 import config
+import design_tree
 import query_logic
 from qt_ui.query_dialogs import (
     PartSearchChoiceDialog,
@@ -113,6 +114,12 @@ class QtQueryPage(QWidget):
         self._config_expanded = False
         self._pane_initialized = False
         self._preconnect_started_key: tuple[str, int, str, str] | None = None
+        self._design_cache: design_tree.DesignTreeCache | None = None
+        self._design_cache_path = ""
+        self._design_nodes: dict[str, QTreeWidgetItem] = {}
+        self._design_request = 0
+        self._design_loading = False
+        self._design_syncing = False
 
         self._recent_queries: list[str] = []
         self._history: list[str] = []
@@ -321,21 +328,81 @@ class QtQueryPage(QWidget):
         layout.setContentsMargins(8, 8, 8, 8)
         layout.setSpacing(6)
 
+        self.left_tabs = QTabWidget(card)
+        self.left_tabs.setObjectName("SubTabs")
+
+        design_page = QWidget(self.left_tabs)
+        design_layout = QVBoxLayout(design_page)
+        design_layout.setContentsMargins(0, 4, 0, 0)
+        design_layout.setSpacing(5)
+        design_header = QHBoxLayout()
+        design_header.setContentsMargins(0, 0, 0, 0)
+        design_title = QLabel("CAXA 设计树", design_page)
+        design_title.setObjectName("SectionLabel")
+        design_header.addWidget(design_title, 1)
+        self.design_refresh_button = self._mini_button(
+            "刷新设计树", parent=design_page
+        )
+        self.design_refresh_button.clicked.connect(
+            lambda _checked=False: self._refresh_design_tree()
+        )
+        design_header.addWidget(self.design_refresh_button)
+        design_layout.addLayout(design_header)
+
+        self.design_status_label = QLabel(
+            "首次连接后会在后台缓存产品与目录结构。",
+            design_page,
+        )
+        self.design_status_label.setObjectName("MutedLabel")
+        self.design_status_label.setWordWrap(True)
+        design_layout.addWidget(self.design_status_label)
+
+        self.design_tree = QTreeWidget(design_page)
+        self.design_tree.setColumnCount(2)
+        self.design_tree.setHeaderLabels(["产品目录 / 产品 / 零件", "类型"])
+        self.design_tree.setSelectionMode(
+            QAbstractItemView.SelectionMode.SingleSelection
+        )
+        self.design_tree.setEditTriggers(
+            QAbstractItemView.EditTrigger.NoEditTriggers
+        )
+        self.design_tree.setExpandsOnDoubleClick(True)
+        design_header_view = self.design_tree.header()
+        design_header_view.setStretchLastSection(False)
+        design_header_view.setSectionResizeMode(
+            0, QHeaderView.ResizeMode.Stretch
+        )
+        design_header_view.setSectionResizeMode(
+            1, QHeaderView.ResizeMode.Fixed
+        )
+        self.design_tree.setColumnWidth(1, 86)
+        self.design_tree.itemExpanded.connect(self._on_design_tree_expanded)
+        self.design_tree.itemSelectionChanged.connect(
+            self._on_design_tree_selected
+        )
+        design_layout.addWidget(self.design_tree, 1)
+        self.left_tabs.addTab(design_page, "设计树")
+
+        query_page = QWidget(self.left_tabs)
+        query_layout = QVBoxLayout(query_page)
+        query_layout.setContentsMargins(0, 4, 0, 0)
+        query_layout.setSpacing(5)
+
         header = QHBoxLayout()
         header.setContentsMargins(0, 0, 0, 0)
-        self.nav_title_label = QLabel("装配关系（仅直接层级）", card)
+        self.nav_title_label = QLabel("查询结果（仅直接层级）", query_page)
         self.nav_title_label.setObjectName("SectionLabel")
         header.addWidget(self.nav_title_label, 1)
 
-        self.export_button = self._mini_button("打包导出…", parent=card)
+        self.export_button = self._mini_button("打包导出…", parent=query_page)
         self.export_button.setEnabled(False)
         self.export_button.clicked.connect(
             lambda _checked=False: self._open_export_dialog_for_current()
         )
         header.addWidget(self.export_button)
-        layout.addLayout(header)
+        query_layout.addLayout(header)
 
-        self.nav_tree = QTreeWidget(card)
+        self.nav_tree = QTreeWidget(query_page)
         self.nav_tree.setColumnCount(2)
         self.nav_tree.setHeaderLabels(["ProductFolder / Product / Part", "类型"])
         self.nav_tree.setSelectionMode(
@@ -363,6 +430,9 @@ class QtQueryPage(QWidget):
         self._nav_action_requery = self.nav_menu.addAction(
             "以此零件重新查询", self._requery_selected_nav_part
         )
+        self._nav_action_locate_design = self.nav_menu.addAction(
+            "定位到设计树位置", self._locate_nav_in_design_tree
+        )
         self._nav_action_export = self.nav_menu.addAction(
             "打包导出图纸…", self._open_export_dialog_for_nav
         )
@@ -377,7 +447,10 @@ class QtQueryPage(QWidget):
             "复制目录路径", lambda: self._copy_nav_text("folder")
         )
 
-        layout.addWidget(self.nav_tree, 1)
+        query_layout.addWidget(self.nav_tree, 1)
+        self.left_tabs.addTab(query_page, "查询结果")
+        self.left_tabs.setCurrentWidget(design_page)
+        layout.addWidget(self.left_tabs, 1)
         return card
 
     def _build_right_splitter(self) -> QSplitter:
@@ -711,6 +784,672 @@ class QtQueryPage(QWidget):
             btn.setFixedWidth(width)
         return btn
 
+    # ------------------------------------------------------------------
+    # Persistent design tree
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _design_account_key(settings: dict[str, Any]) -> str:
+        return "|".join(
+            (
+                str(settings.get("server_ip") or "").strip(),
+                str(settings.get("server_port") or ""),
+                str(settings.get("user") or "").strip().casefold(),
+            )
+        )
+
+    def _ensure_design_cache(self, settings: dict[str, Any]) -> None:
+        path = design_tree.account_cache_path(settings)
+        path_text = str(path)
+        if self._design_cache_path == path_text:
+            return
+        self._design_cache_path = path_text
+        self._design_cache = design_tree.DesignTreeCache(
+            path,
+            account_key=self._design_account_key(settings),
+        )
+        self._render_design_tree()
+        if self._design_cache.count() == 0 or self._design_cache.is_stale():
+            self._sync_design_tree(settings, force=False)
+
+    def _design_type_label(self, kind: str, reference: bool = False) -> str:
+        if kind == "root":
+            return "根"
+        if kind == "folder":
+            return "目录"
+        if kind == "product":
+            return "产品"
+        if kind == "part":
+            return "借用" if reference else "零件"
+        return ""
+
+    def _design_item_label(self, row: dict[str, Any]) -> str:
+        kind = str(row.get("kind") or "")
+        identity = str(row.get("identity") or "").strip()
+        name = str(row.get("name") or "").strip()
+        if kind == "part" and identity:
+            return ("%s %s" % (identity, name)).strip()
+        return name or identity or "(未命名)"
+
+    def _style_design_item(
+        self,
+        item: QTreeWidgetItem,
+        row: dict[str, Any],
+    ) -> None:
+        kind = str(row.get("kind") or "")
+        colors = {
+            "folder": "#52697d",
+            "product": "#125c78",
+            "part": "#245d36",
+        }
+        if kind == "part" and row.get("reference"):
+            colors["part"] = "#9a5b13"
+        color = colors.get(kind)
+        if color:
+            brush = QBrush(QColor(color))
+            item.setForeground(0, brush)
+            item.setForeground(1, brush)
+        if kind in ("product", "part"):
+            font = QFont(self.design_tree.font())
+            font.setBold(kind == "product")
+            item.setFont(0, font)
+            item.setFont(1, font)
+
+    def _design_placeholder(
+        self,
+        parent: QTreeWidgetItem,
+        text: str = "展开以读取…",
+    ) -> None:
+        placeholder = QTreeWidgetItem(parent, [text, ""])
+        placeholder.setData(
+            0,
+            Qt.ItemDataRole.UserRole,
+            {"placeholder": True},
+        )
+        placeholder.setForeground(0, QBrush(QColor("#7a8794")))
+
+    def _design_item_for_row(
+        self,
+        row: dict[str, Any],
+        parent: QTreeWidgetItem | None,
+    ) -> QTreeWidgetItem:
+        node_id = str(row.get("node_id") or "")
+        item = (
+            QTreeWidgetItem(parent)
+            if parent is not None
+            else QTreeWidgetItem(self.design_tree)
+        )
+        item.setText(0, self._design_item_label(row))
+        item.setText(
+            1,
+            self._design_type_label(
+                str(row.get("kind") or ""),
+                bool(row.get("reference")),
+            ),
+        )
+        item.setData(0, Qt.ItemDataRole.UserRole, row)
+        self._style_design_item(item, row)
+        if node_id:
+            self._design_nodes[node_id] = item
+        cache = self._design_cache
+        should_hint = bool(
+            cache is not None
+            and (
+                cache.has_children(node_id)
+                or row.get("kind") in ("folder", "product", "part")
+            )
+        )
+        if should_hint:
+            self._design_placeholder(item)
+        return item
+
+    def _render_design_tree(self) -> None:
+        cache = self._design_cache
+        self.design_tree.blockSignals(True)
+        try:
+            self.design_tree.clear()
+            self._design_nodes.clear()
+            if cache is None:
+                return
+            rows = cache.children(None)
+            if not rows:
+                rows = [
+                    {
+                        "node_id": design_tree.ROOT_NODE_ID,
+                        "parent_id": None,
+                        "kind": "root",
+                        "name": design_tree.ROOT_NODE_LABEL,
+                        "identity": "",
+                        "reference": False,
+                        "data": {"kind": "root"},
+                    }
+                ]
+            for row in rows:
+                item = self._design_item_for_row(row, None)
+                item.setExpanded(row.get("kind") == "root")
+                if row.get("kind") == "root":
+                    self._load_design_cached_children(item)
+            last_sync = cache.last_sync()
+            if last_sync:
+                import datetime as _datetime
+
+                stamp = _datetime.datetime.fromtimestamp(
+                    last_sync
+                ).strftime("%Y-%m-%d %H:%M")
+                self.design_status_label.setText(
+                    "本地缓存：%d 个节点 · 更新时间 %s"
+                    % (cache.count(), stamp)
+                )
+            else:
+                self.design_status_label.setText(
+                    "正在后台读取 CAXA 产品目录与产品清单…"
+                )
+            error = cache.meta("last_error")
+            if error:
+                self.design_status_label.setText(
+                    "显示本地缓存；上次刷新未完成：%s" % error
+                )
+        finally:
+            self.design_tree.blockSignals(False)
+
+    def _load_design_cached_children(self, item: QTreeWidgetItem) -> bool:
+        cache = self._design_cache
+        if cache is None:
+            return False
+        row = item.data(0, Qt.ItemDataRole.UserRole)
+        if not isinstance(row, dict):
+            return False
+        node_id = str(row.get("node_id") or "")
+        children = cache.children(node_id)
+        if not children:
+            return False
+        item.takeChildren()
+        for child in children:
+            self._design_item_for_row(child, item)
+        return True
+
+    def _on_design_tree_expanded(self, item: QTreeWidgetItem) -> None:
+        row = item.data(0, Qt.ItemDataRole.UserRole)
+        if not isinstance(row, dict) or row.get("placeholder"):
+            return
+        kind = str(row.get("kind") or "")
+        if kind == "folder":
+            self._load_design_cached_children(item)
+            node_id = str(row.get("node_id") or "")
+            if self._design_cache is not None and not self._design_cache.meta(
+                "folder_products_loaded:" + node_id
+            ):
+                self._load_design_network_children(item)
+            return
+        if self._load_design_cached_children(item):
+            return
+        if kind not in ("product", "part"):
+            return
+        if item.childCount() == 1:
+            child = item.child(0)
+            child_row = child.data(0, Qt.ItemDataRole.UserRole)
+            if not isinstance(child_row, dict) or not child_row.get("placeholder"):
+                return
+        self._load_design_network_children(item)
+
+    def _on_design_tree_selected(self) -> None:
+        item = self.design_tree.currentItem()
+        if item is None:
+            return
+        row = item.data(0, Qt.ItemDataRole.UserRole)
+        if not isinstance(row, dict) or row.get("placeholder"):
+            return
+        kind = row.get("kind")
+        data = row.get("data") or {}
+        if kind == "folder":
+            self._show_property_table(
+                "目录属性 · " + str(data.get("path") or row.get("name") or ""),
+                [
+                    ("类型", "ProductFolder"),
+                    ("路径", data.get("path") or row.get("name") or ""),
+                ],
+            )
+            return
+        if kind == "product":
+            self._show_property_table(
+                "产品属性 · %s %s"
+                % (row.get("identity") or "", row.get("name") or ""),
+                [
+                    ("产品代号", row.get("identity") or ""),
+                    ("产品名称", row.get("name") or ""),
+                    ("Product ID", row.get("object_id") or ""),
+                    (
+                        "ProductFolder",
+                        " / ".join(data.get("folder_paths") or []),
+                    ),
+                ],
+            )
+            return
+        if kind == "part":
+            part_id = int(row.get("object_id") or 0)
+            identity = str(row.get("identity") or "").strip()
+            if part_id > 0 and identity:
+                self._activate_part_identity(part_id, identity)
+
+    def _load_design_network_children(
+        self,
+        item: QTreeWidgetItem,
+    ) -> None:
+        row = item.data(0, Qt.ItemDataRole.UserRole)
+        if not isinstance(row, dict):
+            return
+        node_id = str(row.get("node_id") or "")
+        kind = str(row.get("kind") or "")
+        part_id = int(row.get("object_id") or 0)
+        self._design_request += 1
+        request_id = self._design_request
+        self._design_loading = True
+        self.design_tree.setCursor(Qt.CursorShape.WaitCursor)
+        self.design_refresh_button.setEnabled(False)
+        self.design_status_label.setText(
+            "正在读取 %s 的直接子项…"
+            % (row.get("identity") or row.get("name") or node_id)
+        )
+        try:
+            settings = self._settings()
+        except QueryServiceError as exc:
+            self._design_loading = False
+            self.design_tree.unsetCursor()
+            self.design_refresh_button.setEnabled(True)
+            self.design_status_label.setText(str(exc))
+            return
+
+        def _worker():
+            service = self._service_instance()
+            service.connect(settings)
+            if kind == "folder":
+                data = row.get("data") or {}
+                return service.products_in_folder(
+                    str(data.get("path") or row.get("name") or "")
+                )
+            if kind == "product":
+                return service.product_root_parts(part_id)
+            if kind == "part":
+                return service.part_children(part_id)
+            return []
+
+        def _done(children):
+            if self._closed or request_id != self._design_request:
+                return
+            cache = self._design_cache
+            if cache is None:
+                return
+            if kind == "folder":
+                cache.replace_folder_products(node_id, children)
+            elif kind == "product":
+                cache.replace_product_roots([node_id], children)
+            else:
+                cache.replace_part_children(node_id, children)
+            current = self._design_nodes.get(node_id)
+            if current is not None:
+                current.takeChildren()
+                for child in cache.children(node_id):
+                    self._design_item_for_row(child, current)
+            self._design_loading = False
+            self.design_tree.unsetCursor()
+            self.design_refresh_button.setEnabled(True)
+            self.design_status_label.setText(
+                "已缓存 %s 的 %d 个%s。"
+                % (
+                    row.get("identity") or row.get("name") or "",
+                    len(children),
+                    "产品" if kind == "folder" else "直接子项",
+                )
+            )
+
+        def _error(exc):
+            if self._closed or request_id != self._design_request:
+                return
+            self._design_loading = False
+            self.design_tree.unsetCursor()
+            self.design_refresh_button.setEnabled(True)
+            self.design_status_label.setText(
+                "读取设计树子项失败：%s" % exc
+            )
+
+        run_in_daemon(
+            _worker,
+            on_result=_done,
+            on_error=_error,
+            parent=self,
+            name="caxa-qt-design-tree-children",
+        )
+
+    def _sync_design_tree(
+        self,
+        settings: dict[str, Any] | None = None,
+        *,
+        force: bool,
+    ) -> None:
+        if self._design_syncing:
+            return
+        try:
+            settings = settings or self._settings()
+        except QueryServiceError as exc:
+            self.design_status_label.setText(str(exc))
+            return
+        self._ensure_design_cache(settings)
+        cache = self._design_cache
+        if cache is None:
+            return
+        if not force and not cache.is_stale():
+            return
+        self._design_syncing = True
+        self.design_refresh_button.setEnabled(False)
+        self.design_status_label.setText(
+            "正在后台刷新产品目录与产品清单；界面仍可浏览本地缓存…"
+        )
+
+        def _worker():
+            service = self._service_instance()
+            service.connect(settings)
+            folders = service.product_folders()
+            return folders, [], ""
+
+        def _done(result):
+            folders, products, error = result
+            self._design_syncing = False
+            self.design_refresh_button.setEnabled(True)
+            if self._closed:
+                return
+            cache.replace_skeleton(folders, products, error=error)
+            self._render_design_tree()
+            if error:
+                self.design_status_label.setText(
+                    "目录已缓存；产品清单读取未完成：%s" % error
+                )
+            else:
+                self.design_status_label.setText(
+                    "ProductFolder 缓存完成：%d 个目录；展开目录时再读取产品。"
+                    % len(folders)
+                )
+
+        def _error(exc):
+            self._design_syncing = False
+            self.design_refresh_button.setEnabled(True)
+            if self._closed:
+                return
+            try:
+                cache.set_meta("last_error", str(exc))
+            except Exception:
+                pass
+            self.design_status_label.setText(
+                "刷新设计树失败，继续显示本地缓存：%s" % exc
+            )
+
+        run_in_daemon(
+            _worker,
+            on_result=_done,
+            on_error=_error,
+            parent=self,
+            name="caxa-qt-design-tree-sync",
+        )
+
+    def _refresh_design_tree(self) -> None:
+        self._sync_design_tree(force=True)
+
+    def _locate_nav_in_design_tree(self) -> None:
+        row = self._selected_nav_row()
+        if not row:
+            return
+        try:
+            settings = self._settings()
+        except QueryServiceError as exc:
+            self.status_label.setText(str(exc))
+            return
+        self._ensure_design_cache(settings)
+        cache = self._design_cache
+        if cache is None:
+            return
+        kind = str(row.get("kind") or "")
+        data = row.get("data") or {}
+        target_kind = kind
+        target_id = 0
+        identity = ""
+        folder_path = ""
+        preferred_parent_id = 0
+        if kind == "folder":
+            folder_path = str(data.get("path") or row.get("name") or "")
+            node_id = design_tree.folder_node_id(folder_path)
+        elif kind == "product":
+            target_id = int(data.get("product_id") or row.get("object_id") or 0)
+            paths = data.get("folder_paths") or []
+            folder_path = str(paths[0]) if paths else ""
+            node_id = design_tree.product_node_id(target_id, folder_path)
+        else:
+            if kind == "part":
+                target_id = int(data.get("object_id") or row.get("object_id") or 0)
+                identity = str(
+                    data.get("identity") or row.get("identity") or ""
+                ).strip()
+            elif kind == "parent":
+                target_id = int(data.get("parent_id") or 0)
+                identity = str(data.get("parent_identity") or "").strip()
+            else:
+                target_id = int(data.get("child_id") or 0)
+                identity = str(data.get("child_identity") or "").strip()
+                if self._navigation is not None:
+                    preferred_parent_id = int(
+                        self._navigation["part"].get("object_id") or 0
+                    )
+            if target_id > 0:
+                cached_nodes = cache.find_part_nodes(target_id)
+                if cached_nodes:
+                    node_id = cached_nodes[0]["node_id"]
+                else:
+                    node_id = ""
+            else:
+                node_id = ""
+
+        if target_kind == "folder" and cache.meta(
+            "folder_products_loaded:" + node_id
+        ):
+            self._expand_design_node(node_id)
+            return
+
+        self.left_tabs.setCurrentIndex(0)
+        self.design_status_label.setText(
+            "正在定位设计树位置：%s…" % (identity or row.get("text") or "")
+        )
+        self.design_refresh_button.setEnabled(False)
+        navigation = self._navigation
+
+        def _worker():
+            service = self._service_instance()
+            service.connect(settings)
+            if cache.count() <= 1:
+                folders = service.product_folders()
+                cache.replace_skeleton(folders, [])
+
+            if target_kind == "folder":
+                products = service.products_in_folder(folder_path)
+                cache.replace_folder_products(
+                    design_tree.folder_node_id(folder_path),
+                    products,
+                )
+                return design_tree.folder_node_id(folder_path)
+
+            product_contexts = list(
+                (navigation or {}).get("products") or []
+            )
+            if not product_contexts and identity:
+                nav = service.navigate(identity)
+                product_contexts = list(nav.get("products") or [])
+
+            if target_kind == "product":
+                for product in product_contexts:
+                    product_id = int(product.get("product_id") or 0)
+                    paths = product.get("folder_paths") or []
+                    path = str(paths[0]) if paths else ""
+                    if product_id != target_id:
+                        current = [
+                            row
+                            for row in service.products_in_folder(path)
+                            if int(row.get("object_id") or 0) == target_id
+                        ]
+                        if current:
+                            cache.replace_folder_products(
+                                design_tree.folder_node_id(path),
+                                service.products_in_folder(path),
+                            )
+                    return design_tree.product_node_id(target_id, path)
+                if folder_path:
+                    cache.replace_folder_products(
+                        design_tree.folder_node_id(folder_path),
+                        service.products_in_folder(folder_path),
+                    )
+                    return design_tree.product_node_id(target_id, folder_path)
+                raise QueryServiceError("无法确定产品所在目录")
+
+            if target_id <= 0:
+                raise QueryServiceError("无法确定要定位的零件")
+
+            chain = [(target_id, identity)]
+            if preferred_parent_id > 0 and navigation is not None:
+                parent = navigation.get("part") or {}
+                parent_identity = str(parent.get("identity") or "").strip()
+                if parent_identity:
+                    chain.append((preferred_parent_id, parent_identity))
+            current_id, current_identity = chain[-1]
+            while current_identity:
+                nav = service.navigate(current_identity)
+                own_parents = nav.get("own_parents") or []
+                if not own_parents:
+                    break
+                parent = own_parents[0]
+                parent_id = int(parent.get("parent_id") or 0)
+                parent_identity = str(
+                    parent.get("parent_identity") or ""
+                ).strip()
+                if (
+                    parent_id <= 0
+                    or not parent_identity
+                    or parent_id in {value[0] for value in chain}
+                ):
+                    break
+                chain.append((parent_id, parent_identity))
+                current_id, current_identity = chain[-1]
+            chain.reverse()
+
+            for product in product_contexts:
+                product_id = int(product.get("product_id") or 0)
+                if product_id <= 0:
+                    continue
+                paths = product.get("folder_paths") or []
+                path = str(paths[0]) if paths else ""
+                folder_node = design_tree.folder_node_id(path) if path else ""
+                if path:
+                    cache.replace_folder_products(
+                        folder_node,
+                        service.products_in_folder(path),
+                    )
+                product_node = design_tree.product_node_id(product_id, path)
+                roots = service.product_root_parts(product_id)
+                cache.replace_product_roots([product_node], roots)
+
+                parent_node = product_node
+                found = ""
+                for current_id, _current_identity in chain:
+                    current_node = design_tree.part_node_id(
+                        parent_node,
+                        current_id,
+                    )
+                    if current_id == target_id:
+                        found = current_node
+                        break
+                    cache.replace_part_children(
+                        current_node,
+                        service.part_children(current_id),
+                    )
+                    parent_node = current_node
+                if found:
+                    return found
+            raise QueryServiceError(
+                "目标零件没有出现在查询所得产品设计树中"
+            )
+
+        def _done(node_id):
+            self.design_refresh_button.setEnabled(True)
+            if self._closed or not node_id:
+                return
+            self._expand_design_node(node_id)
+
+        def _error(exc):
+            self.design_refresh_button.setEnabled(True)
+            if self._closed:
+                return
+            self.design_status_label.setText("定位设计树失败：%s" % exc)
+            self.status_label.setText("定位设计树失败：%s" % exc)
+
+        run_in_daemon(
+            _worker,
+            on_result=_done,
+            on_error=_error,
+            parent=self,
+            name="caxa-qt-design-tree-locate",
+        )
+
+    def _expand_design_node(self, node_id: str) -> None:
+        cache = self._design_cache
+        if cache is None:
+            return
+        path = cache.ancestor_path(node_id)
+        if not path:
+            self.design_status_label.setText("设计树缓存中未找到目标节点。")
+            return
+        self.left_tabs.setCurrentIndex(0)
+        parent_item = None
+        for row in path:
+            current_id = str(row.get("node_id") or "")
+            item = self._design_nodes.get(current_id)
+            if item is None and parent_item is not None:
+                self._load_design_cached_children(parent_item)
+                item = self._design_nodes.get(current_id)
+            if item is None and parent_item is None:
+                roots = self.design_tree.findItems(
+                    self._design_item_label(row),
+                    Qt.MatchFlag.MatchExactly
+                    | Qt.MatchFlag.MatchRecursive,
+                    0,
+                )
+                item = roots[0] if roots else None
+            if item is None:
+                self._render_design_tree()
+                item = self._design_nodes.get(current_id)
+            if item is None:
+                self.design_status_label.setText(
+                    "定位到设计树时缺少上级节点：%s"
+                    % (row.get("identity") or row.get("name") or current_id)
+                )
+                return
+            item.setExpanded(True)
+            self._load_design_cached_children(item)
+            parent_item = item
+        target = self._design_nodes.get(node_id)
+        if target is None:
+            self._render_design_tree()
+            target = self._design_nodes.get(node_id)
+        if target is None:
+            self.design_status_label.setText("设计树缓存中未找到目标节点。")
+            return
+        self.design_tree.setCurrentItem(target)
+        self.design_tree.scrollToItem(
+            target,
+            QAbstractItemView.ScrollHint.PositionAtCenter,
+        )
+        self.design_status_label.setText(
+            "已定位到设计树：%s"
+            % (
+                target.data(0, Qt.ItemDataRole.UserRole).get("identity")
+                or target.text(0)
+            )
+        )
+
     def _set_initial_pane_split(self) -> None:
         if self._pane_initialized:
             return
@@ -903,6 +1642,7 @@ class QtQueryPage(QWidget):
             settings = self._settings()
         except QueryServiceError:
             return
+        self._ensure_design_cache(settings)
         key = (
             str(settings["server_ip"]),
             int(settings["server_port"]),
@@ -1269,6 +2009,7 @@ class QtQueryPage(QWidget):
         return None
 
     def _fill_navigation(self, navigation: dict[str, Any]) -> None:
+        self.left_tabs.setCurrentIndex(1)
         self.nav_tree.blockSignals(True)
         try:
             self.nav_tree.clear()
@@ -1406,9 +2147,13 @@ class QtQueryPage(QWidget):
         elif kind in ("child_own", "child_borrow"):
             part_id = int(data.get("child_id") or 0)
             identity = str(data.get("child_identity") or "").strip()
+        if identity:
+            self._activate_part_identity(part_id, identity)
+
+    def _activate_part_identity(self, part_id: int, identity: str) -> None:
+        identity = str(identity or "").strip()
         if not identity:
             return
-
         self._lower_request += 1
         self._preview_request = self._lower_request
         self._current_document = None
@@ -1557,6 +2302,9 @@ class QtQueryPage(QWidget):
 
         self._nav_action_requery.setEnabled(
             is_part and kind != "part" and has_code
+        )
+        self._nav_action_locate_design.setEnabled(
+            bool(has_code or kind in ("folder", "product"))
         )
         self._nav_action_export.setEnabled(is_part and has_code)
         self._nav_action_copy_code.setEnabled(has_code)

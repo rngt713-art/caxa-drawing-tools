@@ -20,7 +20,7 @@ HAS_PYPDFIUM2 = importlib.util.find_spec("pypdfium2") is not None
 if HAS_PYSIDE6:
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     from PySide6.QtCore import Qt
-    from PySide6.QtWidgets import QApplication, QMessageBox
+    from PySide6.QtWidgets import QApplication, QMessageBox, QTreeWidgetItem
 
     import qt_main
     from caxa.fixture_bridge import FixtureBridge
@@ -210,6 +210,13 @@ class QtFrontendTests(unittest.TestCase):
             self.assertEqual(win.tabs.tabText(0), "上传")
             self.assertEqual(win.tabs.tabText(1), "图纸查询")
             self.assertIn("CheckBox::indicator:checked", self.app.styleSheet())
+            self.assertIn(
+                "定位到设计树位置",
+                [
+                    action.text()
+                    for action in win.query_page.nav_menu.actions()
+                ],
+            )
 
             win.upload_page.ip_edit.setText("10.0.0.8")
             win.upload_page.port_edit.setText("8900")
@@ -395,6 +402,138 @@ class QtFrontendTests(unittest.TestCase):
                 self.assertEqual(summary["exported_count"], 1)
                 self.assertEqual(summary["skipped_count"], 1)
                 self.assertTrue(os.path.isfile(summary["zip_path"]))
+            finally:
+                page.shutdown()
+                page.deleteLater()
+
+    def test_design_tree_cache_and_lazy_expand(self):
+        with _support.temp_dir("qt_design_tree_") as root:
+            snap = _create_mini_snapshot(root)
+
+            def make_service():
+                return CaxaQueryService(
+                    bridge_factory=lambda: FixtureBridge(snap),
+                    cache_root=os.path.join(root, "query-cache"),
+                )
+
+            with patch.dict(
+                os.environ,
+                {
+                    "CAXA_FIXTURE_ROOT": snap,
+                    "LOCALAPPDATA": os.path.join(root, "local"),
+                },
+            ):
+                page = QtQueryPage(service_factory=make_service)
+            try:
+                self.assertEqual(page.left_tabs.count(), 2)
+                self.assertEqual(page.left_tabs.tabText(0), "设计树")
+                self.assertEqual(page.left_tabs.tabText(1), "查询结果")
+                page.on_tab_selected()
+                synced = _wait_until(
+                    self.app,
+                    lambda: (
+                        not page._design_syncing
+                        and page.design_tree.topLevelItemCount() > 0
+                        and page.design_tree.topLevelItem(0).childCount() > 0
+                    ),
+                    timeout=8.0,
+                )
+                self.assertTrue(synced, "design tree skeleton did not load")
+
+                def find_kind(item, kind):
+                    row = item.data(0, Qt.ItemDataRole.UserRole)
+                    if isinstance(row, dict) and row.get("kind") == kind:
+                        return item
+                    for index in range(item.childCount()):
+                        found = find_kind(item.child(index), kind)
+                        if found is not None:
+                            return found
+                    return None
+
+                root_item = page.design_tree.topLevelItem(0)
+                folder_item = find_kind(root_item, "folder")
+                self.assertIsNotNone(folder_item)
+                folder_item.setExpanded(True)
+                products_loaded = _wait_until(
+                    self.app,
+                    lambda: find_kind(folder_item, "product") is not None,
+                    timeout=5.0,
+                )
+                self.assertTrue(products_loaded)
+                product_item = find_kind(folder_item, "product")
+                self.assertIsNotNone(product_item)
+                page.design_tree.setCurrentItem(product_item)
+                product_item.setExpanded(True)
+                roots_loaded = _wait_until(
+                    self.app,
+                    lambda: (
+                        product_item.childCount() > 0
+                        and find_kind(product_item, "part") is not None
+                    ),
+                    timeout=8.0,
+                )
+                self.assertTrue(roots_loaded, "product roots did not load")
+
+                part_item = find_kind(product_item, "part")
+                page.design_tree.setCurrentItem(part_item)
+                part_item.setExpanded(True)
+                children_loaded = _wait_until(
+                    self.app,
+                    lambda: (
+                        part_item.childCount() > 0
+                        and not page._design_loading
+                    ),
+                    timeout=8.0,
+                )
+                self.assertTrue(children_loaded, "part children did not load")
+                child_item = part_item.child(0)
+                child_row = child_item.data(0, Qt.ItemDataRole.UserRole)
+                self.assertEqual(
+                    child_row.get("identity"),
+                    "01.QT.CHILD",
+                )
+                page.design_tree.setCurrentItem(child_item)
+                docs_loaded = _wait_until(
+                    self.app,
+                    lambda: (
+                        not page._lower_busy and len(page._documents) == 1
+                    ),
+                    timeout=8.0,
+                )
+                self.assertTrue(docs_loaded)
+                locate_item = QTreeWidgetItem(page.nav_tree)
+                locate_item.setData(
+                    0,
+                    Qt.ItemDataRole.UserRole,
+                    {
+                        "kind": "part",
+                        "data": {
+                            "object_id": 101,
+                            "identity": "01.QT.CHILD",
+                            "name": "测试子件",
+                        },
+                        "text": "01.QT.CHILD",
+                    },
+                )
+                page.nav_tree.setCurrentItem(locate_item)
+                page._locate_nav_in_design_tree()
+                located = _wait_until(
+                    self.app,
+                    lambda: (
+                        page.left_tabs.currentIndex() == 0
+                        and page.design_tree.currentItem() is not None
+                        and (
+                            page.design_tree.currentItem().data(
+                                0, Qt.ItemDataRole.UserRole
+                            )
+                            or {}
+                        ).get("object_id")
+                        == 101
+                    ),
+                    timeout=8.0,
+                )
+                self.assertTrue(located)
+                self.assertTrue(Path(page._design_cache_path).is_file())
             finally:
                 page.shutdown()
                 page.deleteLater()

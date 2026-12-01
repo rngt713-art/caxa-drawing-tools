@@ -13,6 +13,7 @@ app/
 ├── upload_main.py            # Tk 层级树界面、事件循环、busy 冻结、拖放与右键菜单
 ├── query_view.py             # 独立只读查询 Notebook 页、文档表、预览/版本/流程视图
 ├── query_service.py          # 独立 CAXA 查询会话、版本缓存与 PDF 第一页渲染
+├── design_tree.py            # 只读 ProductFolder/Product/Part 设计树 SQLite 缓存
 ├── query_logic.py            # 查询树、文档分类、版本/流程展示的纯逻辑
 ├── upload_ui_logic.py        # 冻结快照、层级树展示模型、图号迁移、待核实业务文案格式化
 ├── upload_core.py            # 核心编排：预检、分类落盘、三阶段执行、补链回读、本批借用撤回
@@ -239,3 +240,19 @@ app/
 - UI 使用独立后台 worker，不阻塞上传页，也不复用上传 helper 进程。
 - “工作版本”和“流程”表按当前右侧宽度重新分配列宽，避免描述、文件大小和
   基线列在默认窗口中只显示半列。
+
+## 10. Qt 预览版设计树与定位
+
+- 查询页左侧使用 `QTabWidget`，包含“设计树”和“查询结果”两个标签页。
+- `app/design_tree.py::DesignTreeCache` 按服务器、端口和用户名隔离 SQLite
+  缓存；不同账号不共享设计树。
+- 首屏只同步 `product_folder_index`。展开目录调用
+  `products_in_folder`，展开产品调用 `product_root_parts`，展开零件调用
+  `part_children`；每次只读取一个直接层级。
+- `part_children` 使用 `Part2PartLink(1037)` 的 EAP 高级查询，不再调用会枚举
+  所有子对象完整属性的高层 `Part.Children()`。
+- 设计树节点保存 `kind/object_id/identity/name/reference/parent_id`，点击 Part
+  节点复用查询页的文档、预览、版本和流程读取。
+- “查询结果”右键“定位到设计树位置”会沿真实非借用上级回溯 Part 路径，加载
+  对应目录、产品和各级 Part 缓存后展开并选中目标节点。
+- 所有设计树读取均为后台线程；主界面不等待 CAXA 返回，失败时继续显示已有缓存。

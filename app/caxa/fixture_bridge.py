@@ -331,8 +331,29 @@ class FixtureBridge:
                 root_parts_included=False,
                 errors=[],
             )
+        if name == "products_in_folder":
+            folder_path = str(cmd.get("folder_path") or "").strip()
+            rows = []
+            for row in self.products:
+                paths = list(row.get("folder_paths") or [])
+                if row.get("folder_path"):
+                    paths.append(row.get("folder_path"))
+                if folder_path not in paths:
+                    continue
+                item = self._product_item(row)
+                item["folder_path"] = folder_path
+                item["folder_paths"] = [folder_path]
+                rows.append(item)
+            return self._ok(
+                folder_path=folder_path,
+                products=rows,
+                complete=True,
+                errors=[],
+            )
         if name == "product_root_parts":
             ids = {int(value) for value in cmd.get("product_ids") or []}
+            if cmd.get("product_id") is not None:
+                ids.add(int(cmd["product_id"]))
             items = []
             for link in self.product_part_links:
                 product_id = int(link["product_id"])
@@ -364,6 +385,15 @@ class FixtureBridge:
                 parents=self._part_parents(part_id),
                 children=self._part_children(part_id),
                 products=[],
+            )
+        if name == "part_children":
+            part_id = int(cmd["part_id"])
+            part = self.part_by_id[part_id]
+            return self._ok(
+                part_id=part_id,
+                identity=part.get("identity") or "",
+                children=self._part_children(part_id),
+                count=len(self._part_children(part_id)),
             )
         if name == "related_objects":
             object_id = int(cmd["object_id"])

@@ -273,6 +273,121 @@ class CaxaQueryService:
         )
         return query_logic.normalize_documents(response)
 
+    def product_folders(self) -> list[dict]:
+        response = self._call(
+            {"cmd": "product_folder_index"},
+            timeout=300.0,
+        )
+        if response.get("complete") is not True:
+            errors = response.get("errors") or []
+            raise QueryServiceError(
+                "ProductFolder 树读取不完整：%s"
+                % ("；".join(str(value) for value in errors) or "未知错误")
+            )
+        return [
+            dict(value)
+            for value in response.get("items") or []
+            if isinstance(value, dict)
+        ]
+
+    def products(self) -> list[dict]:
+        response = self._call(
+            {
+                "cmd": "list_products",
+                "include_root_parts": False,
+            },
+            timeout=600.0,
+        )
+        if response.get("complete") is not True:
+            errors = response.get("errors") or []
+            raise QueryServiceError(
+                "产品树读取不完整：%s"
+                % ("；".join(str(value) for value in errors) or "未知错误")
+            )
+        return [
+            dict(value)
+            for value in response.get("products") or []
+            if isinstance(value, dict)
+        ]
+
+    def products_in_folder(self, folder_path: str) -> list[dict]:
+        response = self._call(
+            {
+                "cmd": "products_in_folder",
+                "folder_path": str(folder_path or ""),
+            },
+            timeout=180.0,
+        )
+        if response.get("complete") is not True:
+            errors = response.get("errors") or []
+            raise QueryServiceError(
+                "目录 %s 的产品读取不完整：%s"
+                % (
+                    folder_path,
+                    "；".join(str(value) for value in errors)
+                    or "未知错误",
+                )
+            )
+        return [
+            dict(value)
+            for value in response.get("products") or []
+            if isinstance(value, dict)
+        ]
+
+    def product_root_parts(self, product_id: int) -> list[dict]:
+        response = self._call(
+            {
+                "cmd": "product_root_parts",
+                "product_id": int(product_id),
+            },
+            timeout=180.0,
+        )
+        items = [
+            dict(value)
+            for value in response.get("items") or []
+            if isinstance(value, dict)
+        ]
+        for item in items:
+            if int(item.get("product_id") or 0) != int(product_id):
+                continue
+            error = item.get("root_parts_error")
+            if error:
+                raise QueryServiceError(
+                    "产品 %s 的根零件读取失败：%s"
+                    % (product_id, error)
+                )
+            return [
+                dict(value)
+                for value in item.get("root_parts") or []
+                if isinstance(value, dict)
+            ]
+        return []
+
+    def part_info(self, part_id: int) -> dict:
+        response = self._call(
+            {
+                "cmd": "part_info",
+                "part_id": int(part_id),
+                "refresh": False,
+            },
+            timeout=120.0,
+        )
+        return dict(response)
+
+    def part_children(self, part_id: int) -> list[dict]:
+        response = self._call(
+            {
+                "cmd": "part_children",
+                "part_id": int(part_id),
+            },
+            timeout=180.0,
+        )
+        return [
+            dict(value)
+            for value in response.get("children") or []
+            if isinstance(value, dict)
+        ]
+
     def workflows(self, document: dict) -> list[dict]:
         response = self._call(
             {

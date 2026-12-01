@@ -214,3 +214,27 @@ Python 再以 `document_id + version_object_id + size + extension` 命名移动�
 - 只嵌入预览 PDF 第一页；
 - EXB/DWG 及其它文件提示右键“查看”；
 - “查看”遵循 Windows 文件关联。
+
+### 8.6 CAXA 客户端设计树加载方式（2026-12-01）
+
+- “图文档”入口为 `RuntimeToolByBCG.exe -a caxavault`。
+- 首屏只加载“产品大类”和“回收站”两个根节点，速度很快。
+- 首次展开“产品大类”时，客户端保持到 SQL Server `1433/tcp` 的连接，直接通过
+  `CDatabaseEx` / `CCxDalPersistenceManager` 执行 TDS 查询。
+- 全端口抓包显示一次展开触发约 2,080 次 `T_PartDrawing`/`T_drawing` 查询和
+  2,041 次 `T_PartPartLink`/`T_Part` 查询；这是逐节点 N+1 加载，期间客户端
+  出现“未响应”。因此“客户端启动秒开”是根节点首屏，不等于一次读取完整设计树。
+
+EAP SDK 中对应的只读能力：
+
+- `product_folder_index`：读取完整 ProductFolder 目录树，现场 76 个目录约
+  `1.6s`。
+- `products_in_folder(folder_path)`：只读取一个目录的直接 Product，现场
+  “通用件”约 `0.1s`。
+- `product_root_parts(product_id)`：读取 Product 的直接根 Part，现场约 `1.3s`。
+- `part_children(part_id)`：使用 `ObjectStore.NewQuery()` 查询
+  `Part2PartLink (1037)` 的 RoleA/RoleB，再读取借用标记与数量。
+  481 个子项从高层 `Part.Children()` 的约 `56s` 降到约 `7.5s`，结果数量一致。
+
+生产实现不得依赖客户端 SQL Server 直连，也不得保存数据库账号。Qt 预览版使用
+上述 EAP 命令按节点后台加载，并持久化到本机只读设计树缓存。

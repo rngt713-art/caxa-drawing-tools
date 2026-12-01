@@ -797,6 +797,51 @@ class CaxaHelper
         });
     }
 
+    static Dictionary<string, object> CmdProductsInFolder(Dictionary<string, object> a)
+    {
+        if (_svc == null || !_svc.HasLogin) return Err("not logged in");
+        string requestedPath = Convert.ToString(a["folder_path"]).Trim();
+        string matchedPath = null;
+        IEAPProductFolderEntity folder = FindProductFolderRecursive(
+            requestedPath, out matchedPath);
+        if (folder == null)
+        {
+            return Err("product folder not found: " + requestedPath);
+        }
+        string path = NormalizeProductFolderPath(
+            string.IsNullOrEmpty(matchedPath) ? requestedPath : matchedPath);
+        var products = new List<object>();
+        var errors = new List<object>();
+        try
+        {
+            foreach (var product in folder.RelatedProducts ??
+                     new IEAPProductEntity[0])
+            {
+                if (product == null) continue;
+                products.Add(new Dictionary<string, object>
+                {
+                    { "object_id", product.ObjectID },
+                    { "class_id", product.ClassID },
+                    { "identity", product.IdentityNo },
+                    { "name", product.Name },
+                    { "folder_path", path },
+                    { "folder_paths", new List<object> { path } }
+                });
+            }
+        }
+        catch (Exception ex)
+        {
+            errors.Add(ex.Message);
+        }
+        return Ok(new Dictionary<string, object>
+        {
+            { "folder_path", path },
+            { "products", products },
+            { "complete", errors.Count == 0 },
+            { "errors", errors }
+        });
+    }
+
     static Dictionary<string, object> CmdProductRootParts(Dictionary<string, object> a)
     {
         if (_svc == null || !_svc.HasLogin) return Err("not logged in");
@@ -2132,6 +2177,96 @@ class CaxaHelper
             res["lowlevel_error"] = ex.Message;
         }
         return Ok(res);
+    }
+
+    static Dictionary<string, object> CmdPartChildren(Dictionary<string, object> a)
+    {
+        if (_svc == null || !_svc.HasLogin) return Err("not logged in");
+        int partId = Convert.ToInt32(a["part_id"]);
+        IEAPPartEntity parent = _svc.GetPart(partId);
+        if (parent == null) return Err("part not found: " + partId);
+        var engine = CAXA.A5.EAP.CommonLibrary.EAPLibEngine.Instance;
+        var session = engine != null ? engine.CurSession : null;
+        if (session == null) return Err("session unavailable");
+        try
+        {
+            var store = session.ObjectStore;
+            var query = store.NewQuery();
+            var condition = query.QueryCondition;
+            condition.QueriedClassID = 1037;
+            var where = store.NewQueryWhere();
+            where.QueryRoleType =
+                CAXA.A5.EAP.CommonLibrary.Session.ObjectStore.EnumQueryRoleTypes.QueryRoleA;
+            where.ClassName = "Part";
+            where.PropertyName = "IdentityNo";
+            where.OperatorType =
+                CAXA.A5.EAP.CommonLibrary.Session.ObjectStore.EnumWhereOperatorTypes.OP_Equal;
+            where.OperatorValue = parent.IdentityNo ?? "";
+            var rawProperty = where.GetType().GetProperty("RawQueryWhere");
+            var rawWhere = rawProperty != null
+                ? rawProperty.GetValue(where, null) as
+                    Interop.EAPLib.CxDalWhereClause
+                : null;
+            if (rawWhere == null)
+                return Err("query where conversion failed");
+            rawWhere.queried_class_role_name = "SubAssemblyPart";
+            rawWhere.class_name = "Part";
+            rawWhere.role_name = "ParentAssemblyPart";
+            rawWhere.property_name = "IdentityNo";
+            condition.AddWhere(where);
+            if (!query.Run())
+                return Err("part children query returned false");
+            var result = query.QueryResult;
+            var values = result != null
+                ? result.GetAllObjectBases() as System.Collections.IEnumerable
+                : null;
+            var rows = new List<object>();
+            foreach (object raw in values ?? new object[0])
+            {
+                var link = raw as
+                    CAXA.A5.EAP.CommonLibrary.Session.ObjectStore.ICaxLinkObject;
+                if (link == null || link.RoleAObject == null ||
+                    link.RoleBObject == null)
+                    continue;
+                var roleA = link.RoleAObject;
+                var child = link.RoleBObject;
+                if (roleA.ObjectId != partId) continue;
+                bool reference = false;
+                string quantityText = "";
+                try
+                {
+                    string referenceText = link.GetValueAsString("reference");
+                    if (string.IsNullOrEmpty(referenceText))
+                        referenceText = link.GetValueAsString("Reference");
+                    if (!string.IsNullOrEmpty(referenceText))
+                        bool.TryParse(referenceText, out reference);
+                }
+                catch { }
+                try { quantityText = link.GetValueAsString("AssemblyQuantity"); }
+                catch { }
+                rows.Add(new Dictionary<string, object>
+                {
+                    { "child_id", child.ObjectId },
+                    { "child_identity", child.GetValueAsString("IdentityNo") ?? "" },
+                    { "child_name", child.GetValueAsString("name") ?? "" },
+                    { "reference", reference },
+                    { "quantity", quantityText },
+                    { "link_id", link.ObjectId },
+                    { "link_class_id", 1037 }
+                });
+            }
+            return Ok(new Dictionary<string, object>
+            {
+                { "part_id", partId },
+                { "identity", parent.IdentityNo ?? "" },
+                { "children", rows },
+                { "count", rows.Count }
+            });
+        }
+        catch (Exception ex)
+        {
+            return Err("part children query error: " + ex.Message);
+        }
     }
 
     static void AddEndpoint(Dictionary<string, object> ep, string tag,
@@ -5581,6 +5716,8 @@ class CaxaHelper
                                 case "dump_tree": resp = CmdDumpTree(req); break;
                                 case "find": resp = CmdFind(req); break;
                                 case "list_products": resp = CmdListProducts(req); break;
+                                case "products_in_folder":
+                                    resp = CmdProductsInFolder(req); break;
                                 case "product_root_parts":
                                     resp = CmdProductRootParts(req); break;
                                 case "dump_product": resp = CmdDumpProduct(req); break;
@@ -5630,6 +5767,7 @@ class CaxaHelper
                                 case "class_attributes":
                                     resp = CmdClassAttributes(req); break;
                                 case "part_info": resp = CmdPartInfo(req); break;
+                                case "part_children": resp = CmdPartChildren(req); break;
                                 case "create_part": resp = CmdCreatePart(req); break;
                                 case "ensure_part_material_code":
                                     resp = CmdEnsurePartMaterialCode(req); break;

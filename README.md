@@ -19,6 +19,8 @@
 ## 当前状态
 
 - Windows 客户端，Python/Tk 上传界面，C# x86 helper 调用 CAXA EAP 2011r3。
+- `feat/qt6-frontend` 预览分支提供 PySide6/Qt6 上传与查询界面；查询页左侧支持
+  ProductFolder 首屏、逐级展开的只读设计树和从查询结果反向定位。
 - 上传端可独立运行，不依赖 Qwen 或识别模块；查询页的 PDF 第一页预览使用
   轻量 `pypdfium2 + Pillow`，不会引入 Qwen、OCR 或数据库直连。
 - 识别端可调用本机 Qwen 视觉服务，人工核对后导出上传包。
