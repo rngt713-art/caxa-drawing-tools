@@ -254,7 +254,7 @@ class UploadDialogsMixin:
             if makes_process:
                 new_name = ""
                 if not new_machine:
-                    new_machine = new_code[1:]
+                    new_machine = bundle_mod.process_machine_code(new_code)
                 new_kind = "process_doc"
             new_link_type = next(
                 (
@@ -277,7 +277,11 @@ class UploadDialogsMixin:
                 series_product_name=new_series_name,
                 series_product_folder=new_series_folder,
             )
-            problems = bundle_mod.item_problems(candidate, check_content=False)
+            problems = bundle_mod.item_problems(
+                candidate,
+                check_content=False,
+                allow_unconfirmed_machine_override=True,
+            )
             if problems:
                 msgbox.showwarning("信息不完整", "；".join(problems))
                 return
@@ -289,6 +293,39 @@ class UploadDialogsMixin:
                 return
             if new_borrow and new_parent.startswith("03."):
                 candidate["machine"] = new_parent
+
+            machine_override = bundle_mod.machine_override_candidate(
+                candidate
+            )
+            if (
+                machine_override
+                and not bundle_mod.manual_machine_override_active(candidate)
+            ):
+                confirmed = msgbox.askyesno(
+                    "确认人工修改",
+                    "按工艺文档图号推导的所属整机或半成品图号：\n"
+                    "%s\n\n"
+                    "本次人工修改为：\n%s\n\n"
+                    "确认按人工修改后的属性上传？"
+                    % (
+                        machine_override["inferred_machine"],
+                        machine_override["confirmed_machine"],
+                    ),
+                )
+                if not confirmed:
+                    return
+                candidate["manual_machine_override"] = dict(
+                    machine_override
+                )
+            elif not machine_override:
+                candidate.pop("manual_machine_override", None)
+
+            problems = bundle_mod.item_problems(
+                candidate, check_content=False
+            )
+            if problems:
+                msgbox.showwarning("信息不完整", "；".join(problems))
+                return
 
             old_name = str(item.get("name") or "").strip()
             old_kind = str(item.get("kind") or "")
@@ -353,6 +390,12 @@ class UploadDialogsMixin:
                 series_product_name=new_series_name,
                 series_product_folder=new_series_folder,
             )
+            if candidate.get("manual_machine_override"):
+                item["manual_machine_override"] = dict(
+                    candidate["manual_machine_override"]
+                )
+            else:
+                item.pop("manual_machine_override", None)
             if new_kind == "machine_drawing":
                 self._set_series_product_name(new_code, new_series_name)
             if new_link_type and new_parent:

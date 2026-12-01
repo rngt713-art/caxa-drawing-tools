@@ -12,6 +12,7 @@ import json
 import os
 
 import drawing_bundle
+import relations as relation_rules
 
 DEFAULT_DUPLICATE_POLICY = "append_iteration"
 DUPLICATE_POLICIES = ("append_iteration", "reuse")
@@ -27,6 +28,52 @@ _DUPLICATE_LABEL_TO_POLICY = {
 
 ITEM_DONE = "已上传"
 ITEM_PENDING = "待上传"
+
+
+def relation_parent_preview_by_code(
+    items: list[dict], relations: list[dict]
+) -> dict[str, dict]:
+    """Return the pre-write parent summary keyed by component drawing code."""
+    return {
+        row["code"]: row
+        for row in relation_rules.relation_parent_preview(items, relations)
+    }
+
+
+def format_relation_parent_preview(row: dict | None) -> str:
+    """Format one component's planned ownership and borrow parents."""
+    if not row:
+        return "未推断"
+    parts = []
+    own_parents = list(row.get("own_parents") or [])
+    borrow_parents = list(row.get("borrow_parents") or [])
+    if own_parents:
+        parts.append("归属 %s" % "、".join(own_parents))
+    if borrow_parents:
+        parts.append("借用 %s" % "、".join(borrow_parents))
+    text = "；".join(parts) or "未推断"
+    if row.get("upgrade_only"):
+        text += "（仅升版，不写关系）"
+    if row.get("warnings"):
+        text = "⚠ " + text
+    return text
+
+
+def relation_parent_preview_lines(
+    rows: list[dict], *, limit: int = 40
+) -> list[str]:
+    """Build human-readable precheck lines, including warnings."""
+    lines = []
+    for row in (rows or [])[: max(0, int(limit))]:
+        line = "%s → %s" % (
+            row.get("code") or "",
+            format_relation_parent_preview(row),
+        )
+        warnings = list(row.get("warnings") or [])
+        if warnings:
+            line += "（%s）" % "；".join(warnings)
+        lines.append(line)
+    return lines
 
 _RECOVERY_KIND_LABELS = {
     "upload": "图纸上传",

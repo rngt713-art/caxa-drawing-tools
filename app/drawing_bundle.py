@@ -73,6 +73,22 @@ def is_valid_code(value: str) -> bool:
     return is_single_letter_process_code(code) or is_digit_code(code)
 
 
+def process_machine_code(code: str) -> str:
+    """Return the machine code represented by a single-letter process document.
+
+    ``-EN`` is a language suffix on process documents; it is not part of the
+    owning machine identity.  For example, ``M03.NA.030250-T01EX-EN`` belongs
+    to machine ``03.NA.030250-T01EX``.
+    """
+    normalized = normalize_code(code)
+    if not is_single_letter_process_code(normalized):
+        return ""
+    machine = normalized[1:]
+    if machine.endswith("-EN"):
+        machine = machine[:-3]
+    return machine
+
+
 def infer_kind(code: str) -> tuple[str, str]:
     """Return (kind, machine_code) from the confirmed naming rules.
 
@@ -84,12 +100,44 @@ def infer_kind(code: str) -> tuple[str, str]:
     if not code:
         return "unknown", ""
     if is_single_letter_process_code(code):
-        return "process_doc", code[1:]
+        return "process_doc", process_machine_code(code)
     if is_digit_code(code):
         if code.startswith("03."):
             return "machine_drawing", code
         return "component", ""
     return "unknown", ""
+
+
+def machine_override_candidate(item: dict) -> dict | None:
+    """Return an unconfirmed process-document machine mismatch, if present."""
+    code = normalize_code(item.get("code"))
+    if (
+        str(item.get("kind") or "") != "process_doc"
+        or not is_single_letter_process_code(code)
+    ):
+        return None
+    inferred = process_machine_code(code)
+    current = normalize_code(item.get("machine"))
+    if not inferred or not current or current == inferred:
+        return None
+    return {
+        "inferred_machine": inferred,
+        "confirmed_machine": current,
+    }
+
+
+def manual_machine_override_active(item: dict) -> bool:
+    """Whether this item records the current process-machine override."""
+    conflict = machine_override_candidate(item)
+    override = item.get("manual_machine_override")
+    if not conflict or not isinstance(override, dict):
+        return False
+    return (
+        normalize_code(override.get("inferred_machine"))
+        == conflict["inferred_machine"]
+        and normalize_code(override.get("confirmed_machine"))
+        == conflict["confirmed_machine"]
+    )
 
 
 def half_product_group_code(code: str) -> str:
@@ -245,7 +293,12 @@ def verify_fingerprint(item: dict) -> list[str]:
     return []
 
 
-def item_problems(item: dict, *, check_content: bool = True) -> list[str]:
+def item_problems(
+    item: dict,
+    *,
+    check_content: bool = True,
+    allow_unconfirmed_machine_override: bool = False,
+) -> list[str]:
     """Blocking problems for one item; empty means it may be executed."""
     if not isinstance(item, dict):
         return ["条目不是对象"]
@@ -275,7 +328,12 @@ def item_problems(item: dict, *, check_content: bool = True) -> list[str]:
                 problems.append("%s格式无效：%s" % (MACHINE_FIELD_LABEL, machine))
             elif kind == "machine_drawing" and machine != code:
                 problems.append("整机图纸的所属整机图号应与图号一致：%s" % machine)
-            elif kind == "process_doc" and machine != (inferred_machine or machine):
+            elif (
+                kind == "process_doc"
+                and machine != (inferred_machine or machine)
+                and not allow_unconfirmed_machine_override
+                and not manual_machine_override_active(item)
+            ):
                 problems.append(
                     "工艺文档 %s 的所属图号应为 %s（当前 %s）"
                     % (code, inferred_machine, machine)
@@ -287,6 +345,25 @@ def item_problems(item: dict, *, check_content: bool = True) -> list[str]:
     if check_content:
         problems.extend(verify_fingerprint(item))
     return problems
+
+
+def migrate_legacy_process_machines(manifest: dict) -> int:
+    """Upgrade legacy process-document ``-EN`` machine values in place."""
+    changed = 0
+    for item in manifest.get("items") or []:
+        if not isinstance(item, dict):
+            continue
+        code = normalize_code(item.get("code"))
+        if not is_single_letter_process_code(code):
+            continue
+        machine = normalize_code(item.get("machine"))
+        corrected = process_machine_code(code)
+        if machine and corrected and machine != corrected:
+            raw = code[1:]
+            if machine == raw:
+                item["machine"] = corrected
+                changed += 1
+    return changed
 
 
 def validate_item_filename(item: dict) -> list[str]:
@@ -585,6 +662,7 @@ def load_bundle(path: str | Path) -> tuple[Path, dict]:
         else:
             register_fingerprint(item)
 
+    migrate_legacy_process_machines(manifest)
     errors = validate_bundle(manifest, base_dir=base_dir)
     if errors:
         raise ValueError("上传包校验失败：\n" + "\n".join(errors[:20]))

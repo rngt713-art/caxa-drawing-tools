@@ -28,7 +28,9 @@ if HAS_PYSIDE6:
     from qt_ui.query_page import QtQueryPage
     from qt_ui.query_preview import QtPdfPreviewWidget
     from qt_ui.theme import apply_qt_theme
+    from qt_ui.upload_dialogs import EditItemDialog
     from qt_ui.upload_page import QtUploadPage
+    from qt_ui.upload_tree import COL_PARENT
     from query_service import CaxaQueryService
 
 
@@ -242,6 +244,52 @@ class QtFrontendTests(unittest.TestCase):
             win.close()
             win.deleteLater()
 
+    def test_edit_process_machine_override_requires_confirmation(self):
+        item = {
+            "code": "M03.NA.030250-T01EX-EN",
+            "name": "",
+            "kind": "process_doc",
+            "machine": "03.NA.030250-T01EX",
+        }
+        override = "03.NA.030250-T01EX-CUSTOM"
+
+        dialog = EditItemDialog(item, [])
+        try:
+            dialog.machine_edit.setText(override)
+            with patch.object(
+                QMessageBox,
+                "question",
+                return_value=QMessageBox.StandardButton.No,
+            ) as confirm:
+                dialog.accept()
+            self.assertTrue(confirm.called)
+            self.assertIsNone(dialog.result_data())
+        finally:
+            dialog.deleteLater()
+
+        dialog = EditItemDialog(item, [])
+        try:
+            dialog.machine_edit.setText(override)
+            with patch.object(
+                QMessageBox,
+                "question",
+                return_value=QMessageBox.StandardButton.Yes,
+            ):
+                dialog.accept()
+            result = dialog.result_data()
+            self.assertIsNotNone(result)
+            self.assertEqual(result["machine"], override)
+            self.assertEqual(
+                result["manual_machine_override"]["inferred_machine"],
+                "03.NA.030250-T01EX",
+            )
+            self.assertEqual(
+                result["manual_machine_override"]["confirmed_machine"],
+                override,
+            )
+        finally:
+            dialog.deleteLater()
+
     def test_upload_page_adds_drawings_edits_and_gates_undo_menu(self):
         with _support.temp_dir("qt_upload_") as root:
             parent_pdf = Path(root) / "03.HW.001 整机.pdf"
@@ -272,6 +320,19 @@ class QtFrontendTests(unittest.TestCase):
                 page.ip_edit.setText("192.0.2.10")
                 page.user_edit.setText("tester")
                 page.refresh_tree()
+                parent_texts = []
+                stack = [
+                    page.tree.topLevelItem(index)
+                    for index in range(page.tree.topLevelItemCount())
+                ]
+                while stack:
+                    tree_item = stack.pop()
+                    parent_texts.append(tree_item.text(COL_PARENT))
+                    stack.extend(
+                        tree_item.child(index)
+                        for index in range(tree_item.childCount())
+                    )
+                self.assertIn("借用 03.HW.001", parent_texts)
 
                 # When batch_undoable_borrows has an entry, undo option is enabled
                 page._undoable_batch_borrows = {

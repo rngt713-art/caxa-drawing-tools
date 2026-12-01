@@ -467,6 +467,49 @@ class TreeDecisionTests(unittest.TestCase):
         self.assertEqual(rels[0]["link_type"], "own")
 
 
+class ParentPreviewTests(unittest.TestCase):
+    def test_same_series_prefix_borrow_is_flagged_for_review(self):
+        items = [
+            {
+                "code": "01.40.09.4NPT110-HES",
+                "kind": "component",
+            }
+        ]
+        planned = [
+            {
+                "parent_code": "01.40.09.4NPT110",
+                "child_code": "01.40.09.4NPT110-HES",
+                "link_type": "own",
+            },
+            {
+                "parent_code": "01.40.09",
+                "child_code": "01.40.09.4NPT110-HES",
+                "link_type": "borrow",
+            },
+        ]
+        rows = relations.relation_parent_preview(items, planned)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["own_parents"], ["01.40.09.4NPT110"])
+        self.assertEqual(rows[0]["borrow_parents"], ["01.40.09"])
+        self.assertTrue(rows[0]["warnings"])
+        self.assertIn("更宽的图号前缀", rows[0]["warnings"][0])
+
+    def test_machine_borrow_is_not_flagged_as_same_series(self):
+        items = [{"code": "04.001", "kind": "component"}]
+        rows = relations.relation_parent_preview(
+            items,
+            [
+                {
+                    "parent_code": "03.HW.001",
+                    "child_code": "04.001",
+                    "link_type": "borrow",
+                }
+            ],
+        )
+        self.assertEqual(rows[0]["borrow_parents"], ["03.HW.001"])
+        self.assertEqual(rows[0]["warnings"], [])
+
+
 class ConflictTests(unittest.TestCase):
     def test_cycle_is_detected(self):
         analysis = relations.analyze_relations(

@@ -387,5 +387,44 @@ class BatchBorrowUndoLogicTests(unittest.TestCase):
         )
 
 
+class RelationParentPreviewTests(unittest.TestCase):
+    def test_parent_preview_text_shows_own_and_borrow_parents(self):
+        text = upload_ui_logic.format_relation_parent_preview(
+            {
+                "code": "01.40.09.4NPT110-HES",
+                "own_parents": ["01.40.09.4NPT110"],
+                "borrow_parents": ["01.40.09"],
+                "warnings": ["借用上级是更宽前缀"],
+            }
+        )
+        self.assertEqual(
+            text,
+            "⚠ 归属 01.40.09.4NPT110；借用 01.40.09",
+        )
+        self.assertEqual(
+            upload_ui_logic.format_relation_parent_preview(
+                {
+                    "code": "01.40.09.4NPT110-HES",
+                    "own_parents": ["01.40.09.4NPT110"],
+                    "borrow_parents": ["01.40.09"],
+                    "warnings": [],
+                    "upgrade_only": True,
+                }
+            ),
+            "归属 01.40.09.4NPT110；借用 01.40.09（仅升版，不写关系）",
+        )
+        lines = upload_ui_logic.relation_parent_preview_lines(
+            [
+                {
+                    "code": "01.40.09.4NPT110-HES",
+                    "own_parents": ["01.40.09.4NPT110"],
+                    "borrow_parents": ["01.40.09"],
+                    "warnings": ["请核对"],
+                }
+            ]
+        )
+        self.assertIn("请核对", lines[0])
+
+
 if __name__ == "__main__":
     unittest.main()

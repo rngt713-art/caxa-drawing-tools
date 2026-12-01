@@ -2259,6 +2259,12 @@ def precheck_with_caxa(
             selected, relations, existing_parts
         )
         analysis = relations_module.analyze_relations(relations)
+        planned_parent_items = relations_module.relation_parent_preview(
+            selected, relations
+        )
+        for row in planned_parent_items:
+            for warning in row.get("warnings") or []:
+                log("预计上级提醒：%s：%s" % (row["code"], warning))
         machine_targets = collect_machine_targets(selected)
         machine_products = []
         process_parents = []
@@ -2464,6 +2470,10 @@ def precheck_with_caxa(
                 }
                 for rel in relations
                 if rel.get("existing_relation")
+            ],
+            "planned_parent_items": planned_parent_items,
+            "planned_parent_warnings": [
+                row for row in planned_parent_items if row.get("warnings")
             ],
             "duplicate_existing_parts": duplicate_parts,
             **{

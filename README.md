@@ -2,7 +2,7 @@
 
 用于把扫描或可读工程图 PDF 识别、拆页、命名，并上传到 CAXA 协同管理
 2011，可选建立设计树借用关系并发起“审核打印”流程。内置独立
-“图纸查询”页，可按图号只读查看装配层级、文档属性、PDF 第一页、
+“图纸查询”页，可按图号或名称只读查看装配层级、文档属性、PDF 第一页、
 工作版本和审核流程。
 
 ## 发布与源码
@@ -20,9 +20,12 @@
 
 - Windows 客户端，Python/Tk 上传界面，C# x86 helper 调用 CAXA EAP 2011r3。
 - `feat/qt6-frontend` 预览分支提供 PySide6/Qt6 上传与查询界面；查询页左侧支持
-  ProductFolder 首屏、逐级展开的只读设计树和从查询结果反向定位。
+  ProductFolder 首屏、逐级展开的只读设计树、从查询结果反向定位，以及查询中
+  可直接取消。
 - 上传端可独立运行，不依赖 Qwen 或识别模块；查询页的 PDF 第一页预览使用
-  轻量 `pypdfium2 + Pillow`，不会引入 Qwen、OCR 或数据库直连。
+  轻量 `pypdfium2 + Pillow`，不会引入 Qwen 或 OCR。上传、建对象、关系变更
+  和流程写入仍只走 EAP SDK；只有查询页允许通过 helper 复用 CAXA 自带配置和
+  `CxDalDatabaseMgr` 执行代码内固定的只读查询。
 - 识别端可调用本机 Qwen 视觉服务，人工核对后导出上传包。
 - 从 [GitHub Releases](https://github.com/rngt713-art/caxa-drawing-tools/releases/latest) 下载正式上传端，内置同版本 helper。
 - 正式 EXE 每天首次启动会在后台检查 GitHub 最新 Release。发现新版后按钮变为
@@ -36,8 +39,9 @@
   `HT合同特殊/HGB系列` 等嵌套路径。`OM/OV/OW` 统一使用 `OW系列`；
   历史目录 `NS防爆箱` 和设计目录 `W6` 保持人工指定。
 - 同一界面清单使用稳定 `batch_id`，追加勾选或只处理部分行不会重传已确认项。
-- 主干最新离线回归：276 项单元测试（2 项可选识图依赖跳过）和 73 项离线验收
-  通过；helper 二进制与上传端构建均已验证。工作机真机验收与后续发布状态详见
+- Qt6 预览分支最新离线回归：297 项单元测试、9 项边界/C# 源码验收、Qt 夹具
+  UI 5 项、真实 Tk UI 49 项、工艺 Tk UI 2 项通过；helper x86 编译和预览 EXE
+  启动冒烟已通过。工作机真机验收与后续发布状态详见
   [验证记录](docs/VALIDATION.md)。
 - 新增只读“图纸查询”页：同一图号唯一查到 Part 后，左侧只显示
   ProductFolder → Product → 真实归属上级 → 原件 → 直接子项；右侧按
@@ -46,8 +50,14 @@
   helper 显式下载到本地查询缓存，不依赖 CAXA `temp~~` 临时目录长期存在。
 - 点击左树中的其他 Part 会切换右侧文档表，并显示该零件的图号、物料编码、
   产品目录、真实归属上级和子项统计等属性。
-- 查询框可直接粘贴带中文名称的文件名；支持图号前缀/缺字匹配，多个结果会显示
-  “名称 / 代号”选择表。
+- 查询框可按 Part 图号和名称做子串匹配，支持文件名粘贴、图号前缀和缺字；
+  图号完全匹配、前缀匹配、包含匹配排在名称命中之前，多个结果会显示
+  “名称 / 代号”选择表。名称搜索优先复用 CAXA 只读数据库，不可用时才回退
+  EAP；查询期间主按钮切换为“取消”，取消会终止当前 helper 会话并允许立即重新查询。
+- 上传预检会在树中显示每个 `01.*` 零件的预计归属/借用上级；同一系列借用
+  会醒目提醒，选择“仅升版”时明确标注不会写入关系。
+- 工艺文档图号末尾 `-EN` 只表示语言版本，推导整机时自动忽略；人工修改整机号
+  会在保存前再次确认，并允许确认后按人工属性上传。
 - 文档表右键可选择“复制图纸”，或按 `Ctrl+C` 将真实图纸文件以 Windows
   文件剪贴板格式复制，可直接粘贴到资源管理器或作为邮件附件。
 - 右键“查看”缓存的文件名与右侧文档表名称一致；内部目录仍按文档、版本和大小
@@ -124,7 +134,7 @@ pack_source.ps1      源码交付包脚本
 ## 构建
 
 在工作机安装 Python 3.11+、CAXA 2011r3、PyInstaller、`tkinterdnd2`、
-`Pillow` 与 `pypdfium2` 后运行：
+`Pillow`、`pypdfium2` 与 `PySide6` 后运行：
 
 ```powershell
 pwsh -NoProfile -ExecutionPolicy Bypass -File .\build_all.ps1 -All
@@ -139,6 +149,15 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File .\build_all.ps1 -Uploader
 
 上传端构建名固定为 `图纸上传助手.exe`。发布新版本时先更新 `VERSION` 和
 `app/version.py`，再提交、打 tag、构建并上传 Release。
+
+Qt6 预览分支单独构建，不包含在 `-All` 中：
+
+```powershell
+pwsh -NoProfile -ExecutionPolicy Bypass -File .\build_all.ps1 -QtPreview
+```
+
+默认产物为 `dist\CAXA-Drawing-Uploader-Qt6-Preview.exe`。该预览分支尚未提升
+正式版本号，也未创建正式 Release。
 
 helper 必须由安装了 CAXA 2011r3 引用 DLL 的工作机从
 `app/caxa/caxa_helper/caxa_helper.cs` 编译。不要用旧 EXE 冒充新源码。

@@ -277,6 +277,72 @@ def default_link_type(
     return "borrow"
 
 
+def relation_parent_preview(
+    items: list[dict],
+    relations: list[dict],
+) -> list[dict]:
+    """Summarize planned parents and flag suspicious ``01.x`` borrows.
+
+    The upload tree already contains the executable relationship edges.  This
+    view keeps one row per component so the operator can review the complete
+    ownership/borrow position before any CAXA write.
+    """
+    component_items = {}
+    for item in items or []:
+        if str(item.get("kind") or "") != "component":
+            continue
+        code = normalize_code(item.get("code"))
+        if code and code not in component_items:
+            component_items[code] = item
+
+    by_child: dict[str, list[dict]] = {}
+    for relation in relations or []:
+        child = normalize_code(relation.get("child_code"))
+        if child:
+            by_child.setdefault(child, []).append(relation)
+
+    rows = []
+    for code, item in component_items.items():
+        own_parents = []
+        borrow_parents = []
+        warnings = []
+        for relation in by_child.get(code, []):
+            parent = normalize_code(relation.get("parent_code"))
+            if not parent:
+                continue
+            link_type = (
+                normalize_link_type(relation.get("link_type"))
+                or default_link_type(parent, code)
+            )
+            parents = borrow_parents if link_type == "borrow" else own_parents
+            if parent not in parents:
+                parents.append(parent)
+            if (
+                link_type == "borrow"
+                and code.startswith("01.")
+                and same_general_part_series(parent, code)
+            ):
+                reason = (
+                    "是更宽的图号前缀"
+                    if is_code_prefix_parent(parent, code)
+                    else "属于同一 01.x 系列"
+                )
+                warnings.append(
+                    "借用上级 %s %s；按默认规则更可能是归属，请确认是否仍需借用"
+                    % (parent, reason)
+                )
+        rows.append(
+            {
+                "code": code,
+                "own_parents": own_parents,
+                "borrow_parents": borrow_parents,
+                "warnings": warnings,
+                "upgrade_only": bool(item.get("upgrade_only")),
+            }
+        )
+    return rows
+
+
 def infer_prefix_relations(
     items: list[dict],
     relations: list[dict],

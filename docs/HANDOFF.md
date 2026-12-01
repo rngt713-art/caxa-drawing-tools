@@ -19,6 +19,56 @@
 
 > 继续改代码、重构或处理外部评审前，请先读 [`BUSINESS_REQUIREMENTS.md`](BUSINESS_REQUIREMENTS.md)、[`IMPLEMENTATION.md`](IMPLEMENTATION.md)，涉及 helper/CAXA 接口时加读 [`CAXA_INTERNALS.md`](CAXA_INTERNALS.md)。
 
+## 当前 Qt6 预览分支（2026-12-01）
+
+- 分支：`feat/qt6-frontend`
+- 最新功能提交：`f2a77a5 fix(query): support name search and cancellation`
+- 本地与 `origin/feat/qt6-frontend` 的功能提交均指向 `f2a77a5`；本轮文档维护
+  改动在功能提交之后完成，是否提交由后续交接决定。
+- 状态：功能完成，待业务现场小批验收；尚未提升版本或发布正式 Release。
+- `VERSION` 与 `app/version.py` 仍为 `1.3.3`。本地验收包以
+  `outputs/release-v1.4.0-qt6-preview.4/` 标识，不能视为正式 `v1.4.0`。
+- 关键能力：PySide6 上传/查询页、逐级设计树、账号隔离 SQLite 缓存、查询结果
+  反向定位、图号/名称混合查询和查询取消。
+- Part 直接子项优先复用 CAXA `CxDalDatabaseMgr` 固定只读 JOIN，`01.10`
+  的 481 子项约 `0.03s`；SQL 失败回退 EAP 分页。
+- Part 搜索通过 `search_parts_sql` 同时匹配 `IdentityNo` 与 `name`，排序为
+  图号精确、前缀、包含、名称精确、前缀、其余包含；现场名称查询约
+  `0.04-0.30s`。SQL 失败才回退带超时的 EAP 查询。
+- 查询中主按钮切换为“取消”，会直接终止在途 helper、使旧请求编号失效并恢复
+  输入；下一次查询重新登录 helper，无需重启应用。
+- 上传预检新增预计挂接上级汇总：树和预检窗口同时显示 `01.*` 零件的计划
+  归属/借用父级，同系列借用及宽前缀借用会标黄提醒，仅升版明确标注不写关系。
+- 工艺文档 `-EN` 后缀在推导整机时忽略；旧包中的 `03.*-EN` 自动迁移。人工
+  修改派生整机号时二次确认，确认后允许上传并记录覆盖证据。
+- 写入和破坏性操作仍只允许 EAP SDK；直连数据库只限查询页固定只读 SQL。
+- 当前只读 SQL 例外仅限 `part_children_sql` 与 `search_parts_sql`；
+  `BUSINESS_REQUIREMENTS.md` 已写明，不得扩展为通用 SQL 接口。
+- 当前预览工件：
+  - helper 源码 SHA-256
+    `4f99727e97c0b1b0bdddb54c1557be06f7eb8e4ee2c2423dff154a94e2daee9c`
+  - helper EXE SHA-256
+    `d44ebd62a02152ebcdc38e93d74e8bf1c11dc10357711d5872da82a0333edf69`
+  - 预览 EXE SHA-256
+    `fd3646c97242edeace6656013c3f5de6552b37cae1a22ef1f6b3a17a4f3f0713`
+- 下一步按 [`BUILD_AND_TEST.md`](BUILD_AND_TEST.md) §4.3 完成现场小批验收；
+  详细证据见 [`VALIDATION.md`](VALIDATION.md) §1.1、§2.5、§2.6。
+
+### 后续架构迁移：已评估，暂缓
+
+- 当前单文件约 `48.9 MiB`，仍可接受；现阶段不以极限体积为目标。
+- Tauri 壳 + Python Sidecar、Rust 重写 `bridge.py`、Rust 重写
+  `uploader.py` 性能热点均已作为候选方案评估，但暂不实施。
+- 当前瓶颈主要来自 CAXA EAP、SQL Server、UIA 弹窗和 helper，Rust 重写
+  Python 通信胶水层的直接性能收益需要实测，预计远低于迁移成本。
+- 体积主要来自 Qt6、PDFium/Pillow 和 Python 运行时。提前迁移会同时引入
+  WebView2、跨语言 IPC 和进程生命周期复杂度，暂不划算。
+- 决策门槛：等待同事完成充分现场测试，Qt6 预览版功能稳定并合并到 `main`
+  后，再从 `main` 另开架构分支，评估纯 Rust 或纯 Go 重写整个程序，以最小
+  体积、启动速度、稳定性和部署复杂度为目标重新选型。
+- 迁移前继续维护当前 Qt6 主线，不拆出 Rust 通信层，也不把关系分类、上传
+  状态机和恢复规则迁出 Python。
+
 ---
 
 ## 1. 本轮已完成工作（`v1.2.6` → `main`）
@@ -116,7 +166,7 @@ ProductFolder/Product 结构快照、合成 Part/文档/版次/流程、合成�
 Python 回归。CAXA SDK、COM、权限、弹窗、缓存刷新、真实写入和网络性能仍需
 在公司客户端验证。公开仓库不包含快照或真实业务文档。
 
-## 7. 2026-12-01 Qt 设计树预览
+## 7. 2026-12-01 Qt 预览版实现与验收记录
 
 分支：`feat/qt6-frontend`
 
@@ -125,9 +175,29 @@ Python 回归。CAXA SDK、COM、权限、弹窗、缓存刷新、真实写入�
   逐级后台读取。
 - 本机按账号缓存到 SQLite，再次启动先显示缓存。
 - 查询结果右键新增“定位到设计树位置”。
-- 新增 helper 命令 `products_in_folder` 和 `part_children`。
+- 新增 helper 命令 `products_in_folder`、`part_children_page` 和
+  `part_children_sql`。
 - 现场性能：目录 76 项约 1.6s；目录产品约 0.1s；产品根 Part 约 1.3s；
-  481 个 Part 子项约 7.5s；40 项一页后第一页约 3.8s，后续每页约 0.32s。
-- 当前全量单测 290 项通过；Qt 夹具 UI 5 项通过；helper x86 编译通过。
-- 2026-12-01 修复名称查询：Part 图号/名称同时子串匹配；纯中文不再递归扫描
-  全产品树。查询期间按钮切换为“取消”，可终止当前 helper 进程。
+  `01.10` 的 481 个直接子项通过 CAXA 只读数据库约 0.03s。
+- EAP 40 项分页保留为回退：第一页约 3.8s，后续每页约 0.32s。
+- 当前全量单测 297 项通过；Qt 夹具 UI 6 项、真实 Tk UI 49 项、工艺 Tk UI
+  2 项通过；helper x86 编译和预览 EXE 启动冒烟通过。
+- 名称查询改为 `search_parts_sql` 固定只读查询，图号/名称同时子串匹配；
+  纯中文正常路径不再递归扫描全产品树。SQL 不可用时才回退 EAP。
+- 查询期间按钮切换为“取消”，会终止在途 helper 并恢复输入；下一次查询重新登录。
+- 现场名称查询：`排气组件` 约 0.30s，`压缩机机头` 约 0.04s，
+  `防爆箱` 约 0.05s；`01.10` 首项正确。
+- 当前本地预览 EXE：
+  `outputs/release-v1.4.0-qt6-preview.4/CAXA-Drawing-Uploader-v1.4.0-qt6-preview.4.exe`
+  SHA-256 `fd3646c97242edeace6656013c3f5de6552b37cae1a22ef1f6b3a17a4f3f0713`。
+
+### 待现场验收
+
+1. 删除旧 EXE，启动上述预览版并确认版本。
+2. 验证中文名称、名称片段、图号、图号前缀和名称+图号文件名查询。
+3. 验证查询中“取消”后可继续查询，无需重启。
+4. 验证 `01.10` 大量子项加载、缓存命中及再次打开速度。
+5. 验证右键“定位到设计树位置”对目录、产品、根 Part、归属/借用子项。
+6. 如现场数据库配置不可用，确认自动回退 EAP 分页且写入路径不受影响。
+7. 确认查询页的 SQL 仍只有 `part_children_sql` 与 `search_parts_sql` 两个
+   固定入口，上传和所有关系/流程写入继续走 EAP。

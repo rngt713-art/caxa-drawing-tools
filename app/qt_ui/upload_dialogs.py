@@ -266,7 +266,7 @@ class EditItemDialog(QDialog):
         if drawing_bundle.is_single_letter_process_code(new_code):
             new_name = ""
             if not new_machine:
-                new_machine = new_code[1:]
+                new_machine = drawing_bundle.process_machine_code(new_code)
             new_kind = "process_doc"
 
         selected_link_label = self.link_type_combo.currentText()
@@ -290,7 +290,11 @@ class EditItemDialog(QDialog):
             series_product_name=new_series_name,
             series_product_folder=new_series_folder,
         )
-        problems = drawing_bundle.item_problems(candidate, check_content=False)
+        problems = drawing_bundle.item_problems(
+            candidate,
+            check_content=False,
+            allow_unconfirmed_machine_override=True,
+        )
         if problems:
             QMessageBox.warning(self, "信息不完整", "；".join(problems))
             return
@@ -312,6 +316,37 @@ class EditItemDialog(QDialog):
             return
         if new_borrow and new_parent.startswith("03."):
             candidate["machine"] = new_parent
+
+        machine_override = drawing_bundle.machine_override_candidate(candidate)
+        if (
+            machine_override
+            and not drawing_bundle.manual_machine_override_active(candidate)
+        ):
+            answer = QMessageBox.question(
+                self,
+                "确认人工修改",
+                "按工艺文档图号推导的所属整机或半成品图号：\n"
+                "%s\n\n"
+                "本次人工修改为：\n%s\n\n"
+                "确认按人工修改后的属性上传？"
+                % (
+                    machine_override["inferred_machine"],
+                    machine_override["confirmed_machine"],
+                ),
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                self.machine_edit.setFocus()
+                return
+            candidate["manual_machine_override"] = dict(machine_override)
+        elif not machine_override:
+            candidate.pop("manual_machine_override", None)
+
+        problems = drawing_bundle.item_problems(candidate, check_content=False)
+        if problems:
+            QMessageBox.warning(self, "信息不完整", "；".join(problems))
+            return
 
         changed = (
             self._old_code,
@@ -345,6 +380,9 @@ class EditItemDialog(QDialog):
             "series_product_folder": new_series_folder,
             "link_type": new_link_type,
             "parent_code": new_parent if new_link_type else "",
+            "manual_machine_override": candidate.get(
+                "manual_machine_override"
+            ),
         }
         super().accept()
 

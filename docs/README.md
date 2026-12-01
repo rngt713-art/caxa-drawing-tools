@@ -7,11 +7,11 @@
 | 文档 | 目标读者 | 涵盖内容 |
 | --- | --- | --- |
 | [BUSINESS_REQUIREMENTS.md](BUSINESS_REQUIREMENTS.md) | 全部开发、测试、AI Agent | 业务规则基线：规则优先级、命名分类、归属/借用、03 整机与系列目录、02 半成品、物料编码、弹窗与流程、恢复与本批借用原地撤回、分发与外部边界 |
-| [IMPLEMENTATION.md](IMPLEMENTATION.md) | 研发与代码评审 | 软件架构与实现说明：模块划分、文件暂存、关系建模、SQLite 日志与状态机、原地撤回借用实现、`CaxaBridge` / `caxa_helper`、UI 并发快照、自动更新与性能要点 |
-| [CAXA_INTERNALS.md](CAXA_INTERNALS.md) | 修改 helper 或排查 CAXA 问题的研发 | CAXA 2011r3 逆向与 SDK 手册：ClassID 速查、工作流 DAL 抓包、高级查询 SQL 与 SDK 反查、`LinkSubPart` 回读回退、`PlmComApi` 注册与 PATH、EAP 缓存刷新、弹窗守卫 |
-| [BUILD_AND_TEST.md](BUILD_AND_TEST.md) | 构建、发版与现场验收人员 | 构建与测试指南：私有 CAXA 引用目录配置（含 `CS1703` 防坑）、x86 helper 与上传端编译、离线单测/验收命令、工作机真机验收清单与探测脚本、正式发版流程 |
-| [VALIDATION.md](VALIDATION.md) | 研发、测试、项目跟进 | 当前验证状态面板：最新离线单测/验收结果、已验证与待真机小批验收矩阵、历史验证日志归档索引 |
-| [HANDOFF.md](HANDOFF.md) | 跨窗口接力开发者 / AI Agent | 当前状态交接：已发布版本与主干最新提交、本轮完成项、待办真机验收项、已知限制与下一阶段规划 |
+| [IMPLEMENTATION.md](IMPLEMENTATION.md) | 研发与代码评审 | 软件架构与实现说明：Tk 正式端与 Qt6 预览端、文件暂存、关系建模、SQLite 日志与状态机、原地撤回借用、`CaxaBridge` / `caxa_helper`、设计树缓存、名称搜索与取消、自动更新和性能要点 |
+| [CAXA_INTERNALS.md](CAXA_INTERNALS.md) | 修改 helper 或排查 CAXA 问题的研发 | CAXA 2011r3 逆向与 SDK 手册：ClassID 速查、工作流抓包、高级查询、`LinkSubPart` 回读回退、`PlmComApi` 注册与 PATH、EAP 缓存刷新、弹窗守卫，以及查询页复用 CAXA 只读数据库的边界 |
+| [BUILD_AND_TEST.md](BUILD_AND_TEST.md) | 构建、发版与现场验收人员 | 构建与测试指南：私有 CAXA 引用目录配置（含 `CS1703` 防坑）、x86 helper、Tk 上传端与 Qt6 预览端编译、离线单测/验收命令、工作机真机验收清单与探测脚本、正式发版流程 |
+| [VALIDATION.md](VALIDATION.md) | 研发、测试、项目跟进 | 当前验证状态面板：正式版与 Qt6 预览分支的离线单测/验收结果、已验证据与待真机小批验收矩阵、历史验证日志归档索引 |
+| [HANDOFF.md](HANDOFF.md) | 跨窗口接力开发者 / AI Agent | 当前状态交接：正式版本、Qt6 预览分支提交与工件、本轮完成项、安全边界、待办现场验收项和下一阶段规划 |
 
 ## 推荐阅读顺序
 

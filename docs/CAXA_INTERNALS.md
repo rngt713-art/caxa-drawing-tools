@@ -48,7 +48,10 @@
 
 2026-11-26 抓包证实 CAXA 客户端「高级查询」绕过 `8900/tcp` EAP RPC，直接连接 SQL Server `1433/tcp` 执行 `T_Product` + `T_ProductPartLink` + `T_Part` 联表过滤 `IdentityNo LIKE @P1`。
 
-为恪守**严禁直连数据库与保存 DB 凭据**的安全红线，helper 通过已登录的 EAP `ObjectStore.NewQuery()` + `QueryCondition` 实现等价反查（`find_product_by_part`）：
+上传、建对象、删除、解除挂接和流程写入仍严禁直接访问 SQL Server。查询页
+后来获准复用 CAXA 自带配置执行固定只读查询，但本节的 Product 反查仍使用
+已登录的 EAP `ObjectStore.NewQuery()` + `QueryCondition`
+（`find_product_by_part`），不需要另建数据库连接：
 
 1. 查询主类设定为 `Product`，起始范围可设对应 `ProductClassification`（如按实际结构检索）；
 2. 通过 `ProductPartLink(1036)` 固定双侧角色：`ProdWithTopAssembly`（Product）与 `TopAssemblyInProd`（Part）；
@@ -239,6 +242,10 @@ EAP SDK 中对应的只读能力：
   每次只解析一页端对象。`01.10` 的 481 个子项按 40 项分页：
   第一页约 `3.8s`，后续每页约 `0.32s`，总计约 `7.3s`。Qt 树在第一页返回后
   立即显示，并持续追加后续页。
+- `search_parts_sql(keyword, limit)`：固定查询 `T_Part`，条件为
+  `Recycle_ID=0` 且 `IdentityNo` 或 `name` 包含关键词。排序依次为图号完全
+  匹配、图号前缀、图号包含、名称完全匹配、名称前缀、其余名称包含。关键词
+  最多取前 200 个字符，结果默认 100、最大 500，单引号在拼入固定模板前转义。
 
 原生客户端更快是因为它在一条 SQL 中直接 JOIN 出 Link 和子 Part 身份/名称。
 2026-12-01 已确认可复用 CAXA 自己的数据库管理器：
@@ -251,8 +258,11 @@ EAP SDK 中对应的只读能力：
   `T_PartPartLink + T_Part` 的 Part 直接子项查询，参数只有已校验的正整数
   `part_id`。
 - `01.10` 的 481 个直接子项通过该只读 JOIN 返回约 `0.03s`。
-- 只允许查询页使用该路径；上传、关系删除/解除、建对象和流程写入继续严格走
-  EAP SDK。
+- 纯中文名称查询通过 `search_parts_sql` 现场返回约 `0.04-0.30s`，不再走
+  全产品树递归 `find_part`。
+- 只允许查询页的 `part_children_sql` 与 `search_parts_sql` 两个固定入口使用
+  该路径；上传、关系删除/解除、建对象和流程写入继续严格走 EAP SDK。
 
-生产实现不得依赖客户端 SQL Server 直连，也不得保存数据库账号。Qt 预览版使用
-上述 EAP 命令按节点后台加载，并持久化到本机只读设计树缓存。
+实现不得保存数据库账号，也不得开放任意 SQL、表名或连接参数。只读 SQL 失败时
+必须回退 EAP；Qt 预览版使用上述固定只读路径按节点后台加载，并持久化到本机
+只读设计树缓存。

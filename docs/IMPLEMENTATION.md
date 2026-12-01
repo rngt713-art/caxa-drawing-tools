@@ -6,12 +6,17 @@
 
 ## 1. 总体架构与模块地图
 
-上传端保持 **Tkinter 桌面界面 + Python 业务编排 + C# x86 子进程（`caxa_helper.exe`）** 三层结构，不依赖数据库直连或云端服务：
+项目当前并行维护两套桌面界面：正式 `main` 使用 **Tkinter**，
+`feat/qt6-frontend` 使用 **PySide6 / Qt6**。两套界面共享 Python 业务编排和
+C# x86 子进程（`caxa_helper.exe`），不依赖云端服务。上传、创建、删除、解除
+挂接和流程写入仍只通过 EAP SDK；查询页允许 helper 复用 CAXA 自带配置和
+`CxDalDatabaseMgr` 执行代码内固定的只读查询。
 
 ```text
 app/
-├── upload_main.py            # Tk 层级树界面、事件循环、busy 冻结、拖放与右键菜单
-├── query_view.py             # 独立只读查询 Notebook 页、文档表、预览/版本/流程视图
+├── upload_main.py            # Tk 正式端入口、事件循环、busy 冻结、拖放与右键菜单
+├── qt_main.py                # PySide6/Qt6 预览端入口
+├── query_view.py             # Tk 独立只读查询页、文档表、预览/版本/流程视图
 ├── query_service.py          # 独立 CAXA 查询会话、版本缓存与 PDF 第一页渲染
 ├── design_tree.py            # 只读 ProductFolder/Product/Part 设计树 SQLite 缓存
 ├── query_logic.py            # 查询树、文档分类、版本/流程展示的纯逻辑
@@ -26,6 +31,15 @@ app/
 ├── config.py                 # 原子配置保存与 Windows 64-bit DPAPI 凭据加密
 ├── update_checker.py         # GitHub Releases 每日后台检查、SHA-256 校验与原子覆盖更新
 ├── version.py                # 版本读取与比较（对应仓库根 VERSION）
+├── qt_ui/
+│   ├── upload_page.py        # Qt6 上传页
+│   ├── upload_tree.py        # Qt6 层级树、拖放和关系编辑
+│   ├── query_page.py         # Qt6 设计树、查询、取消、定位、文档与预览
+│   ├── query_preview.py      # Qt6 PDF 预览控件
+│   ├── query_dialogs.py      # Qt6 查询结果选择与业务对话框
+│   ├── upload_dialogs.py     # Qt6 上传编辑与确认对话框
+│   ├── workers.py            # Qt 后台任务适配
+│   └── theme.py              # Qt 主题与统一样式
 └── caxa/
     ├── bridge.py             # 单锁子进程管线、stderr 300 行排空、非幂等写超时不重放
     ├── fixture_bridge.py     # 无 CAXA 环境下兼容查询服务的只读快照桥接
@@ -142,6 +156,9 @@ app/
 
 ## 9. 图纸与装配关系查询标签页（已实现）
 
+本节以正式 Tk 端为主线；Qt6 预览端复用相同查询服务、数据协议和只读边界，
+界面差异及设计树扩展见 §10。
+
 ### 9.1 UI 结构
 
 - 主窗口顶部使用 `ttk.Notebook`：
@@ -241,7 +258,7 @@ app/
 - “工作版本”和“流程”表按当前右侧宽度重新分配列宽，避免描述、文件大小和
   基线列在默认窗口中只显示半列。
 
-## 10. Qt 预览版设计树与定位
+## 10. Qt 预览版查询、设计树与定位
 
 - 查询页左侧使用 `QTabWidget`，包含“设计树”和“查询结果”两个标签页。
 - `app/design_tree.py::DesignTreeCache` 按服务器、端口和用户名隔离 SQLite
@@ -255,10 +272,16 @@ app/
   读取固定只读 JOIN，数据库连接配置由 CAXA DLL 内部处理。SQL 失败时自动回退
   到 EAP `part_children_page`。
 - Part 搜索优先调用固定只读 `search_parts_sql`，同时匹配 `IdentityNo` 与
-  `name`；图号结果按精确、前缀、包含排序。纯中文查询不再调用全产品树递归
-  `find_part`。
-- 查询期间主按钮切换为“取消”；取消请求会终止当前 helper 进程、清除旧请求
-  标识并恢复输入，不再要求重启应用。
+  `name`；排序依次为图号完全匹配、图号前缀、图号包含、名称完全匹配、名称
+  前缀、其余名称包含。关键词最多取前 200 个字符，结果上限默认 100、最大
+  500；SQL 字面量会转义单引号。
+- 名称查询正常路径不再调用全产品树递归 `find_part`。只有只读 SQL 路径失败时，
+  才按兼容逻辑回退 `query_parts` 或 `find_part`；回退调用有超时，并可通过
+  “取消”终止。
+- 查询期间主按钮切换为“取消”。`CaxaQueryService.abort()` 会清空当前 bridge
+  和账号会话，`CaxaBridge.abort()` 不等待收发锁、直接终止在途 helper；Qt 页面
+  同时递增查询、导航、下级树和预览请求编号，使旧线程结果失效。输入控件随即
+  恢复，下一次查询重新登录 helper，不再要求重启应用。
 - `part_children` 使用 `Part2PartLink(1037)` 的 EAP 高级查询，不再调用会枚举
   所有子对象完整属性的高层 `Part.Children()`。
 - 设计树节点保存 `kind/object_id/identity/name/reference/parent_id`，点击 Part
@@ -266,3 +289,32 @@ app/
 - “查询结果”右键“定位到设计树位置”会沿真实非借用上级回溯 Part 路径，加载
   对应目录、产品和各级 Part 缓存后展开并选中目标节点。
 - 所有设计树读取均为后台线程；主界面不等待 CAXA 返回，失败时继续显示已有缓存。
+- `part_children_sql` 和 `search_parts_sql` 是当前仅有的两个设计树只读 SQL
+  入口，均不接受任意 SQL、表名或数据库连接参数。连接由
+  `CxDalDatabaseMgr` 从 CAXA 自身配置建立，helper 不读取、记录或保存数据库
+  密码。不得把该例外扩展到写入或通用查询接口。
+
+## 11. 上传前预计挂接上级
+
+- `relations.relation_parent_preview()` 按零件汇总全部计划关系，分别返回
+  `own_parents`、`borrow_parents`、是否仅升版和关系提醒。
+- Tk 的“所属图号 / 预计上级”和 Qt 的“预计挂接上级”列直接显示
+  `归属 X；借用 Y`；选择仅升版时追加“不写关系”。
+- CAXA 预检结果窗口使用同一汇总数据列出预计挂接位置，最多展示 40 行，完整
+  结果保留在层级树。
+- `01.*` 零件出现同一系列借用时生成提醒；借用父级是子件图号前缀时使用更强
+  的“更宽图号前缀”说明。提醒不改变自动关系，也不阻止上传，操作员仍需通过
+  关系行人工确认或勘误。
+- 该汇总只读取本地规范化后的 `relations`，不产生额外 CAXA 查询。
+
+## 12. 工艺文档 `-EN` 与人工机型覆盖
+
+- `drawing_bundle.process_machine_code()` 是工艺文档推导所属整机/半成品的唯一
+  入口。它先去掉单字母前缀，再仅移除末尾 `-EN`；普通零件和整机图号不走该规则。
+- `load_bundle()` 在字段校验前调用 `migrate_legacy_process_machines()`，只修复
+  `machine == process_machine_code(code) + "-EN"` 的旧格式，不覆盖其他人工值。
+- `machine_override_candidate()` 检测工艺文档的整机号是否偏离推导值；
+  `manual_machine_override` 保存 `inferred_machine` 与 `confirmed_machine`。
+- Qt/Tk 编辑窗口在结构校验通过后，如存在派生冲突会再次确认。确认后记录覆盖，
+  后续预检和上传通过 `item_problems()` 接受；取消则留在编辑窗口。
+- 覆盖记录与当前图号和当前整机号绑定。任一值变化后旧记录失效，必须重新确认。

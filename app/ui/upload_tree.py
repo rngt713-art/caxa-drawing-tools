@@ -40,7 +40,7 @@ class UploadTreeMixin:
             ("source", "来源文件", 160),
             ("page", "页", 44),
             ("kind", "文档类型", 112),
-            ("machine", "所属图号", 140),
+            ("machine", "所属图号 / 预计上级", 230),
             ("relation", "关系", 145),
             ("filename_state", "命名", 68),
             ("upload_sel", "上传", 50),
@@ -51,6 +51,7 @@ class UploadTreeMixin:
             self.tree.heading(column, text=title, anchor="w")
             self.tree.column(column, width=width, minwidth=min(width, 100), stretch=False)
         self.tree.tag_configure("invalid", foreground="#a51232")
+        self.tree.tag_configure("parent_warning", foreground="#b45309")
         self.tree.tag_configure("drop_target", background="#d4effb")
         self.tree.tag_configure("product_group", font=("Segoe UI", 9, "bold"))
         y_scroll = ttk.Scrollbar(tree_frame, orient="vertical", command=self.tree.yview)
@@ -144,6 +145,9 @@ class UploadTreeMixin:
             child = bundle_mod.normalize_code(relation.get("child_code"))
             if parent and child:
                 grouped.setdefault(parent, []).append(relation)
+        planned_parents = logic.relation_parent_preview_by_code(
+            self.items, self.relations
+        )
 
         child_codes = {
             bundle_mod.normalize_code(rel.get("child_code"))
@@ -329,11 +333,17 @@ class UploadTreeMixin:
                             if item.get("upgrade_only")
                             else "☐ 按计划借用"
                         )
+                planned_parent = planned_parents.get(code)
+                machine_text = str(item.get("machine", ""))
+                if planned_parent:
+                    machine_text = logic.format_relation_parent_preview(
+                        planned_parent
+                    )
                 values = (
                     item.get("source", ""),
                     item.get("page", ""),
                     kind_text,
-                    item.get("machine", ""),
+                    machine_text,
                     relation_label or ("父级" if grouped.get(code) else ""),
                     "异常" if problems else ("需规范" if warnings else "合规"),
                     "是" if item.get("upload_sel", True) else "否",
@@ -341,7 +351,12 @@ class UploadTreeMixin:
                     item.get("status", ""),
                     item.get("note", "") or item.get("filename_error", ""),
                 )
-                tags = ("invalid",) if problems else ()
+                if problems:
+                    tags = ("invalid",)
+                elif planned_parent and planned_parent.get("warnings"):
+                    tags = ("parent_warning",)
+                else:
+                    tags = ()
             else:
                 link_type = str((relation or {}).get("link_type") or "borrow")
                 relation_label = LINK_TYPE_LABEL.get(link_type, link_type)

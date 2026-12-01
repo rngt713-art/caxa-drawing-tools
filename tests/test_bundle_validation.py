@@ -136,6 +136,26 @@ class LoadBundleTests(unittest.TestCase):
                 handle.write(b"changed")
             self.assertTrue(drawing_bundle.verify_fingerprint(item))
 
+    def test_legacy_process_en_machine_is_migrated_on_load(self):
+        with _support.temp_dir() as td:
+            path = build_bundle(
+                td,
+                [
+                    {
+                        "file": "drawings/M03.NA.030250-T01EX-EN.pdf",
+                        "code": "M03.NA.030250-T01EX-EN",
+                        "name": "",
+                        "kind": "process_doc",
+                        "machine": "03.NA.030250-T01EX-EN",
+                    }
+                ],
+            )
+            _, manifest = drawing_bundle.load_bundle(path)
+            self.assertEqual(
+                manifest["items"][0]["machine"],
+                "03.NA.030250-T01EX",
+            )
+
 
 class FieldValidationTests(unittest.TestCase):
     def test_02_process_document_is_accepted(self):
@@ -155,6 +175,56 @@ class FieldValidationTests(unittest.TestCase):
         self.assertEqual(
             drawing_bundle.item_problems(item, check_content=False),
             [],
+        )
+
+    def test_process_document_en_suffix_is_not_part_of_machine(self):
+        code = "M03.NA.030250-T01EX-EN"
+        self.assertEqual(
+            drawing_bundle.process_machine_code(code),
+            "03.NA.030250-T01EX",
+        )
+        self.assertEqual(
+            drawing_bundle.infer_kind(code),
+            ("process_doc", "03.NA.030250-T01EX"),
+        )
+        item = {
+            "code": code,
+            "name": "",
+            "kind": "process_doc",
+            "machine": "03.NA.030250-T01EX",
+        }
+        self.assertEqual(
+            drawing_bundle.item_problems(item, check_content=False),
+            [],
+        )
+
+    def test_confirmed_manual_process_machine_override_is_allowed(self):
+        code = "M03.NA.030250-T01EX-EN"
+        item = {
+            "code": code,
+            "name": "",
+            "kind": "process_doc",
+            "machine": "03.NA.030250-T01EX-CUSTOM",
+        }
+        problems = drawing_bundle.item_problems(
+            item, check_content=False
+        )
+        self.assertTrue(
+            any("所属图号应为" in problem for problem in problems)
+        )
+        item["manual_machine_override"] = {
+            "inferred_machine": "03.NA.030250-T01EX",
+            "confirmed_machine": "03.NA.030250-T01EX-CUSTOM",
+        }
+        self.assertEqual(
+            drawing_bundle.item_problems(item, check_content=False),
+            [],
+        )
+        item["manual_machine_override"]["confirmed_machine"] = (
+            "03.NA.STALE"
+        )
+        self.assertTrue(
+            drawing_bundle.item_problems(item, check_content=False)
         )
 
     def test_process_doc_requires_machine(self):

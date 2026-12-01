@@ -1418,6 +1418,11 @@ class QtUploadPage(QWidget):
             series_product_name=data["series_product_name"],
             series_product_folder=data["series_product_folder"],
         )
+        machine_override = data.get("manual_machine_override")
+        if machine_override:
+            target_item["manual_machine_override"] = dict(machine_override)
+        else:
+            target_item.pop("manual_machine_override", None)
         if data["kind"] == "machine_drawing":
             self._set_series_product_name(new_code, data["series_product_name"])
         if new_link_type and new_parent:
@@ -1696,6 +1701,7 @@ class QtUploadPage(QWidget):
                 and str(item["sha256"]).lower() != fingerprint["sha256"]
             )
             item.update(fields)
+            item.pop("manual_machine_override", None)
             if fields["kind"] == "machine_drawing":
                 item["series_product_folder"] = (
                     str(item.get("series_product_folder") or "").strip()
@@ -1859,6 +1865,16 @@ class QtUploadPage(QWidget):
             info.get("missing_borrow_positions") or []
         )
         duplicate_parts = list(info.get("duplicate_existing_parts") or [])
+        planned_parents = list(
+            info.get("planned_parent_items")
+            or ui_logic.relation_parent_preview_by_code(
+                self.items, self.relations
+            ).values()
+        )
+        planned_parent_warnings = list(
+            info.get("planned_parent_warnings")
+            or [row for row in planned_parents if row.get("warnings")]
+        )
         missing_names = [
             row
             for row in products
@@ -1897,7 +1913,8 @@ class QtUploadPage(QWidget):
             )
         self._set_status(
             "预检完成：已有原件 %d 个（不借用 %d，按计划借用 %d），"
-            "共 %d 条关系（归属 %d，借用 %d）%s"
+            "共 %d 条关系（归属 %d，借用 %d）；"
+            "预计上级提醒 %d 条%s"
             % (
                 len(existing_originals),
                 only_upgrade_count,
@@ -1905,9 +1922,25 @@ class QtUploadPage(QWidget):
                 info["checked_relations"],
                 info["own_count"],
                 info["borrow_count"],
+                len(planned_parent_warnings),
                 product_text,
             )
         )
+
+        planned_parent_detail = ""
+        if planned_parents:
+            planned_parent_detail = (
+                "\n\n预计挂接上级（上传前请核对这些关系）：\n"
+                + "\n".join(
+                    ui_logic.relation_parent_preview_lines(
+                        planned_parents, limit=40
+                    )
+                )
+            )
+            if len(planned_parents) > 40:
+                planned_parent_detail += "\n…另有 %d 项可在层级树查看" % (
+                    len(planned_parents) - 40
+                )
 
         product_detail = ""
         if missing_products:
@@ -2015,6 +2048,7 @@ class QtUploadPage(QWidget):
         message = (
             "共 %d 条关系：归属子件 %d 条，借用 %d 条。\n"
             "可在层级树中双击或右键关系行进行人工勘误切换。"
+            + planned_parent_detail
             + product_detail
             + part_detail
             + process_detail
@@ -2037,6 +2071,7 @@ class QtUploadPage(QWidget):
             or missing_folders
             or missing_borrow_positions
             or duplicate_parts
+            or planned_parent_warnings
         ):
             QMessageBox.warning(self, "CAXA 预检需要处理", message)
         else:

@@ -37,7 +37,7 @@ HEADERS = [
     "文件/类型",
     "关系",
     "来源",
-    "归属/借用父级",
+    "预计挂接上级",
     "只升版",
     "状态",
     "文件名/目标",
@@ -50,7 +50,7 @@ COLUMN_WIDTHS = {
     COL_KIND: 110,
     COL_RELATION: 140,
     COL_SOURCE: 95,
-    COL_PARENT: 130,
+    COL_PARENT: 230,
     COL_UPGRADE_ONLY: 104,
     COL_STATUS: 105,
     COL_TARGET: 220,
@@ -352,6 +352,9 @@ class UploadTreeWidget(QTreeWidget):
                 child = drawing_bundle.normalize_code(relation.get("child_code"))
                 if parent and child:
                     grouped.setdefault(parent, []).append(relation)
+            planned_parents = ui_logic.relation_parent_preview_by_code(
+                items, relations
+            )
 
             child_codes = {
                 drawing_bundle.normalize_code(rel.get("child_code"))
@@ -516,15 +519,20 @@ class UploadTreeWidget(QTreeWidget):
                         if relation is not None
                         else str(item.get("source") or "上传包")
                     )
-                    parent_text = (
-                        str(relation.get("parent_code") or "")
-                        if relation is not None
-                        else (
-                            str(item.get("machine") or "")
-                            or str(item.get("parent_code") or "")
-                            or str(item.get("borrow_to") or "")
-                        )
+                    planned_parent = planned_parents.get(code)
+                    parent_text = ui_logic.format_relation_parent_preview(
+                        planned_parent
                     )
+                    if not planned_parent:
+                        parent_text = (
+                            str(relation.get("parent_code") or "")
+                            if relation is not None
+                            else (
+                                str(item.get("machine") or "")
+                                or str(item.get("parent_code") or "")
+                                or str(item.get("borrow_to") or "")
+                            )
+                        )
                     upgrade_text, upgrade_checked = _format_upgrade_only(item)
                     target_text = _format_target_note(item)
                     selected = bool(item.get("upload_sel", True))
@@ -565,10 +573,18 @@ class UploadTreeWidget(QTreeWidget):
                         tw_item.setForeground(COL_STATUS, warning_brush)
                     elif item.get("status") == "失败":
                         tw_item.setForeground(COL_STATUS, danger_brush)
+                    if planned_parent and planned_parent.get("warnings"):
+                        tw_item.setForeground(COL_PARENT, warning_brush)
 
                     tooltip = _build_item_tooltip(item, problems, warnings)
+                    if planned_parent and planned_parent.get("warnings"):
+                        warning_text = "\n".join(planned_parent["warnings"])
+                        tooltip = "\n\n".join(
+                            value for value in (tooltip, warning_text) if value
+                        )
+                        tw_item.setToolTip(COL_PARENT, warning_text)
                     if tooltip:
-                        for col in (COL_CODE, COL_NAME, COL_TARGET):
+                        for col in (COL_CODE, COL_NAME, COL_PARENT, COL_TARGET):
                             tw_item.setToolTip(col, tooltip)
 
                     self._set_node_meta(

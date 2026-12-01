@@ -27,8 +27,10 @@
 ## 2. 编译命令
 
 环境要求：PowerShell 7（`pwsh`）、Python 3.11+、PyInstaller、
-`tkinterdnd2`、`Pillow`、`pypdfium2` 与 `.NET Framework 4` x86 `csc.exe`。
-上传端的 PDF 第一页预览通过 `--collect-all pypdfium2` 打包。
+`tkinterdnd2`、`Pillow`、`pypdfium2`、`PySide6` 与 `.NET Framework 4`
+x86 `csc.exe`。Tk 上传端和 Qt6 预览端的 PDF 第一页预览均通过
+`--collect-all pypdfium2` 打包；Qt6 构建显式排除 `tkinter` 和
+`tkinterdnd2`。
 
 ### 2.1 编译 `caxa_helper.exe`（x86）
 
@@ -55,6 +57,20 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File .\build_all.ps1 -All -Force
 - 上传端产出固定文件名 `图纸上传助手.exe`（嵌入 `app/assets/app-icon.ico` 与对应 PNG 图标，内含当前 `caxa_helper.exe`）。
 - 如需构建纯净源码归档用于内部分发，可执行 `.\pack_source.ps1`（默认排除 `vendor/`、`config.json`、`caxa_helper.exe`、`dist/build` 及测试临时目录）。
 
+### 2.3 编译 Qt6 预览版
+
+Qt6 预览版使用独立入口 `app/qt_main.py`，不会包含在 `-All` 中：
+
+```powershell
+pwsh -NoProfile -ExecutionPolicy Bypass -File .\build_all.ps1 -QtPreview
+```
+
+- 默认产物：`dist/CAXA-Drawing-Uploader-Qt6-Preview.exe`。
+- 构建前同样校验 `caxa_helper.exe` 必须与当前 `caxa_helper.cs` 的编译记录一致。
+- 产物嵌入图标、`pypdfium2` 和当前 helper，排除 Tk 相关模块。
+- 当前分支只发布本地预览产物，不提升 `VERSION`，也不创建 GitHub Release。
+- 每次替换预览 EXE 后先关闭旧进程，再核对文件 SHA-256 和窗口内版本号。
+
 ---
 
 ## 3. 离线全量测试套件
@@ -76,6 +92,10 @@ python tests\run_external_acceptance.py tests\acceptance\process_only_ui_accepta
 ```
 
 - 缺少 `pypdf`/`pypdfium2` 或 `.NET csc.exe` 时，对应少量用例会自动跳过并在测试摘要如实提示；`boundary_acceptance.py` 会直接抽取 `caxa_helper.cs` 真实方法源码做独立编译与故障注入测试。
+- Qt6 预览回归位于 `tests/test_qt_frontend.py`、`tests/test_design_tree.py` 和
+  `tests/test_query_feature.py`。`test_qt_frontend.py` 需要可用的 PySide6，
+  覆盖设计树展开、名称查询、结果定位和 PDF 预览切换；
+  `test_query_feature.py` 覆盖只读 SQL 搜索入口和 `abort()` 取消。
 
 ### 3.1 无 CAXA 离线夹具
 
@@ -123,12 +143,31 @@ Get-Content "$env:TEMP\caxa_autoconfirmer.log" -Tail 50
 | 编号 | 测试场景 | 关键操作与核对要点 | 预期通过标准 |
 | :--- | --- | --- | --- |
 | **T1** | **命名规范与工艺文档** | 拖入带中文名的 `Z03.*.pdf`、错误多字母 `ZJ03.*`、双空格 `01.*`，使用「一键规范文件名」及双击修正 | 单字母工艺文档自动裁去中文名，双空格自动规范，错误前缀标红阻断并可改号重规范 |
-| **T2** | **树预检、03 系列与已有原件** | 覆盖含多台 `03` 整机（如 `HW`/`HT.HGB`/`GPZ`/`OW`/`W6`）、`04` 多整机借用及设计树已有原件 | Part 优先命中复用已有 `03`；`product_folder_index` 动态匹配正确；`04` 在 `01 通用件` 唯一归属、多 `03` 下各自借用；已有关系默认勾选 `☑ 仅升版` 不重写 |
+| **T2** | **树预检、03 系列与已有原件** | 覆盖含多台 `03` 整机（如 `HW`/`HT.HGB`/`GPZ`/`OW`/`W6`）、`04` 多整机借用及设计树已有原件 | Part 优先命中复用已有 `03`；`product_folder_index` 动态匹配正确；`04` 在 `01 通用件` 唯一归属、多 `03` 下各自借用；已有关系默认勾选 `☑ 仅升版` 不重写；预计上级列显示完整归属/借用计划，仅升版标注不写关系 |
 | **T3** | **已发布拦截、追加版次与反审升版** | 混选“发布”与“设计”（含曾走过流程后反审退回“设计”的图纸），策略选 `append_iteration` | “发布”图报错拦截并阻断自动流程；“设计”图（含反审）自动确认弹窗选定“追加新的版次”并刷新回读验证 `iterator_no` 递增 |
 | **T4** | **独立发起流程与待核实恢复** | 模拟/筛选仅确认上传与关系的记录，或制造 `OP_PENDING` 后使用「核实待定结果」与「发起审核打印」 | 核实窗口不需手填内部 ID，后台自动回读证据或批确认未写入；独立「发起审核打印」不重传 PDF 仅补发关联 `1002+1003` 文档的流程 |
 | **T5** | **仅限本批新建借用原地撤回** *(新增)* | 同批上传并新建一条借用到错误 `03` 整机，**未发流程前**右键选择「撤回 CAXA 借用（仅限本批）…」；另验证已有借用、`reference=False` 归属及已发流程后右键行为 | 仅本批新建 `borrow` 边允许撤回，写前按 `parent_id` 回读且服务端校验 `require_reference=true`；撤回后 CAXA 中该借用边消失而父子 Part/图纸均完好；历史借用、归属边及已发流程任务不可撤回 |
 | **T6** | **弹窗边界与空密码/依赖 PATH** | 清空密码登录未设密测试账号；上传期间手工在 CAXA 客户端开启其他无关弹窗 | 空密码可保存并登录；无关人工弹窗与缺失 EAP PATH 机器均不发生误点或 `0x8007007E` |
 | **T7** | **只读图纸查询与预览** | 查询 `03` 整机、`04` 组件和 `01` 子件；粘贴带中文名文件名；输入 `01.21.01.SFD2-17` 做前缀查询；右键和 `Ctrl+C` 复制图纸 | 文件名自动提取图号；多个命中显示名称/代号选择表；点击其他 Part 后切换文档并显示属性；剪贴板含真实 `CF_HDROP` 文件，可在资源管理器粘贴；PDF 第一页可预览 |
+
+### 4.3 Qt6 预览版验收
+
+Qt6 预览版在 T7 基础上追加以下检查：
+
+1. 分别输入完整图号、图号前缀、纯中文名称和名称片段；确认
+   `IdentityNo` 和 Part 名称都参与子串匹配。
+2. 输入 `01.10`、`压缩机机头`、`排气组件`、`防爆箱`，确认图号完全匹配优先于
+   名称包含匹配，结果表可选择后继续查询。
+3. 启动一个慢查询后点击“取消”，确认当前 helper 被终止、输入立即恢复，随后可
+   直接重新查询且无需重启应用。
+4. 展开 `01.10` 的 481 个直接子项，确认 SQL 路径约百毫秒内返回；禁用或破坏
+   只读数据库路径后，确认自动回退 EAP 40 项分页且仍可在前台取消。
+5. 验证 ProductFolder、Product、根 Part 和子项逐级展开；重新打开应用后先显示
+   SQLite 缓存，再后台刷新。
+6. 从查询结果右键“定位到设计树位置”，分别验证目录、产品、根 Part、归属子项和
+   借用子项；定位失败不得清空既有缓存。
+7. 确认查询页只执行代码内固定 `SELECT`。上传、创建、删除、解除挂接和流程写入
+   仍必须走 EAP SDK；不得新增任意 SQL 输入、表名参数或数据库账号配置。
 
 ---
 
