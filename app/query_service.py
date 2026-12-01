@@ -5,6 +5,7 @@ from __future__ import annotations
 import csv
 from datetime import datetime
 import hashlib
+import inspect
 import os
 import shutil
 import threading
@@ -19,6 +20,10 @@ import query_logic
 
 
 class QueryServiceError(Exception):
+    pass
+
+
+class QueryCancelledError(QueryServiceError):
     pass
 
 
@@ -101,8 +106,11 @@ class CaxaQueryService:
         self._bridge_factory = bridge_factory
         self._cache_root = Path(cache_root or default_cache_root())
         self._bridge = None
+        self._connecting_bridge = None
         self._account_key = None
+        self._cancel_generation = 0
         self._lock = threading.RLock()
+        self._cache_lock = threading.Lock()
         self._log = log or (lambda _message: None)
 
     @property
@@ -134,8 +142,10 @@ class CaxaQueryService:
         with self._lock:
             if self._bridge is not None and self._account_key == key:
                 return {"reused_session": True}
+            gen = self._cancel_generation
             self._close_locked()
             bridge = self._bridge_factory()
+            self._connecting_bridge = bridge
             try:
                 response = bridge.login(
                     server_ip,
@@ -143,12 +153,23 @@ class CaxaQueryService:
                     user,
                     str(settings.get("password") or ""),
                 )
-            except Exception:
+            except Exception as exc:
                 try:
                     bridge.stop()
                 except Exception:
                     pass
+                if self._cancel_generation != gen or getattr(exc, "cancelled", False):
+                    raise QueryCancelledError("查询已取消") from exc
                 raise
+            finally:
+                if self._connecting_bridge is bridge:
+                    self._connecting_bridge = None
+            if self._cancel_generation != gen:
+                try:
+                    bridge.stop()
+                except Exception:
+                    pass
+                raise QueryCancelledError("查询已取消")
             self._bridge = bridge
             self._account_key = key
             self._log("图纸查询已连接 CAXA：%s:%s / %s" % (
@@ -164,19 +185,23 @@ class CaxaQueryService:
 
     def abort(self):
         """Abort an in-flight read when the UI cancels a query."""
+        self._cancel_generation += 1
         bridge = self._bridge
+        connecting = self._connecting_bridge
         self._bridge = None
+        self._connecting_bridge = None
         self._account_key = None
-        if bridge is None:
-            return
-        abort = getattr(bridge, "abort", None)
-        if callable(abort):
-            abort()
-        else:
-            try:
-                bridge.stop()
-            except Exception:
-                pass
+        for target in (bridge, connecting):
+            if target is None:
+                continue
+            abort_fn = getattr(target, "abort", None)
+            if callable(abort_fn):
+                abort_fn()
+            else:
+                try:
+                    target.stop()
+                except Exception:
+                    pass
 
     def _close_locked(self):
         bridge = self._bridge
@@ -189,11 +214,36 @@ class CaxaQueryService:
         except Exception:
             pass
 
-    def _call(self, command: dict, timeout: float = 180.0) -> dict:
+    def _call(
+        self,
+        command: dict,
+        timeout: float = 180.0,
+        *,
+        idempotent: bool | None = None,
+    ) -> dict:
         with self._lock:
             if self._bridge is None:
                 raise QueryServiceError("图纸查询尚未连接 CAXA")
-            return dict(self._bridge.call(command, timeout=timeout))
+            bridge = self._bridge
+            try:
+                if idempotent is not None:
+                    try:
+                        params = inspect.signature(bridge.call).parameters
+                    except (TypeError, ValueError):
+                        params = {}
+                    if "idempotent" in params:
+                        return dict(
+                            bridge.call(
+                                command,
+                                timeout=timeout,
+                                idempotent=idempotent,
+                            )
+                        )
+                return dict(bridge.call(command, timeout=timeout))
+            except CaxaError as exc:
+                if getattr(exc, "cancelled", False):
+                    raise QueryCancelledError(str(exc)) from exc
+                raise
 
     def navigate(self, identity: str) -> dict:
         identity = str(identity or "").strip().upper()
@@ -218,17 +268,32 @@ class CaxaQueryService:
         keyword = parsed["code"] or parsed["name_query"]
         if not keyword:
             raise QueryServiceError("请输入图号或图纸文件名")
+        search_mode = "code" if parsed["code"] else "all"
+        gen = self._cancel_generation
         try:
             response = self._call(
                 {
                     "cmd": "search_parts_sql",
                     "keyword": keyword,
                     "limit": max(1, int(limit)),
+                    "mode": search_mode,
                 },
-                timeout=20.0,
+                timeout=15.0,
+                idempotent=False,
             )
             raw_matches = response.get("items") or []
-        except Exception:
+        except Exception as exc:
+            if (
+                self._cancel_generation != gen
+                or isinstance(exc, QueryCancelledError)
+                or getattr(exc, "cancelled", False)
+            ):
+                raise QueryCancelledError("查询已取消") from exc
+            if isinstance(exc, QueryServiceError) or getattr(exc, "timed_out", False):
+                raise
+            self._log("只读 SQL 搜索不可用，回退 EAP 查询：%s" % exc)
+            if self._cancel_generation != gen:
+                raise QueryCancelledError("查询已取消") from exc
             if parsed["code"]:
                 response = self._call(
                     {
@@ -281,13 +346,32 @@ class CaxaQueryService:
                     "name": name,
                 }
             )
-        matches.sort(
-            key=lambda row: (
+        keyword_cf = keyword.casefold()
+
+        def _sort_key(row: dict) -> tuple:
+            id_cf = row["identity"].casefold()
+            name_cf = row["name"].casefold()
+            if id_cf == keyword_cf:
+                rank = 0
+            elif id_cf.startswith(keyword_cf):
+                rank = 1
+            elif keyword_cf in id_cf:
+                rank = 2
+            elif name_cf == keyword_cf:
+                rank = 3
+            elif name_cf.startswith(keyword_cf):
+                rank = 4
+            else:
+                rank = 5
+            return (
+                rank,
                 len(row["identity"]),
                 row["identity"],
-                row["name"].casefold(),
+                name_cf,
+                int(row["object_id"]),
             )
-        )
+
+        matches.sort(key=_sort_key)
         return {
             "query": parsed,
             "matches": matches[: max(1, int(limit))],
@@ -445,13 +529,39 @@ class CaxaQueryService:
                 "cmd": "part_children_sql",
                 "part_id": int(part_id),
             },
-            timeout=60.0,
+            timeout=15.0,
+            idempotent=False,
         )
         return [
             dict(value)
             for value in response.get("children") or []
             if isinstance(value, dict)
         ]
+
+    def part_children_sql_page(
+        self,
+        part_id: int,
+        *,
+        limit: int = 200,
+        after_serial: int | None = None,
+        after_link_id: int | None = None,
+    ) -> dict:
+        cmd: dict = {
+            "cmd": "part_children_sql",
+            "part_id": int(part_id),
+            "limit": max(1, min(2000, int(limit))),
+        }
+        if after_link_id is not None:
+            cmd["after_link_id"] = int(after_link_id)
+            cmd["after_serial"] = -1 if after_serial is None else int(after_serial)
+        response = self._call(cmd, timeout=15.0, idempotent=False)
+        result = dict(response)
+        result["children"] = [
+            dict(value)
+            for value in response.get("children") or []
+            if isinstance(value, dict)
+        ]
+        return result
 
     def workflows(self, document: dict) -> list[dict]:
         response = self._call(
@@ -554,9 +664,15 @@ class CaxaQueryService:
             )
             final_dir.mkdir(parents=True, exist_ok=True)
             final_path = final_dir / display_filename(document, extension)
-            if final_path.is_file() and final_path.stat().st_size == size:
-                return str(final_path)
-            os.replace(raw_path, final_path)
+            with self._cache_lock:
+                if final_path.is_file() and final_path.stat().st_size == size:
+                    return str(final_path)
+                try:
+                    os.replace(raw_path, final_path)
+                except PermissionError:
+                    if final_path.is_file() and final_path.stat().st_size == size:
+                        return str(final_path)
+                    raise
             return str(final_path)
         finally:
             try:

@@ -82,6 +82,7 @@ class CaxaError(Exception):
         response_lost: bool = False,
         timed_out: bool = False,
         partial: bool = False,
+        cancelled: bool = False,
         result: dict | None = None,
     ):
         super().__init__(message)
@@ -92,6 +93,7 @@ class CaxaError(Exception):
         self.response_lost = bool(response_lost)
         self.timed_out = bool(timed_out)
         self.partial = bool(partial)
+        self.cancelled = bool(cancelled)
         self.result = result or {}
 
     @property
@@ -126,6 +128,8 @@ class CaxaBridge:
         self._login_params: dict | None = None
         self._logged_in = False
         self._user = ""
+        self._generation = 0
+        self._aborted = False
         self._stderr_lines = collections.deque(maxlen=300)
         self._stderr_lock = threading.Lock()
 
@@ -247,12 +251,33 @@ class CaxaBridge:
 
     def abort(self):
         """Terminate an in-flight helper call without waiting for its lock."""
+        self._generation += 1
+        self._aborted = True
         proc = self._proc
         self._proc = None
         self._logged_in = False
         self._login_params = None
         self._user = ""
-        self._close_proc(proc, graceful_wait=0.0)
+        if proc is None:
+            return
+        try:
+            stdin = getattr(proc, "stdin", None)
+            if stdin is not None:
+                stdin.close()
+        except Exception:
+            pass
+        try:
+            if proc.poll() is None:
+                proc.terminate()
+        except Exception:
+            pass
+        threading.Thread(
+            target=self._close_proc,
+            args=(proc,),
+            kwargs={"graceful_wait": 0.0},
+            name="caxa-bridge-abort-close",
+            daemon=True,
+        ).start()
 
     # ---------- login ----------
     def login(
@@ -265,6 +290,8 @@ class CaxaBridge:
         timeout: float = 120.0,
     ) -> dict:
         with self._lock:
+            self._aborted = False
+            self._generation += 1
             self._login_params = {
                 "cmd": "login",
                 "server_ip": server_ip,
@@ -361,11 +388,13 @@ class CaxaBridge:
 
     def _ensure_ready(self):
         """Guarantee: alive process + completed login, before any business call."""
+        if self._aborted:
+            raise CaxaError("CAXA 调用已取消", stage="login", cancelled=True)
+        if not self._logged_in and not self._login_params:
+            raise CaxaError("CAXA 助手未登录", stage="login")
         if not self._alive():
             self._spawn()
         if not self._logged_in:
-            if not self._login_params:
-                raise CaxaError("CAXA 助手未登录", stage="login")
             self._login_locked()
 
     # ---------- command dispatch ----------
@@ -375,15 +404,25 @@ class CaxaBridge:
         attempts = 2 if idempotent else 1
         stage = str(cmd.get("cmd") or "")
         with self._lock:
+            gen = self._generation
             last_error = None
             for attempt in range(attempts):
+                if self._aborted or self._generation != gen:
+                    raise CaxaError("CAXA 调用已取消", stage=stage, cancelled=True)
                 self._ensure_ready()
                 try:
                     self._send_raw(cmd)
                     line = self._readline(timeout)
                 except CaxaError as exc:
+                    if self._aborted or self._generation != gen:
+                        raise CaxaError(
+                            "CAXA 调用已取消",
+                            stage=stage,
+                            detail=exc.detail,
+                            cancelled=True,
+                        ) from exc
                     last_error = exc
-                    if idempotent and attempt + 1 < attempts:
+                    if idempotent and not exc.timed_out and attempt + 1 < attempts:
                         continue
                     raise CaxaError(
                         str(exc),
@@ -394,6 +433,12 @@ class CaxaBridge:
                     ) from exc
                 except OSError as exc:
                     self._drop_process()
+                    if self._aborted or self._generation != gen:
+                        raise CaxaError(
+                            "CAXA 调用已取消",
+                            stage=stage,
+                            cancelled=True,
+                        ) from exc
                     if idempotent and attempt + 1 < attempts:
                         continue
                     raise CaxaError(
@@ -404,6 +449,12 @@ class CaxaBridge:
                     ) from exc
                 if line is None:
                     self._drop_process()
+                    if self._aborted or self._generation != gen:
+                        raise CaxaError(
+                            "CAXA 调用已取消",
+                            stage=stage,
+                            cancelled=True,
+                        )
                     if idempotent and attempt + 1 < attempts:
                         continue
                     raise CaxaError(

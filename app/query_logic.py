@@ -65,6 +65,18 @@ def normalize_query_input(value) -> dict:
     match = _QUERY_CODE_RE.match(without_extension)
     code = match.group(1).strip("._-").upper() if match else ""
     if code and any(character.isdigit() for character in code):
+        next_char = (
+            without_extension[match.end()]
+            if match is not None and match.end() < len(without_extension)
+            else ""
+        )
+        if next_char and not next_char.isspace() and next_char not in "()[]{}（）【】/,;:|":
+            return {
+                "raw": raw,
+                "code": "",
+                "name_query": without_extension.casefold(),
+                "has_display_name": False,
+            }
         remainder = without_extension[match.end():].strip(" ._-")
         return {
             "raw": raw,

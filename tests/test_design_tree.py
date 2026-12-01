@@ -121,6 +121,156 @@ class DesignTreeCacheTests(unittest.TestCase):
         self.assertNotEqual(first, second)
         self.assertEqual(first.parent, second.parent)
 
+    def test_recursive_orphan_cleanup_and_preserve_products(self):
+        with _support.temp_dir("design_tree_orphan_") as root:
+            cache = design_tree.DesignTreeCache(
+                os.path.join(root, "tree.sqlite3"),
+                account_key="offline",
+            )
+            cache.replace_skeleton(
+                [
+                    {"object_id": 1, "name": "保留目录", "path": "保留目录"},
+                    {"object_id": 2, "name": "淘汰目录", "path": "淘汰目录"},
+                ],
+                [],
+            )
+            keep_folder = design_tree.folder_node_id("保留目录")
+            drop_folder = design_tree.folder_node_id("淘汰目录")
+            cache.replace_folder_products(
+                keep_folder,
+                [{"object_id": 10, "identity": "P-KEEP", "name": "保留产品"}],
+            )
+            cache.replace_folder_products(
+                drop_folder,
+                [{"object_id": 20, "identity": "P-DROP", "name": "淘汰产品"}],
+            )
+            keep_prod = design_tree.product_node_id(10, "保留目录")
+            drop_prod = design_tree.product_node_id(20, "淘汰目录")
+            cache.replace_product_roots(
+                [keep_prod],
+                [{"object_id": 100, "identity": "K.ROOT", "name": "保留根"}],
+            )
+            cache.replace_product_roots(
+                [drop_prod],
+                [{"object_id": 200, "identity": "D.ROOT", "name": "淘汰根"}],
+            )
+            drop_root = design_tree.part_node_id(drop_prod, 200)
+            cache.replace_part_children(
+                drop_root,
+                [{"child_id": 201, "child_identity": "D.C1", "child_name": "子1"}],
+            )
+            drop_child = design_tree.part_node_id(drop_root, 201)
+            cache.replace_part_children(
+                drop_child,
+                [{"child_id": 202, "child_identity": "D.G1", "child_name": "孙1"}],
+            )
+
+            cache.replace_skeleton(
+                [{"object_id": 1, "name": "保留目录", "path": "保留目录"}],
+                [],
+            )
+            self.assertIsNotNone(cache.node(keep_prod))
+            self.assertIsNotNone(cache.node(design_tree.part_node_id(keep_prod, 100)))
+            self.assertIsNone(cache.node(drop_folder))
+            self.assertIsNone(cache.node(drop_prod))
+            self.assertIsNone(cache.node(drop_root))
+            self.assertIsNone(cache.node(drop_child))
+            self.assertIsNone(cache.node(design_tree.part_node_id(drop_child, 202)))
+            self.assertTrue(cache.meta("folder_products_loaded:" + keep_folder))
+            self.assertEqual(cache.meta("folder_products_loaded:" + drop_folder), "")
+
+    def test_partial_paging_state_leaf_hint_clear_and_chunked_delete(self):
+        with _support.temp_dir("design_tree_adv_") as root:
+            cache = design_tree.DesignTreeCache(
+                os.path.join(root, "tree.sqlite3"),
+                account_key="offline",
+            )
+            cache.replace_skeleton(
+                [
+                    {"object_id": 1, "name": "CatA", "path": r"CatA\SubB"},
+                    {"object_id": 2, "name": "CatA", "path": "CatA"},
+                ],
+                [],
+            )
+            sub_node = cache.node(design_tree.folder_node_id("CatA/SubB"))
+            self.assertEqual(sub_node["parent_id"], design_tree.folder_node_id("CatA"))
+            cache.replace_folder_products(
+                sub_node["node_id"],
+                [{"object_id": 10, "identity": "P10", "name": "产品10"}],
+            )
+            prod_node = design_tree.product_node_id(10, "CatA/SubB")
+            cache.replace_product_roots(
+                [prod_node],
+                [{"object_id": 100, "identity": "01.100", "name": "根零件"}],
+            )
+            root_part = design_tree.part_node_id(prod_node, 100)
+
+            cache.replace_part_children(
+                root_part,
+                [
+                    {
+                        "child_id": 101,
+                        "child_identity": "01.101",
+                        "child_name": "叶子件",
+                        "has_children": False,
+                        "link_id": 1,
+                    }
+                ],
+                complete=False,
+                total_count=2,
+            )
+            self.assertEqual(cache.node(root_part)["children_state"], "partial")
+            self.assertEqual(
+                cache.node(design_tree.part_node_id(root_part, 101))["children_state"],
+                "complete",
+            )
+            cache.append_part_children(
+                root_part,
+                [
+                    {
+                        "child_id": 101,
+                        "child_identity": "01.101",
+                        "child_name": "重复子件借用",
+                        "reference": True,
+                        "link_id": 2,
+                    }
+                ],
+                complete=True,
+                total_count=2,
+            )
+            self.assertEqual(cache.node(root_part)["children_state"], "complete")
+            self.assertEqual(len(cache.children(root_part)), 2)
+
+            bulk_folders = [
+                {"object_id": 1000 + i, "name": f"Dir{i}", "path": f"Dir{i}"}
+                for i in range(650)
+            ]
+            cache.replace_skeleton(bulk_folders, [], preserve_products=False)
+            self.assertGreater(cache.count(), 600)
+            cache.replace_skeleton([], [], preserve_products=False)
+            self.assertEqual(cache.count(), 1)
+
+            cache.replace_folder_products(
+                design_tree.folder_node_id("CatA"),
+                [{"object_id": 30, "identity": "P30", "name": "P30"}],
+            )
+            cache.clear()
+            self.assertEqual(cache.count(), 0)
+            self.assertEqual(
+                cache.meta("folder_products_loaded:" + design_tree.folder_node_id("CatA")),
+                "",
+            )
+
+            path_a = design_tree.account_cache_path(
+                {"server_ip": "offline-fixture", "server_port": 1, "user": "offline-fixture", "fixture_root": os.path.join(root, "snapA")},
+                root,
+            )
+            path_b = design_tree.account_cache_path(
+                {"server_ip": "offline-fixture", "server_port": 1, "user": "offline-fixture", "fixture_root": os.path.join(root, "snapB")},
+                root,
+            )
+            self.assertNotEqual(path_a, path_b)
+
 
 if __name__ == "__main__":
     unittest.main()

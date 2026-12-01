@@ -2,16 +2,20 @@
 
 from __future__ import annotations
 
+import importlib.util
+import json
 import os
 import unittest
-import importlib.util
 
 import _support
 
 import clipboard_files
 import query_logic
+from caxa.bridge import CaxaError
+from caxa.fixture_bridge import FixtureBridge
 from query_service import (
     CaxaQueryService,
+    QueryCancelledError,
     QueryServiceError,
     default_bridge_factory,
     display_filename,
@@ -756,6 +760,156 @@ class QueryServiceTests(unittest.TestCase):
                 self.assertEqual(cancelled_summary["exported_count"], 0)
             finally:
                 service.close()
+
+    def test_search_parts_preserves_six_tier_relevance_and_glued_alnum_name(self):
+        self.assertEqual(
+            query_logic.normalize_query_input("M8螺栓"),
+            {
+                "raw": "M8螺栓",
+                "code": "",
+                "name_query": "m8螺栓",
+                "has_display_name": False,
+            },
+        )
+        self.assertEqual(
+            query_logic.normalize_query_input("304不锈钢"),
+            {
+                "raw": "304不锈钢",
+                "code": "",
+                "name_query": "304不锈钢",
+                "has_display_name": False,
+            },
+        )
+
+        class RankedBridge:
+            def login(self, *_args):
+                return {"ok": True}
+
+            def stop(self):
+                pass
+
+            def call(self, command, timeout=0, idempotent=None):
+                if command["cmd"] == "search_parts_sql":
+                    return {
+                        "ok": True,
+                        "items": [
+                            {
+                                "object_id": 1,
+                                "identity": "01.A",
+                                "name": "右侧加强支架",
+                            },
+                            {
+                                "object_id": 2,
+                                "identity": "99.LONG.CODE.001",
+                                "name": "支架",
+                            },
+                            {
+                                "object_id": 3,
+                                "identity": "02.B",
+                                "name": "支架底座",
+                            },
+                        ],
+                    }
+                raise AssertionError(f"unexpected cmd {command}")
+
+        with _support.temp_dir("query_rank_") as cache_root:
+            service = CaxaQueryService(
+                bridge_factory=RankedBridge,
+                cache_root=cache_root,
+            )
+            service.connect(fixture_settings())
+            try:
+                res = service.search_parts("支架")
+                self.assertEqual(
+                    [m["object_id"] for m in res["matches"]],
+                    [2, 3, 1],
+                )
+            finally:
+                service.close()
+
+    def test_search_parts_fallback_skips_cancel_and_timeout_and_fixture_multi_root(self):
+        class CancelOrTimeoutBridge:
+            def __init__(self, exc):
+                self.exc = exc
+                self.calls = []
+
+            def login(self, *_args):
+                return {"ok": True}
+
+            def stop(self):
+                pass
+
+            def abort(self):
+                pass
+
+            def call(self, command, timeout=0, idempotent=None):
+                self.calls.append(command["cmd"])
+                raise self.exc
+
+        with _support.temp_dir("query_fallback_") as cache_root:
+            svc_cancel = CaxaQueryService(
+                bridge_factory=lambda: CancelOrTimeoutBridge(
+                    CaxaError("cancelled", stage="search_parts_sql", cancelled=True)
+                ),
+                cache_root=cache_root,
+            )
+            svc_cancel.connect(fixture_settings())
+            with self.assertRaises(QueryCancelledError):
+                svc_cancel.search_parts("防爆箱")
+            self.assertEqual(svc_cancel._bridge.calls, ["search_parts_sql"])
+
+            svc_timeout = CaxaQueryService(
+                bridge_factory=lambda: CancelOrTimeoutBridge(
+                    CaxaError("timeout", stage="search_parts_sql", timed_out=True)
+                ),
+                cache_root=cache_root,
+            )
+            svc_timeout.connect(fixture_settings())
+            with self.assertRaises(CaxaError):
+                svc_timeout.search_parts("防爆箱")
+            self.assertEqual(svc_timeout._bridge.calls, ["search_parts_sql"])
+
+        with _support.temp_dir("fixture_multi_root_") as root:
+            snap = os.path.join(root, "snap")
+            os.makedirs(os.path.join(snap, "templates"), exist_ok=True)
+            files = {
+                "product-folders.jsonl": [
+                    {"object_id": 1, "name": "F1", "path": "F1"}
+                ],
+                "products.jsonl": [
+                    {"object_id": 10, "identity": "P10", "name": "Prod", "folder_paths": ["F1"]}
+                ],
+                "product-part-links.jsonl": [
+                    {"link_id": 1, "product_id": 10, "part_id": 100},
+                    {"link_id": 2, "product_id": 10, "part_id": 101},
+                ],
+                "parts.jsonl": [
+                    {"object_id": 100, "identity": "01.R1", "name": "根1"},
+                    {"object_id": 101, "identity": "01.R2", "name": "根2"},
+                ],
+                "part-part-links.jsonl": [],
+                "documents.jsonl": [],
+                "drawing-history.jsonl": [],
+                "workflows.jsonl": [],
+            }
+            for name, rows in files.items():
+                with open(os.path.join(snap, name), "w", encoding="utf-8") as fh:
+                    for row in rows:
+                        fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+            with open(os.path.join(snap, "manifest.json"), "w", encoding="utf-8") as fh:
+                json.dump({"schema_version": 1}, fh)
+            svc = CaxaQueryService(
+                bridge_factory=lambda: FixtureBridge(snap),
+                cache_root=root,
+            )
+            svc.connect(fixture_settings())
+            try:
+                roots = svc.product_root_parts(10)
+                self.assertEqual([r["object_id"] for r in roots], [100, 101])
+                with self.assertRaises(CaxaError):
+                    svc.part_children_sql(999999)
+            finally:
+                svc.close()
 
 
 if __name__ == "__main__":

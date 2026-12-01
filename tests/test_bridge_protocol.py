@@ -104,6 +104,49 @@ class BridgeProtocolTests(unittest.TestCase):
         proc.stdout.close.assert_called_once_with()
         proc.stderr.close.assert_called_once_with()
 
+    def test_abort_during_read_does_not_retry_or_spawn_orphan(self):
+        bridge = CaxaBridge()
+        bridge._spawn = Mock()
+        bridge._drop_process = Mock()
+        bridge._login_params = {"cmd": "login"}
+        bridge._logged_in = True
+        proc = SimpleNamespace(
+            stdin=Mock(),
+            stdout=Mock(),
+            stderr=Mock(),
+            poll=Mock(return_value=None),
+            terminate=Mock(),
+            kill=Mock(),
+            wait=Mock(return_value=0),
+        )
+        bridge._proc = proc
+        bridge._send_raw = Mock()
+
+        def abort_on_read(_timeout):
+            bridge.abort()
+            return None
+
+        bridge._readline = Mock(side_effect=abort_on_read)
+
+        with self.assertRaises(CaxaError) as caught:
+            bridge.call({"cmd": "search_parts_sql", "keyword": "01"})
+
+        self.assertTrue(caught.exception.cancelled)
+        bridge._send_raw.assert_called_once()
+        bridge._spawn.assert_not_called()
+
+    def test_timed_out_read_does_not_double_retry(self):
+        bridge = self.bridge_with_replies(
+            CaxaError("timed out", stage="read", timed_out=True),
+            '{"ok":true,"items":[]}',
+        )
+
+        with self.assertRaises(CaxaError) as caught:
+            bridge.call({"cmd": "query_parts", "keyword": "01"})
+
+        self.assertTrue(caught.exception.timed_out)
+        bridge._send_raw.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()

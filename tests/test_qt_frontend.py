@@ -23,6 +23,7 @@ if HAS_PYSIDE6:
     from PySide6.QtWidgets import QApplication, QMessageBox, QTreeWidgetItem
 
     import qt_main
+    from caxa.bridge import CaxaError
     from caxa.fixture_bridge import FixtureBridge
     from qt_ui.query_dialogs import PartSearchChoiceDialog, QtExportDrawingsDialog
     from qt_ui.query_page import QtQueryPage
@@ -649,6 +650,279 @@ class QtFrontendTests(unittest.TestCase):
             0,
             msg=f"qt_main.main([]) failed: stdout={proc.stdout!r} stderr={proc.stderr!r}",
         )
+
+    def test_cancel_search_then_design_tree_part_reconnects_cleanly(self):
+        with _support.temp_dir("qt_cancel_reconn_") as root:
+            snap = _create_mini_snapshot(root)
+
+            def make_service():
+                return CaxaQueryService(
+                    bridge_factory=lambda: FixtureBridge(snap),
+                    cache_root=os.path.join(root, "query-cache"),
+                )
+
+            with patch.dict(
+                os.environ,
+                {
+                    "CAXA_FIXTURE_ROOT": snap,
+                    "LOCALAPPDATA": os.path.join(root, "local"),
+                },
+            ):
+                page = QtQueryPage(service_factory=make_service)
+            try:
+                page.on_tab_selected()
+                synced = _wait_until(
+                    self.app,
+                    lambda: (
+                        not page._design_syncing
+                        and page.design_tree.topLevelItemCount() > 0
+                        and page.design_tree.topLevelItem(0).childCount() > 0
+                    ),
+                    timeout=8.0,
+                )
+                self.assertTrue(synced)
+
+                self.assertTrue(page.search("01.QT.ROOT"))
+                page._cancel_search()
+                self.assertFalse(page._query_busy)
+                self.assertIsNone(page._service_instance()._bridge)
+
+                # Post-cancel part activation should auto-reconnect cleanly
+                page._activate_part_identity(100, "01.QT.ROOT")
+                loaded = _wait_until(
+                    self.app,
+                    lambda: (
+                        not page._lower_busy
+                        and page._navigation is not None
+                        and page._navigation["part"]["object_id"] == 100
+                        and len(page._documents) == 1
+                    ),
+                    timeout=8.0,
+                )
+                self.assertTrue(
+                    loaded,
+                    msg=f"status={page.status_label.text()}",
+                )
+            finally:
+                page.shutdown()
+                page.deleteLater()
+
+    def test_locate_product_eap_paging_load_more_leaf_cycle_and_filter(self):
+        with _support.temp_dir("qt_paging_locate_") as root:
+            snap = os.path.join(root, "snap")
+            os.makedirs(os.path.join(snap, "templates"), exist_ok=True)
+            parts = [
+                {"object_id": 100, "identity": "01.P.ROOT", "name": "总装100"},
+                {"object_id": 101, "identity": "01.P.CYCLE", "name": "成环子件"},
+                {"object_id": 102, "identity": "01.P.LEAF", "name": "纯叶子件"},
+            ]
+            links = [
+                {"link_id": 1, "parent_id": 100, "child_id": 101, "reference": False, "serial_no": 1},
+                {"link_id": 2, "parent_id": 100, "child_id": 102, "reference": False, "serial_no": 2},
+                {"link_id": 3, "parent_id": 101, "child_id": 100, "reference": True, "serial_no": 1},
+            ]
+            for i in range(98):
+                pid = 2000 + i
+                parts.append(
+                    {"object_id": pid, "identity": f"01.C.{i:04d}", "name": f"子件{i:04d}"}
+                )
+                links.append(
+                    {"link_id": 10 + i, "parent_id": 100, "child_id": pid, "reference": False, "serial_no": 10 + i}
+                )
+            files = {
+                "product-folders.jsonl": [
+                    {"object_id": 1, "name": "通用件", "path": "通用件"}
+                ],
+                "products.jsonl": [
+                    {"object_id": 10, "identity": "01", "name": "通用件产品", "folder_paths": ["通用件"]}
+                ],
+                "product-part-links.jsonl": [
+                    {"link_id": 1, "product_id": 10, "part_id": 100}
+                ],
+                "parts.jsonl": parts,
+                "part-part-links.jsonl": links,
+                "documents.jsonl": [],
+                "drawing-history.jsonl": [],
+                "workflows.jsonl": [],
+            }
+            for name, rows in files.items():
+                with open(os.path.join(snap, name), "w", encoding="utf-8") as fh:
+                    for row in rows:
+                        fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+            with open(os.path.join(snap, "manifest.json"), "w", encoding="utf-8") as fh:
+                json.dump({"schema_version": 1}, fh)
+
+            class FallbackSqlFixtureBridge(FixtureBridge):
+                def call(self, cmd: dict, timeout: float = 0, idempotent=True) -> dict:
+                    if cmd.get("cmd") == "part_children_sql" and int(cmd.get("part_id") or 0) == 100:
+                        raise CaxaError("simulated sql unavailable", stage="part_children_sql")
+                    return super().call(cmd, timeout=timeout, idempotent=idempotent)
+
+            def make_service():
+                return CaxaQueryService(
+                    bridge_factory=lambda: FallbackSqlFixtureBridge(snap),
+                    cache_root=os.path.join(root, "query-cache"),
+                )
+
+            with patch.dict(
+                os.environ,
+                {
+                    "CAXA_FIXTURE_ROOT": snap,
+                    "LOCALAPPDATA": os.path.join(root, "local"),
+                },
+            ):
+                page = QtQueryPage(service_factory=make_service)
+            try:
+                page.on_tab_selected()
+                synced = _wait_until(
+                    self.app,
+                    lambda: (
+                        not page._design_syncing
+                        and page.design_tree.topLevelItemCount() > 0
+                        and page.design_tree.topLevelItem(0).childCount() > 0
+                    ),
+                    timeout=8.0,
+                )
+                self.assertTrue(synced)
+
+                # Locate a product node from nav_tree (regression for inverted product_id != target_id)
+                locate_prod = QTreeWidgetItem(page.nav_tree)
+                locate_prod.setData(
+                    0,
+                    Qt.ItemDataRole.UserRole,
+                    {
+                        "kind": "product",
+                        "data": {
+                            "product_id": 10,
+                            "product_identity": "01",
+                            "product_name": "通用件产品",
+                            "folder_paths": ["通用件"],
+                        },
+                        "text": "01 通用件产品",
+                    },
+                )
+                page.nav_tree.setCurrentItem(locate_prod)
+                page._locate_nav_in_design_tree()
+                prod_located = _wait_until(
+                    self.app,
+                    lambda: (
+                        not page._design_locating
+                        and page.design_tree.currentItem() is not None
+                        and (page.design_tree.currentItem().data(0, Qt.ItemDataRole.UserRole) or {}).get("kind") == "product"
+                        and (page.design_tree.currentItem().data(0, Qt.ItemDataRole.UserRole) or {}).get("object_id") == 10
+                    ),
+                    timeout=8.0,
+                )
+                self.assertTrue(prod_located, msg=f"status={page.design_status_label.text()}")
+
+                # Expand product -> get root part 100
+                prod_item = page.design_tree.currentItem()
+                prod_item.setExpanded(True)
+                roots_ok = _wait_until(
+                    self.app,
+                    lambda: (
+                        prod_item.childCount() == 1
+                        and (prod_item.child(0).data(0, Qt.ItemDataRole.UserRole) or {}).get("object_id") == 100
+                        and not page._design_loading
+                    ),
+                    timeout=8.0,
+                )
+                self.assertTrue(roots_ok)
+                root_part = prod_item.child(0)
+                root_part.setExpanded(True)
+
+                # EAP fallback loads 2 pages (80/100) + load-more sentinel
+                batch1_ok = _wait_until(
+                    self.app,
+                    lambda: (
+                        not page._design_loading
+                        and root_part.childCount() == 81
+                    ),
+                    timeout=8.0,
+                )
+                self.assertTrue(
+                    batch1_ok,
+                    msg=f"childCount={root_part.childCount()} loading={page._design_loading} status={page.design_status_label.text()}",
+                )
+                root_node_id = (root_part.data(0, Qt.ItemDataRole.UserRole) or {}).get("node_id")
+                self.assertEqual(
+                    page._design_cache.node(root_node_id)["children_state"],
+                    "partial",
+                )
+                sentinel = root_part.child(root_part.childCount() - 1)
+                self.assertTrue((sentinel.data(0, Qt.ItemDataRole.UserRole) or {}).get("load_more"))
+
+                # Clicking sentinel loads remaining 20 items -> complete (100 children)
+                page._on_design_tree_clicked(sentinel, 0)
+                batch2_ok = _wait_until(
+                    self.app,
+                    lambda: (
+                        not page._design_loading
+                        and root_part.childCount() == 100
+                    ),
+                    timeout=8.0,
+                )
+                self.assertTrue(batch2_ok)
+                self.assertEqual(
+                    page._design_cache.node(root_node_id)["children_state"],
+                    "complete",
+                )
+
+                # Cycle child 101 -> expanding loads 100 marked "循环引用" with 0 placeholders
+                cycle_parent = next(
+                    root_part.child(i)
+                    for i in range(root_part.childCount())
+                    if (root_part.child(i).data(0, Qt.ItemDataRole.UserRole) or {}).get("object_id") == 101
+                )
+                cycle_parent.setExpanded(True)
+                cycle_ok = _wait_until(
+                    self.app,
+                    lambda: (
+                        not page._design_loading
+                        and cycle_parent.childCount() == 1
+                        and (cycle_parent.child(0).data(0, Qt.ItemDataRole.UserRole) or {}).get("cycle")
+                    ),
+                    timeout=8.0,
+                )
+                self.assertTrue(cycle_ok)
+                cycle_child = cycle_parent.child(0)
+                self.assertEqual(cycle_child.text(1), "循环引用")
+                self.assertEqual(cycle_child.childCount(), 0)
+
+                # Expand leaf part 102 via SQL -> marked complete & 0 children (no placeholder)
+                leaf_item = next(
+                    root_part.child(i)
+                    for i in range(root_part.childCount())
+                    if (root_part.child(i).data(0, Qt.ItemDataRole.UserRole) or {}).get("object_id") == 102
+                )
+                leaf_item.setExpanded(True)
+                leaf_ok = _wait_until(
+                    self.app,
+                    lambda: (
+                        not page._design_loading
+                        and (leaf_item.data(0, Qt.ItemDataRole.UserRole) or {}).get("children_state") == "complete"
+                    ),
+                    timeout=8.0,
+                )
+                self.assertTrue(leaf_ok)
+                self.assertEqual(leaf_item.childCount(), 0)
+
+                # Filter hides non-matching items and clearing restores them
+                page.design_filter_edit.setText("01.C.0050")
+                visible_count = sum(
+                    0 if root_part.child(i).isHidden() else 1
+                    for i in range(root_part.childCount())
+                )
+                self.assertEqual(visible_count, 1)
+                page.design_filter_edit.clear()
+                restored_count = sum(
+                    0 if root_part.child(i).isHidden() else 1
+                    for i in range(root_part.childCount())
+                )
+                self.assertEqual(restored_count, 100)
+            finally:
+                page.shutdown()
+                page.deleteLater()
 
 
 if __name__ == "__main__":

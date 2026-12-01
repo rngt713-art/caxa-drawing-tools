@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import sqlite3
+import threading
 import time
 from contextlib import contextmanager
 from pathlib import Path
@@ -14,18 +15,23 @@ from typing import Iterable
 
 ROOT_NODE_ID = "root"
 ROOT_NODE_LABEL = "产品大类"
+_SQL_CHUNK_SIZE = 500
 
 
 def _text(value) -> str:
     return str(value or "").strip()
 
 
-def _path_key(value) -> str:
+def _normalize_folder_path(value) -> str:
     return "/".join(
         part.strip()
         for part in _text(value).replace("\\", "/").split("/")
         if part.strip()
-    ).casefold()
+    )
+
+
+def _path_key(value) -> str:
+    return _normalize_folder_path(value).casefold()
 
 
 def folder_node_id(path: str) -> str:
@@ -50,11 +56,21 @@ def default_design_tree_root() -> Path:
 
 
 def account_cache_path(settings: dict, root=None) -> Path:
+    server_ip = _text(settings.get("server_ip"))
+    fixture_key = ""
+    if server_ip == "offline-fixture":
+        raw_fixture = _text(
+            settings.get("fixture_root")
+            or os.environ.get("CAXA_FIXTURE_ROOT")
+        )
+        if raw_fixture:
+            fixture_key = str(Path(raw_fixture).expanduser().resolve()).casefold()
     key = "|".join(
         (
-            _text(settings.get("server_ip")),
+            server_ip,
             str(settings.get("server_port") or ""),
             _text(settings.get("user")).casefold(),
+            fixture_key,
         )
     )
     digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:16]
@@ -68,6 +84,7 @@ class DesignTreeCache:
     def __init__(self, path: str | os.PathLike, *, account_key: str = ""):
         self.path = Path(path)
         self.account_key = account_key
+        self._local = threading.local()
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._ensure_schema()
 
@@ -78,12 +95,30 @@ class DesignTreeCache:
             isolation_level=None,
         )
         connection.row_factory = sqlite3.Row
-        connection.execute("PRAGMA journal_mode=WAL")
         connection.execute("PRAGMA busy_timeout=15000")
         return connection
 
     @contextmanager
+    def batch(self):
+        """Reuse one SQLite connection cleanly across a batch of reads/writes."""
+        existing = getattr(self._local, "connection", None)
+        if existing is not None:
+            yield existing
+            return
+        connection = self._connect()
+        self._local.connection = connection
+        try:
+            yield connection
+        finally:
+            self._local.connection = None
+            connection.close()
+
+    @contextmanager
     def _connection(self):
+        existing = getattr(self._local, "connection", None)
+        if existing is not None:
+            yield existing
+            return
         connection = self._connect()
         try:
             yield connection
@@ -92,6 +127,9 @@ class DesignTreeCache:
 
     def _ensure_schema(self) -> None:
         with self._connection() as connection:
+            connection.execute("PRAGMA busy_timeout=15000")
+            connection.execute("PRAGMA journal_mode=WAL")
+            connection.execute("PRAGMA synchronous=NORMAL")
             connection.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS meta (
@@ -108,20 +146,79 @@ class DesignTreeCache:
                     reference INTEGER NOT NULL DEFAULT 0,
                     sort_key TEXT NOT NULL DEFAULT '',
                     data_json TEXT NOT NULL DEFAULT '{}',
-                    updated_at INTEGER NOT NULL
+                    updated_at INTEGER NOT NULL,
+                    children_state TEXT NOT NULL DEFAULT 'unknown',
+                    children_total INTEGER NOT NULL DEFAULT 0,
+                    children_updated_at INTEGER NOT NULL DEFAULT 0
                 );
                 CREATE INDEX IF NOT EXISTS idx_nodes_parent
                     ON nodes(parent_id, kind, sort_key);
+                CREATE INDEX IF NOT EXISTS idx_nodes_kind_object
+                    ON nodes(kind, object_id);
                 """
             )
+            columns = {
+                row["name"]
+                for row in connection.execute("PRAGMA table_info(nodes)").fetchall()
+            }
+            for col_name, col_def in (
+                ("children_state", "TEXT NOT NULL DEFAULT 'unknown'"),
+                ("children_total", "INTEGER NOT NULL DEFAULT 0"),
+                ("children_updated_at", "INTEGER NOT NULL DEFAULT 0"),
+            ):
+                if col_name not in columns:
+                    connection.execute(
+                        "ALTER TABLE nodes ADD COLUMN %s %s" % (col_name, col_def)
+                    )
             connection.execute(
-                "INSERT OR IGNORE INTO meta(key, value) VALUES('schema', '1')"
+                "INSERT OR IGNORE INTO meta(key, value) VALUES('schema', '2')"
             )
             if self.account_key:
                 connection.execute(
                     "INSERT OR REPLACE INTO meta(key, value) VALUES(?, ?)",
                     ("account_key", self.account_key),
                 )
+
+    @staticmethod
+    def _delete_by_ids_chunked(
+        connection: sqlite3.Connection, ids: Iterable[str]
+    ) -> None:
+        id_list = [str(value) for value in ids if value]
+        for start in range(0, len(id_list), _SQL_CHUNK_SIZE):
+            chunk = id_list[start : start + _SQL_CHUNK_SIZE]
+            placeholders = ",".join("?" for _ in chunk)
+            connection.execute(
+                "DELETE FROM nodes WHERE node_id IN (%s)" % placeholders,
+                chunk,
+            )
+
+    @staticmethod
+    def _delete_orphans_recursive(connection: sqlite3.Connection) -> None:
+        while True:
+            cursor = connection.execute(
+                "DELETE FROM nodes WHERE parent_id IS NOT NULL "
+                "AND parent_id NOT IN (SELECT node_id FROM nodes)"
+            )
+            if not cursor.rowcount:
+                break
+
+    @staticmethod
+    def _delete_subtree(
+        connection: sqlite3.Connection, root_ids: Iterable[str]
+    ) -> None:
+        roots = [str(value) for value in root_ids if value]
+        for start in range(0, len(roots), _SQL_CHUNK_SIZE):
+            chunk = roots[start : start + _SQL_CHUNK_SIZE]
+            placeholders = ",".join("?" for _ in chunk)
+            connection.execute(
+                "WITH RECURSIVE subtree(id) AS ("
+                "SELECT node_id FROM nodes WHERE node_id IN (%s) "
+                "UNION ALL "
+                "SELECT n.node_id FROM nodes n INNER JOIN subtree s ON n.parent_id = s.id"
+                ") DELETE FROM nodes WHERE node_id IN (SELECT id FROM subtree)"
+                % placeholders,
+                chunk,
+            )
 
     @staticmethod
     def _row_to_node(row: sqlite3.Row | None) -> dict | None:
@@ -133,6 +230,7 @@ class DesignTreeCache:
             data = {}
         if not isinstance(data, dict):
             data = {}
+        keys = row.keys()
         return {
             "node_id": row["node_id"],
             "parent_id": row["parent_id"],
@@ -144,6 +242,21 @@ class DesignTreeCache:
             "sort_key": row["sort_key"],
             "data": data,
             "updated_at": int(row["updated_at"] or 0),
+            "children_state": (
+                str(row["children_state"] or "unknown")
+                if "children_state" in keys
+                else "unknown"
+            ),
+            "children_total": (
+                int(row["children_total"] or 0)
+                if "children_total" in keys
+                else 0
+            ),
+            "children_updated_at": (
+                int(row["children_updated_at"] or 0)
+                if "children_updated_at" in keys
+                else 0
+            ),
         }
 
     def node(self, node_id: str) -> dict | None:
@@ -178,6 +291,10 @@ class DesignTreeCache:
                 "SELECT 1 FROM nodes WHERE parent_id=? LIMIT 1", (node_id,)
             ).fetchone()
         return row is not None
+
+    def children_complete(self, node_id: str) -> bool:
+        row = self.node(node_id)
+        return row is not None and row.get("children_state") == "complete"
 
     def count(self) -> int:
         with self._connection() as connection:
@@ -241,23 +358,39 @@ class DesignTreeCache:
 
     def clear(self) -> None:
         with self._connection() as connection:
-            connection.execute("DELETE FROM nodes")
-            connection.execute(
-                "DELETE FROM meta WHERE key IN ('last_sync', 'last_error')"
-            )
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                connection.execute("DELETE FROM nodes")
+                connection.execute(
+                    "DELETE FROM meta "
+                    "WHERE key IN ('last_sync', 'last_error') "
+                    "OR key LIKE 'folder_products_loaded:%'"
+                )
+                connection.commit()
+            except Exception:
+                connection.rollback()
+                raise
 
     def replace_skeleton(
         self,
         folders: Iterable[dict],
-        products: Iterable[dict],
+        products: Iterable[dict] | None = None,
         *,
         error: str = "",
+        preserve_products: bool | None = None,
     ) -> dict:
         now = int(time.time())
         folder_rows = [dict(value) for value in folders if isinstance(value, dict)]
-        product_rows = [
-            dict(value) for value in products if isinstance(value, dict)
-        ]
+        product_rows = (
+            [dict(value) for value in products if isinstance(value, dict)]
+            if products is not None
+            else []
+        )
+        keep_existing_products = (
+            preserve_products
+            if preserve_products is not None
+            else (products is None or len(product_rows) == 0)
+        )
         known_paths = {
             _path_key(value.get("path") or value.get("name"))
             for value in folder_rows
@@ -267,11 +400,16 @@ class DesignTreeCache:
         with self._connection() as connection:
             connection.execute("BEGIN IMMEDIATE")
             try:
+                existing_root = connection.execute(
+                    "SELECT children_state, children_total, children_updated_at "
+                    "FROM nodes WHERE node_id=?",
+                    (ROOT_NODE_ID,),
+                ).fetchone()
                 connection.execute(
                     "INSERT OR REPLACE INTO nodes("
                     "node_id,parent_id,kind,object_id,identity,name,reference,"
-                    "sort_key,data_json,updated_at"
-                    ") VALUES(?,?,?,?,?,?,?,?,?,?)",
+                    "sort_key,data_json,updated_at,children_state,children_total,children_updated_at"
+                    ") VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     (
                         ROOT_NODE_ID,
                         None,
@@ -283,11 +421,20 @@ class DesignTreeCache:
                         "",
                         json.dumps({"kind": "root"}, ensure_ascii=False),
                         now,
+                        "complete" if folder_rows else (
+                            existing_root["children_state"]
+                            if existing_root
+                            else "unknown"
+                        ),
+                        len(folder_rows),
+                        now,
                     ),
                 )
                 active_folder_ids = set()
                 for value in folder_rows:
-                    path = _text(value.get("path") or value.get("name")).strip("/")
+                    path = _normalize_folder_path(
+                        value.get("path") or value.get("name")
+                    )
                     key = _path_key(path)
                     if not key:
                         continue
@@ -299,13 +446,18 @@ class DesignTreeCache:
                     )
                     node_id = folder_node_id(path)
                     active_folder_ids.add(node_id)
+                    existing = connection.execute(
+                        "SELECT children_state, children_total, children_updated_at "
+                        "FROM nodes WHERE node_id=?",
+                        (node_id,),
+                    ).fetchone()
                     data = dict(value)
                     data.update({"kind": "folder", "path": path})
                     connection.execute(
                         "INSERT OR REPLACE INTO nodes("
                         "node_id,parent_id,kind,object_id,identity,name,reference,"
-                        "sort_key,data_json,updated_at"
-                        ") VALUES(?,?,?,?,?,?,?,?,?,?)",
+                        "sort_key,data_json,updated_at,children_state,children_total,children_updated_at"
+                        ") VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
                         (
                             node_id,
                             parent_id,
@@ -317,6 +469,11 @@ class DesignTreeCache:
                             path.casefold(),
                             json.dumps(data, ensure_ascii=False),
                             now,
+                            existing["children_state"] if existing else "unknown",
+                            int(existing["children_total"] or 0) if existing else 0,
+                            int(existing["children_updated_at"] or 0)
+                            if existing
+                            else 0,
                         ),
                     )
 
@@ -325,19 +482,24 @@ class DesignTreeCache:
                     product_id = int(value.get("object_id") or 0)
                     if product_id <= 0:
                         continue
-                    paths = []
+                    raw_paths = []
                     for raw_path in list(value.get("folder_paths") or []) + [
                         value.get("folder_path")
                     ]:
-                        path = _text(raw_path).strip("/")
-                        key = _path_key(path)
-                        if key and key in known_paths and key not in paths:
-                            paths.append(key)
-                    if not paths:
-                        paths = [""]
-                    for path_key in paths:
+                        norm = _normalize_folder_path(raw_path)
+                        key = _path_key(norm)
+                        if key and key in known_paths and key not in {p[0] for p in raw_paths}:
+                            raw_paths.append((key, norm))
+                    if not raw_paths:
+                        raw_paths = [("", "")]
+                    for path_key, display_path in raw_paths:
                         node_id = product_node_id(product_id, path_key)
                         active_product_ids.add(node_id)
+                        existing = connection.execute(
+                            "SELECT children_state, children_total, children_updated_at "
+                            "FROM nodes WHERE node_id=?",
+                            (node_id,),
+                        ).fetchone()
                         data = dict(value)
                         data.update(
                             {
@@ -347,14 +509,17 @@ class DesignTreeCache:
                                     value.get("identity")
                                 ),
                                 "product_name": _text(value.get("name")),
-                                "folder_paths": [_text(path_key)],
+                                "folder_paths": (
+                                    [display_path] if display_path else []
+                                ),
                             }
                         )
                         connection.execute(
                             "INSERT OR REPLACE INTO nodes("
                             "node_id,parent_id,kind,object_id,identity,name,"
-                            "reference,sort_key,data_json,updated_at"
-                            ") VALUES(?,?,?,?,?,?,?,?,?,?)",
+                            "reference,sort_key,data_json,updated_at,"
+                            "children_state,children_total,children_updated_at"
+                            ") VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
                             (
                                 node_id,
                                 folder_node_id(path_key)
@@ -372,6 +537,15 @@ class DesignTreeCache:
                                 ),
                                 json.dumps(data, ensure_ascii=False),
                                 now,
+                                existing["children_state"]
+                                if existing
+                                else "unknown",
+                                int(existing["children_total"] or 0)
+                                if existing
+                                else 0,
+                                int(existing["children_updated_at"] or 0)
+                                if existing
+                                else 0,
                             ),
                         )
 
@@ -383,30 +557,38 @@ class DesignTreeCache:
                     for row in folder_rows_db
                     if row["node_id"] not in active_folder_ids
                 ]
-                product_rows_db = connection.execute(
-                    "SELECT node_id FROM nodes WHERE kind='product'"
-                ).fetchall()
-                stale_products = [
-                    row["node_id"]
-                    for row in product_rows_db
-                    if row["node_id"] not in active_product_ids
-                ]
-                delete_ids = stale_folders + stale_products
+                delete_ids = list(stale_folders)
+                if not keep_existing_products:
+                    product_rows_db = connection.execute(
+                        "SELECT node_id FROM nodes WHERE kind='product'"
+                    ).fetchall()
+                    stale_products = [
+                        row["node_id"]
+                        for row in product_rows_db
+                        if row["node_id"] not in active_product_ids
+                    ]
+                    delete_ids.extend(stale_products)
+
                 if delete_ids:
-                    placeholders = ",".join("?" for _ in delete_ids)
+                    self._delete_by_ids_chunked(connection, delete_ids)
+                self._delete_orphans_recursive(connection)
+                connection.execute(
+                    "UPDATE nodes SET children_total="
+                    "(SELECT COUNT(*) FROM nodes c WHERE c.parent_id=nodes.node_id) "
+                    "WHERE kind='folder' AND children_state='complete'"
+                )
+
+                if not keep_existing_products:
                     connection.execute(
-                        "DELETE FROM nodes WHERE node_id IN (%s)"
-                        % placeholders,
-                        delete_ids,
+                        "DELETE FROM meta "
+                        "WHERE key LIKE 'folder_products_loaded:%'"
                     )
-                connection.execute(
-                    "DELETE FROM nodes WHERE parent_id IS NOT NULL "
-                    "AND parent_id NOT IN (SELECT node_id FROM nodes)"
-                )
-                connection.execute(
-                    "DELETE FROM meta "
-                    "WHERE key LIKE 'folder_products_loaded:%'"
-                )
+                else:
+                    for folder_id in stale_folders:
+                        connection.execute(
+                            "DELETE FROM meta WHERE key=?",
+                            ("folder_products_loaded:" + folder_id,),
+                        )
 
                 connection.execute(
                     "INSERT OR REPLACE INTO meta(key, value) VALUES('last_sync', ?)",
@@ -441,6 +623,7 @@ class DesignTreeCache:
         product_rows = [
             dict(value) for value in products if isinstance(value, dict)
         ]
+        inserted_count = 0
         with self._connection() as connection:
             connection.execute("BEGIN IMMEDIATE")
             try:
@@ -448,10 +631,7 @@ class DesignTreeCache:
                     "DELETE FROM nodes WHERE parent_id=? AND kind='product'",
                     (folder_node_id_value,),
                 )
-                connection.execute(
-                    "DELETE FROM nodes WHERE parent_id IS NOT NULL "
-                    "AND parent_id NOT IN (SELECT node_id FROM nodes)"
-                )
+                self._delete_orphans_recursive(connection)
                 for value in product_rows:
                     product_id = int(value.get("object_id") or 0)
                     if product_id <= 0:
@@ -473,8 +653,9 @@ class DesignTreeCache:
                     connection.execute(
                         "INSERT OR REPLACE INTO nodes("
                         "node_id,parent_id,kind,object_id,identity,name,"
-                        "reference,sort_key,data_json,updated_at"
-                        ") VALUES(?,?,?,?,?,?,?,?,?,?)",
+                        "reference,sort_key,data_json,updated_at,"
+                        "children_state,children_total,children_updated_at"
+                        ") VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
                         (
                             node_id,
                             folder_node_id_value,
@@ -490,8 +671,23 @@ class DesignTreeCache:
                             ),
                             json.dumps(data, ensure_ascii=False),
                             now,
+                            "unknown",
+                            0,
+                            0,
                         ),
                     )
+                    inserted_count += 1
+                subfolders_count = int(
+                    connection.execute(
+                        "SELECT COUNT(*) FROM nodes WHERE parent_id=? AND kind='folder'",
+                        (folder_node_id_value,),
+                    ).fetchone()[0]
+                )
+                connection.execute(
+                    "UPDATE nodes SET children_state='complete', children_total=?, "
+                    "children_updated_at=? WHERE node_id=?",
+                    (inserted_count + subfolders_count, now, folder_node_id_value),
+                )
                 connection.execute(
                     "INSERT OR REPLACE INTO meta(key, value) VALUES(?, ?)",
                     (
@@ -503,7 +699,7 @@ class DesignTreeCache:
             except Exception:
                 connection.rollback()
                 raise
-        return {"products": len(product_rows)}
+        return {"products": inserted_count}
 
     def replace_product_roots(
         self,
@@ -523,17 +719,8 @@ class DesignTreeCache:
                     ).fetchall()
                     child_ids = [row["node_id"] for row in children]
                     if child_ids:
-                        placeholders = ",".join("?" for _ in child_ids)
-                        connection.execute(
-                            "DELETE FROM nodes WHERE parent_id IN (%s)"
-                            % placeholders,
-                            child_ids,
-                        )
-                        connection.execute(
-                            "DELETE FROM nodes WHERE node_id IN (%s)"
-                            % placeholders,
-                            child_ids,
-                        )
+                        self._delete_subtree(connection, child_ids)
+                    inserted_count = 0
                     for value in part_rows:
                         part_id = int(
                             value.get("object_id")
@@ -555,8 +742,9 @@ class DesignTreeCache:
                         connection.execute(
                             "INSERT OR REPLACE INTO nodes("
                             "node_id,parent_id,kind,object_id,identity,name,"
-                            "reference,sort_key,data_json,updated_at"
-                            ") VALUES(?,?,?,?,?,?,?,?,?,?)",
+                            "reference,sort_key,data_json,updated_at,"
+                            "children_state,children_total,children_updated_at"
+                            ") VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
                             (
                                 node_id,
                                 product_node,
@@ -572,18 +760,101 @@ class DesignTreeCache:
                                 ),
                                 json.dumps(data, ensure_ascii=False),
                                 now,
+                                "unknown",
+                                0,
+                                0,
                             ),
                         )
+                        inserted_count += 1
+                    connection.execute(
+                        "UPDATE nodes SET children_state='complete', "
+                        "children_total=?, children_updated_at=? WHERE node_id=?",
+                        (inserted_count, now, product_node),
+                    )
                 connection.commit()
             except Exception:
                 connection.rollback()
                 raise
         return {"product_nodes": len(product_nodes), "parts": len(part_rows)}
 
+    def _insert_part_children_rows(
+        self,
+        connection: sqlite3.Connection,
+        parent_node_id: str,
+        child_rows: list[dict],
+        now: int,
+        *,
+        existing_node_ids: set[str] | None = None,
+    ) -> int:
+        used_ids = set(existing_node_ids or ())
+        inserted = 0
+        for value in child_rows:
+            child_id = int(
+                value.get("child_id")
+                or value.get("sub_id")
+                or value.get("object_id")
+                or 0
+            )
+            if child_id <= 0:
+                continue
+            node_id = part_node_id(parent_node_id, child_id)
+            if node_id in used_ids:
+                link_id = int(value.get("link_id") or 0)
+                if link_id > 0:
+                    candidate = "%s:l%d" % (node_id, link_id)
+                    if candidate not in used_ids:
+                        node_id = candidate
+            used_ids.add(node_id)
+            reference = bool(value.get("reference"))
+            identity = _text(
+                value.get("child_identity") or value.get("identity")
+            )
+            name = _text(value.get("child_name") or value.get("name"))
+            has_children_hint = value.get("has_children")
+            child_state = "complete" if has_children_hint is False else "unknown"
+            child_updated = now if has_children_hint is False else 0
+            data = dict(value)
+            data.update(
+                {
+                    "kind": "part",
+                    "object_id": child_id,
+                    "identity": identity,
+                    "name": name,
+                    "reference": reference,
+                }
+            )
+            connection.execute(
+                "INSERT OR REPLACE INTO nodes("
+                "node_id,parent_id,kind,object_id,identity,name,"
+                "reference,sort_key,data_json,updated_at,"
+                "children_state,children_total,children_updated_at"
+                ") VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    node_id,
+                    parent_node_id,
+                    "part",
+                    child_id,
+                    identity,
+                    name,
+                    1 if reference else 0,
+                    identity.casefold() + "|" + name.casefold(),
+                    json.dumps(data, ensure_ascii=False),
+                    now,
+                    child_state,
+                    0,
+                    child_updated,
+                ),
+            )
+            inserted += 1
+        return inserted
+
     def replace_part_children(
         self,
         parent_node_id: str,
         children: Iterable[dict],
+        *,
+        complete: bool = True,
+        total_count: int | None = None,
     ) -> dict:
         now = int(time.time())
         child_rows = [
@@ -592,56 +863,26 @@ class DesignTreeCache:
         with self._connection() as connection:
             connection.execute("BEGIN IMMEDIATE")
             try:
-                connection.execute(
-                    "DELETE FROM nodes WHERE parent_id=?", (parent_node_id,)
+                old_children = connection.execute(
+                    "SELECT node_id FROM nodes WHERE parent_id=?",
+                    (parent_node_id,),
+                ).fetchall()
+                old_ids = [row["node_id"] for row in old_children]
+                if old_ids:
+                    self._delete_subtree(connection, old_ids)
+                inserted = self._insert_part_children_rows(
+                    connection,
+                    parent_node_id,
+                    child_rows,
+                    now,
                 )
-                for value in child_rows:
-                    child_id = int(
-                        value.get("child_id")
-                        or value.get("sub_id")
-                        or value.get("object_id")
-                        or 0
-                    )
-                    if child_id <= 0:
-                        continue
-                    node_id = part_node_id(parent_node_id, child_id)
-                    data = dict(value)
-                    data.update(
-                        {
-                            "kind": "part",
-                            "object_id": child_id,
-                            "identity": _text(
-                                value.get("child_identity")
-                                or value.get("identity")
-                            ),
-                            "name": _text(
-                                value.get("child_name") or value.get("name")
-                            ),
-                            "reference": bool(value.get("reference")),
-                        }
-                    )
-                    connection.execute(
-                        "INSERT OR REPLACE INTO nodes("
-                        "node_id,parent_id,kind,object_id,identity,name,"
-                        "reference,sort_key,data_json,updated_at"
-                        ") VALUES(?,?,?,?,?,?,?,?,?,?)",
-                        (
-                            node_id,
-                            parent_node_id,
-                            "part",
-                            child_id,
-                            data["identity"],
-                            data["name"],
-                            1 if data["reference"] else 0,
-                            (
-                                data["identity"].casefold()
-                                + "|"
-                                + data["name"].casefold()
-                            ),
-                            json.dumps(data, ensure_ascii=False),
-                            now,
-                        ),
-                    )
+                state = "complete" if complete else "partial"
+                total = inserted if total_count is None else int(total_count)
+                connection.execute(
+                    "UPDATE nodes SET children_state=?, children_total=?, "
+                    "children_updated_at=? WHERE node_id=?",
+                    (state, total, now, parent_node_id),
+                )
                 connection.commit()
             except Exception:
                 connection.rollback()
@@ -652,6 +893,9 @@ class DesignTreeCache:
         self,
         parent_node_id: str,
         children: Iterable[dict],
+        *,
+        complete: bool = False,
+        total_count: int | None = None,
     ) -> dict:
         now = int(time.time())
         child_rows = [
@@ -660,52 +904,35 @@ class DesignTreeCache:
         with self._connection() as connection:
             connection.execute("BEGIN IMMEDIATE")
             try:
-                for value in child_rows:
-                    child_id = int(
-                        value.get("child_id")
-                        or value.get("sub_id")
-                        or value.get("object_id")
-                        or 0
-                    )
-                    if child_id <= 0:
-                        continue
-                    node_id = part_node_id(parent_node_id, child_id)
-                    reference = bool(value.get("reference"))
-                    identity = _text(
-                        value.get("child_identity")
-                        or value.get("identity")
-                    )
-                    name = _text(
-                        value.get("child_name") or value.get("name")
-                    )
-                    data = dict(value)
-                    data.update(
-                        {
-                            "kind": "part",
-                            "object_id": child_id,
-                            "identity": identity,
-                            "name": name,
-                            "reference": reference,
-                        }
-                    )
+                existing_rows = connection.execute(
+                    "SELECT node_id FROM nodes WHERE parent_id=?",
+                    (parent_node_id,),
+                ).fetchall()
+                existing_ids = {row["node_id"] for row in existing_rows}
+                self._insert_part_children_rows(
+                    connection,
+                    parent_node_id,
+                    child_rows,
+                    now,
+                    existing_node_ids=existing_ids,
+                )
+                actual_count = int(
                     connection.execute(
-                        "INSERT OR REPLACE INTO nodes("
-                        "node_id,parent_id,kind,object_id,identity,name,"
-                        "reference,sort_key,data_json,updated_at"
-                        ") VALUES(?,?,?,?,?,?,?,?,?,?)",
-                        (
-                            node_id,
-                            parent_node_id,
-                            "part",
-                            child_id,
-                            identity,
-                            name,
-                            1 if reference else 0,
-                            identity.casefold() + "|" + name.casefold(),
-                            json.dumps(data, ensure_ascii=False),
-                            now,
-                        ),
-                    )
+                        "SELECT COUNT(*) FROM nodes WHERE parent_id=?",
+                        (parent_node_id,),
+                    ).fetchone()[0]
+                )
+                state = "complete" if complete else "partial"
+                total = (
+                    actual_count
+                    if total_count is None
+                    else max(actual_count, int(total_count))
+                )
+                connection.execute(
+                    "UPDATE nodes SET children_state=?, children_total=?, "
+                    "children_updated_at=? WHERE node_id=?",
+                    (state, total, now, parent_node_id),
+                )
                 connection.commit()
             except Exception:
                 connection.rollback()

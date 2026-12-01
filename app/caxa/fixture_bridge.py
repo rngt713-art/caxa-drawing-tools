@@ -124,16 +124,23 @@ class FixtureBridge:
 
     def _part_children(self, part_id: int) -> list[dict]:
         rows = []
-        for link in self.children_by_part.get(part_id, []):
-            child = self.part_by_id[int(link["child_id"])]
+        for index, link in enumerate(self.children_by_part.get(part_id, [])):
+            child_id = int(link["child_id"])
+            child = self.part_by_id[child_id]
+            serial_no = int(link.get("serial_no", link.get("serial", index + 1)) or 0)
+            link_id = int(link.get("link_id") or (index + 1))
             rows.append(
                 {
-                    "child_id": int(child["object_id"]),
+                    "child_id": child_id,
                     "child_identity": child.get("identity") or "",
                     "child_name": child.get("name") or "",
                     "reference": bool(link.get("reference")),
                     "quantity": link.get("quantity", 1),
-                    "serial": 0,
+                    "serial": serial_no,
+                    "serial_no": serial_no,
+                    "link_id": link_id,
+                    "link_class_id": 1037,
+                    "has_children": bool(self.children_by_part.get(child_id)),
                 }
             )
         return rows
@@ -186,29 +193,51 @@ class FixtureBridge:
             ][:limit]
             return self._ok(items=rows, count=len(rows))
         if name == "search_parts_sql":
-            keyword = str(cmd.get("keyword") or "").strip().casefold()
-            limit = max(1, int(cmd.get("limit") or 100))
-            rows = [
-                self._part_item(row)
-                for row in self.parts
-                if (
-                    keyword in str(row.get("identity") or "").casefold()
-                    or keyword in str(row.get("name") or "").casefold()
+            raw_keyword = str(cmd.get("keyword") or "").strip()
+            if not raw_keyword:
+                raise CaxaError("keyword is required", stage="search_parts_sql")
+            raw_keyword = raw_keyword[:200]
+            keyword = raw_keyword.casefold()
+            limit = max(1, min(500, int(cmd.get("limit") or 100)))
+            mode = str(cmd.get("mode") or "all").strip().lower()
+            rows = []
+            for row in self.parts:
+                item = self._part_item(row)
+                id_cf = item["identity"].casefold()
+                name_cf = item["name"].casefold()
+                if mode == "code":
+                    if keyword in id_cf:
+                        rows.append(item)
+                elif keyword in id_cf or keyword in name_cf:
+                    rows.append(item)
+
+            def _fixture_rank(item: dict) -> tuple:
+                id_cf = item["identity"].casefold()
+                name_cf = item["name"].casefold()
+                if id_cf == keyword:
+                    rank = 0
+                elif id_cf.startswith(keyword):
+                    rank = 1
+                elif keyword in id_cf:
+                    rank = 2
+                elif name_cf == keyword:
+                    rank = 3
+                elif name_cf.startswith(keyword):
+                    rank = 4
+                else:
+                    rank = 5
+                return (
+                    rank,
+                    len(item["identity"]),
+                    item["identity"],
+                    name_cf,
+                    int(item["object_id"]),
                 )
-            ]
-            rows.sort(
-                key=lambda row: (
-                    row["identity"].casefold() != keyword
-                    and row["name"].casefold() != keyword,
-                    row["identity"].casefold() != keyword,
-                    len(row["identity"]),
-                    row["identity"],
-                    row["name"].casefold(),
-                )
-            )
+
+            rows.sort(key=_fixture_rank)
             rows = rows[:limit]
             return self._ok(
-                keyword=keyword,
+                keyword=raw_keyword,
                 items=rows,
                 count=len(rows),
                 source="fixture_readonly",
@@ -382,18 +411,24 @@ class FixtureBridge:
             ids = {int(value) for value in cmd.get("product_ids") or []}
             if cmd.get("product_id") is not None:
                 ids.add(int(cmd["product_id"]))
-            items = []
+            grouped: dict[int, list[dict]] = {}
+            order: list[int] = []
             for link in self.product_part_links:
                 product_id = int(link["product_id"])
                 if product_id not in ids:
                     continue
                 part = self.part_by_id[int(link["part_id"])]
-                items.append(
-                    {
-                        "product_id": product_id,
-                        "root_parts": [self._part_item(part)],
-                    }
-                )
+                if product_id not in grouped:
+                    grouped[product_id] = []
+                    order.append(product_id)
+                grouped[product_id].append(self._part_item(part))
+            items = [
+                {
+                    "product_id": product_id,
+                    "root_parts": grouped[product_id],
+                }
+                for product_id in order
+            ]
             return self._ok(items=items)
         if name in ("product_root_part", "find_part_in_product"):
             product_id = int(cmd["product_id"])
@@ -416,7 +451,9 @@ class FixtureBridge:
             )
         if name == "part_children":
             part_id = int(cmd["part_id"])
-            part = self.part_by_id[part_id]
+            part = self.part_by_id.get(part_id)
+            if part is None:
+                raise CaxaError("part not found: %s" % part_id, stage="part_children")
             children = self._part_children(part_id)
             return self._ok(
                 part_id=part_id,
@@ -428,7 +465,9 @@ class FixtureBridge:
             part_id = int(cmd["part_id"])
             start = max(0, int(cmd.get("start") or 0))
             limit = max(1, int(cmd.get("limit") or 100))
-            part = self.part_by_id[part_id]
+            part = self.part_by_id.get(part_id)
+            if part is None:
+                raise CaxaError("part not found: %s" % part_id, stage="part_children_page")
             children = self._part_children(part_id)
             page = children[start : start + limit]
             next_offset = start + len(page)
@@ -443,14 +482,42 @@ class FixtureBridge:
             )
         if name == "part_children_sql":
             part_id = int(cmd["part_id"])
-            part = self.part_by_id[part_id]
+            part = self.part_by_id.get(part_id)
+            if part is None:
+                raise CaxaError("part not found: %s" % part_id, stage="part_children_sql")
             children = self._part_children(part_id)
+            children.sort(key=lambda r: (int(r.get("serial_no", 0)), int(r.get("link_id", 0))))
+            limit = cmd.get("limit")
+            if limit is not None:
+                limit_n = max(1, min(2000, int(limit)))
+                after_link_id = cmd.get("after_link_id")
+                if after_link_id is not None:
+                    after_serial = int(cmd.get("after_serial") if cmd.get("after_serial") is not None else -1)
+                    after_link = int(after_link_id)
+                    children = [
+                        r for r in children
+                        if (int(r.get("serial_no", -1)), int(r.get("link_id", 0))) > (after_serial, after_link)
+                    ]
+                has_more = len(children) > limit_n
+                page = children[:limit_n]
+                extra = {
+                    "part_id": part_id,
+                    "children": page,
+                    "count": len(page),
+                    "source": "fixture_readonly",
+                    "elapsed_ms": 0,
+                    "has_more": has_more,
+                }
+                if has_more and page:
+                    extra["next_serial"] = page[-1]["serial_no"]
+                    extra["next_link_id"] = page[-1]["link_id"]
+                return self._ok(**extra)
             return self._ok(
                 part_id=part_id,
-                identity=part.get("identity") or "",
                 children=children,
                 count=len(children),
                 source="fixture_readonly",
+                elapsed_ms=0,
             )
         if name == "related_objects":
             object_id = int(cmd["object_id"])
