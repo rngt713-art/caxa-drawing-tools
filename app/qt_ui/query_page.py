@@ -119,6 +119,7 @@ class QtQueryPage(QWidget):
         self._design_cache_path = ""
         self._design_nodes: dict[str, QTreeWidgetItem] = {}
         self._design_request = 0
+        self._design_sync_request = 0
         self._design_loading = False
         self._design_syncing = False
         self._design_locating = False
@@ -234,7 +235,7 @@ class QtQueryPage(QWidget):
             bool(self._config.get("query_reuse_upload_config", True))
         )
         self.reuse_check.toggled.connect(
-            lambda _checked: self._refresh_config_mode()
+            self._on_reuse_toggled
         )
         row.addWidget(self.reuse_check)
 
@@ -864,6 +865,7 @@ class QtQueryPage(QWidget):
         if self._design_cache_path == path_text and self._design_cache is not None:
             return
         self._design_request += 1
+        self._design_sync_request += 1
         self._design_loading = False
         self._design_locating = False
         self._design_syncing = False
@@ -1330,6 +1332,18 @@ class QtQueryPage(QWidget):
         if not children:
             return False
         self._mount_design_children(item, children)
+        if kind == "part" and children_state == "partial":
+            self._design_load_more_item(
+                item,
+                node_id=node_id,
+                part_id=int(row.get("object_id") or 0),
+                next_offset=len(children),
+                total_count=int(row.get("children_total") or 0),
+                row=row,
+            )
+            filter_text = self.design_filter_edit.text().strip()
+            if filter_text:
+                self._apply_design_filter(filter_text)
         return True
 
     def _on_design_tree_expanded(self, item: QTreeWidgetItem) -> None:
@@ -1411,6 +1425,7 @@ class QtQueryPage(QWidget):
         kind = row.get("kind")
         data = row.get("data") or {}
         if kind == "folder":
+            self._nav_request += 1
             self._lower_request += 1
             self._preview_request = self._lower_request
             self._set_lower_busy(False)
@@ -1428,6 +1443,7 @@ class QtQueryPage(QWidget):
             )
             return
         if kind == "product":
+            self._nav_request += 1
             self._lower_request += 1
             self._preview_request = self._lower_request
             self._set_lower_busy(False)
@@ -1904,6 +1920,30 @@ class QtQueryPage(QWidget):
             def error(exc):
                 if self._closed or request_id != self._design_request:
                     return
+                if start > 0:
+                    current = self._design_nodes.get(node_id)
+                    if current is not None:
+                        current_row = current.data(0, Qt.ItemDataRole.UserRole)
+                        effective_row = (
+                            current_row
+                            if isinstance(current_row, dict)
+                            else row
+                        )
+                        total_count = int(
+                            effective_row.get("children_total") or 0
+                        )
+                        self._remove_load_more_items(current)
+                        self._design_load_more_item(
+                            current,
+                            node_id=node_id,
+                            part_id=part_id,
+                            next_offset=start,
+                            total_count=total_count,
+                            row=effective_row,
+                        )
+                        filter_text = self.design_filter_edit.text().strip()
+                        if filter_text:
+                            self._apply_design_filter(filter_text)
                 self._design_loading = False
                 self._update_design_busy_ui()
                 self.design_status_label.setText(
@@ -1941,6 +1981,8 @@ class QtQueryPage(QWidget):
             return
         if not force and not cache.is_stale():
             return
+        self._design_sync_request += 1
+        sync_request_id = self._design_sync_request
         self._design_syncing = True
         self._update_design_busy_ui()
         self.design_status_label.setText(
@@ -1961,11 +2003,15 @@ class QtQueryPage(QWidget):
             return folders, ""
 
         def _done(result):
+            if (
+                self._closed
+                or sync_request_id != self._design_sync_request
+                or cache_path != self._design_cache_path
+            ):
+                return
             folders, error = result
             self._design_syncing = False
             self._update_design_busy_ui()
-            if self._closed or cache_path != self._design_cache_path:
-                return
             self._render_design_tree(preserve_expanded=True)
             if error:
                 self.design_status_label.setText(
@@ -1978,10 +2024,14 @@ class QtQueryPage(QWidget):
                 )
 
         def _error(exc):
+            if (
+                self._closed
+                or sync_request_id != self._design_sync_request
+                or cache_path != self._design_cache_path
+            ):
+                return
             self._design_syncing = False
             self._update_design_busy_ui()
-            if self._closed or cache_path != self._design_cache_path:
-                return
             try:
                 cache.set_meta("last_error", str(exc))
             except Exception:
@@ -2248,22 +2298,23 @@ class QtQueryPage(QWidget):
             )
 
         def _done(resolved_node_id):
-            self._design_locating = False
-            self._update_design_busy_ui()
             if (
                 self._closed
                 or request_id != self._design_request
                 or cache_path != self._design_cache_path
-                or not resolved_node_id
             ):
+                return
+            self._design_locating = False
+            self._update_design_busy_ui()
+            if not resolved_node_id:
                 return
             self._expand_design_node(resolved_node_id)
 
         def _error(exc):
-            self._design_locating = False
-            self._update_design_busy_ui()
             if self._closed or request_id != self._design_request:
                 return
+            self._design_locating = False
+            self._update_design_busy_ui()
             self.design_status_label.setText("定位设计树失败：%s" % exc)
             self.status_label.setText("定位设计树失败：%s" % exc)
 
@@ -2274,6 +2325,17 @@ class QtQueryPage(QWidget):
             parent=self,
             name="caxa-qt-design-tree-locate",
         )
+
+    @staticmethod
+    def _has_real_design_children(item: QTreeWidgetItem) -> bool:
+        count = item.childCount()
+        if count <= 0:
+            return False
+        if count == 1:
+            crow = item.child(0).data(0, Qt.ItemDataRole.UserRole)
+            if isinstance(crow, dict) and crow.get("placeholder"):
+                return False
+        return True
 
     def _expand_design_node(self, node_id: str) -> None:
         cache = self._design_cache
@@ -2320,9 +2382,12 @@ class QtQueryPage(QWidget):
                             )
                         )
                         return
-                    has_cached = self._load_design_cached_children(
-                        item, allow_partial=True
-                    )
+                    if self._has_real_design_children(item):
+                        has_cached = True
+                    else:
+                        has_cached = self._load_design_cached_children(
+                            item, allow_partial=True
+                        )
                     if current_id != node_id or has_cached:
                         item.setExpanded(True)
                     parent_item = item
@@ -2419,6 +2484,18 @@ class QtQueryPage(QWidget):
         else:
             self.config_card.hide()
             self.settings_button.setText("连接配置")
+
+    def _on_reuse_toggled(self, checked: bool) -> None:
+        if not self._fixture_mode and checked:
+            try:
+                cfg = config.load()
+                if not cfg.get("query_reuse_upload_config", True):
+                    cfg["query_reuse_upload_config"] = True
+                    config.save(cfg)
+                    self._config = cfg
+            except Exception:
+                pass
+        self._refresh_config_mode()
 
     def _refresh_config_mode(self, *, initial: bool = False) -> None:
         if self._fixture_mode:
@@ -3050,6 +3127,7 @@ class QtQueryPage(QWidget):
         kind = row.get("kind")
         data = row.get("data") or {}
         if kind == "folder":
+            self._nav_request += 1
             self._lower_request += 1
             self._preview_request = self._lower_request
             self._set_lower_busy(False)
@@ -3063,6 +3141,7 @@ class QtQueryPage(QWidget):
             )
             return
         if kind == "product":
+            self._nav_request += 1
             self._lower_request += 1
             self._preview_request = self._lower_request
             self._set_lower_busy(False)
@@ -3103,6 +3182,7 @@ class QtQueryPage(QWidget):
         identity = str(identity or "").strip()
         if not identity:
             return
+        self._nav_request += 1
         self._lower_request += 1
         self._preview_request = self._lower_request
         self._current_document = None
@@ -3138,11 +3218,12 @@ class QtQueryPage(QWidget):
         try:
             settings = self._settings()
         except QueryServiceError as exc:
+            self._set_lower_busy(False)
+            self._update_doc_action_buttons()
             self.status_label.setText(str(exc))
             self._show_placeholder(str(exc))
             return
 
-        self._nav_request += 1
         request_id = self._nav_request
         self._set_lower_busy(True)
         self._update_doc_action_buttons()

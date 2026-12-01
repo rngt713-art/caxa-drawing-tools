@@ -6,6 +6,7 @@ import threading
 from collections.abc import Callable
 from typing import Any
 
+import shiboken6
 from PySide6.QtCore import QObject, Signal
 
 
@@ -40,18 +41,34 @@ class WorkerHandle(QObject):
         thread.start()
         return self
 
+    def _safe_emit(self, signal, *args) -> None:
+        if not shiboken6.isValid(self):
+            return
+        try:
+            signal.emit(*args)
+        except RuntimeError:
+            pass
+
     def _run(self) -> None:
         try:
-            if self._pass_progress:
-                value = self._fn(lambda *args: self.progress.emit(args if len(args) > 1 else args[0]))
-            else:
-                value = self._fn()
-            self.result.emit(value)
-        except Exception as exc:
-            self.error.emit(exc)
+            try:
+                if self._pass_progress:
+                    value = self._fn(
+                        lambda *args: self._safe_emit(
+                            self.progress,
+                            args if len(args) > 1 else args[0],
+                        )
+                    )
+                else:
+                    value = self._fn()
+                self._safe_emit(self.result, value)
+            except Exception as exc:
+                self._safe_emit(self.error, exc)
         finally:
-            self.finished.emit()
-            WorkerHandle._active_workers.discard(self)
+            try:
+                self._safe_emit(self.finished)
+            finally:
+                WorkerHandle._active_workers.discard(self)
 
 
 def run_in_daemon(

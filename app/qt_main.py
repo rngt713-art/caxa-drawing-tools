@@ -68,6 +68,7 @@ class MainWindow(QMainWindow):
         corner_layout.addWidget(self.diagnostics_button)
         self.tabs.setCornerWidget(corner, Qt.Corner.TopRightCorner)
         self._diag_exporting = False
+        self._closed = False
 
     def export_diagnostics(self, output_path: str | None = None) -> None:
         if self._diag_exporting:
@@ -104,6 +105,8 @@ class MainWindow(QMainWindow):
             )
 
         def _done(summary: dict):
+            if self._closed:
+                return
             self._diag_exporting = False
             self.diagnostics_button.setEnabled(True)
             self.diagnostics_button.setText("导出诊断包…")
@@ -136,6 +139,8 @@ class MainWindow(QMainWindow):
                     pass
 
         def _error(exc: Exception):
+            if self._closed:
+                return
             self._diag_exporting = False
             self.diagnostics_button.setEnabled(True)
             self.diagnostics_button.setText("导出诊断包…")
@@ -165,6 +170,7 @@ class MainWindow(QMainWindow):
             if answer != QMessageBox.StandardButton.Yes:
                 event.ignore()
                 return
+        self._closed = True
         try:
             self.query_page.shutdown()
         except Exception:

@@ -64,14 +64,21 @@ class UpdateInfo:
         required = ("asset_name", "download_url", "sha256")
         if any(not str(state.get(key) or "") for key in required):
             return None
+        download_url = str(state.get("download_url") or "")
+        parsed_url = urllib.parse.urlparse(download_url)
+        if parsed_url.scheme.lower() != "https" or not parsed_url.netloc:
+            return None
+        sha256 = str(state.get("sha256") or "").strip().lower()
+        if not re.fullmatch(r"[0-9a-f]{64}", sha256):
+            return None
         return cls(
             current_version=current_version,
             latest_version=latest,
             available=True,
             tag_name=str(state.get("tag_name") or "v%s" % latest),
             asset_name=str(state.get("asset_name") or ""),
-            download_url=str(state.get("download_url") or ""),
-            sha256=str(state.get("sha256") or ""),
+            download_url=download_url,
+            sha256=sha256,
             release_url=str(state.get("release_url") or RELEASES_URL),
             published_at=str(state.get("published_at") or ""),
         )
@@ -218,6 +225,17 @@ def _sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
+class _HttpsOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Reject redirects that downgrade from HTTPS to a non-HTTPS URL."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        resolved = urllib.parse.urljoin(req.full_url, str(newurl or ""))
+        parsed = urllib.parse.urlparse(resolved)
+        if parsed.scheme.lower() != "https" or not parsed.netloc:
+            raise UpdateError("更新重定向地址不安全：%s" % resolved)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 def _download_response(
     opener: Callable, url: str, current_version: str, timeout: float
 ) -> BinaryIO:
@@ -228,7 +246,23 @@ def _download_response(
             "User-Agent": "CAXA-Drawing-Uploader/%s" % current_version,
         },
     )
-    return opener(request, timeout=timeout)
+    if opener is urllib.request.urlopen:
+        https_opener = urllib.request.build_opener(_HttpsOnlyRedirectHandler())
+        response = https_opener.open(request, timeout=timeout)
+    else:
+        response = opener(request, timeout=timeout)
+    geturl = getattr(response, "geturl", None)
+    if callable(geturl):
+        final_url = str(geturl() or "")
+        if final_url:
+            parsed = urllib.parse.urlparse(final_url)
+            if parsed.scheme.lower() != "https" or not parsed.netloc:
+                try:
+                    response.close()
+                except Exception:
+                    pass
+                raise UpdateError("更新最终地址不安全：%s" % final_url)
+    return response
 
 
 def download_update(
@@ -467,7 +501,7 @@ def launch_update(
     parent_pid: int | None = None,
     popen: Callable = subprocess.Popen,
     sleep: Callable = time.sleep,
-    startup_wait: float = 1.2,
+    startup_wait: float = 2.5,
 ):
     """Start the downloaded EXE, optionally in overwrite-and-relaunch mode."""
     executable = Path(path).expanduser().resolve()

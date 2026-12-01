@@ -110,6 +110,7 @@ class CaxaQueryService:
         self._account_key = None
         self._cancel_generation = 0
         self._lock = threading.RLock()
+        self._state_lock = threading.RLock()
         self._cache_lock = threading.Lock()
         self._log = log or (lambda _message: None)
 
@@ -140,12 +141,16 @@ class CaxaQueryService:
             }
         )
         with self._lock:
-            if self._bridge is not None and self._account_key == key:
-                return {"reused_session": True}
-            gen = self._cancel_generation
+            with self._state_lock:
+                if self._bridge is not None and self._account_key == key:
+                    return {"reused_session": True}
+                gen = self._cancel_generation
             self._close_locked()
             bridge = self._bridge_factory()
-            self._connecting_bridge = bridge
+            with self._state_lock:
+                if self._cancel_generation != gen:
+                    raise QueryCancelledError("查询已取消")
+                self._connecting_bridge = bridge
             try:
                 response = bridge.login(
                     server_ip,
@@ -154,24 +159,32 @@ class CaxaQueryService:
                     str(settings.get("password") or ""),
                 )
             except Exception as exc:
+                with self._state_lock:
+                    if self._connecting_bridge is bridge:
+                        self._connecting_bridge = None
+                    cancelled_now = self._cancel_generation != gen
                 try:
                     bridge.stop()
                 except Exception:
                     pass
-                if self._cancel_generation != gen or getattr(exc, "cancelled", False):
+                if cancelled_now or getattr(exc, "cancelled", False):
                     raise QueryCancelledError("查询已取消") from exc
                 raise
-            finally:
+            with self._state_lock:
                 if self._connecting_bridge is bridge:
                     self._connecting_bridge = None
-            if self._cancel_generation != gen:
+                if self._cancel_generation != gen:
+                    aborted_during_connect = True
+                else:
+                    aborted_during_connect = False
+                    self._bridge = bridge
+                    self._account_key = key
+            if aborted_during_connect:
                 try:
                     bridge.stop()
                 except Exception:
                     pass
                 raise QueryCancelledError("查询已取消")
-            self._bridge = bridge
-            self._account_key = key
             self._log("图纸查询已连接 CAXA：%s:%s / %s" % (
                 server_ip,
                 server_port,
@@ -185,12 +198,13 @@ class CaxaQueryService:
 
     def abort(self):
         """Abort an in-flight read when the UI cancels a query."""
-        self._cancel_generation += 1
-        bridge = self._bridge
-        connecting = self._connecting_bridge
-        self._bridge = None
-        self._connecting_bridge = None
-        self._account_key = None
+        with self._state_lock:
+            self._cancel_generation += 1
+            bridge = self._bridge
+            connecting = self._connecting_bridge
+            self._bridge = None
+            self._connecting_bridge = None
+            self._account_key = None
         for target in (bridge, connecting):
             if target is None:
                 continue
@@ -204,9 +218,10 @@ class CaxaQueryService:
                     pass
 
     def _close_locked(self):
-        bridge = self._bridge
-        self._bridge = None
-        self._account_key = None
+        with self._state_lock:
+            bridge = self._bridge
+            self._bridge = None
+            self._account_key = None
         if bridge is None:
             return
         try:
@@ -222,9 +237,10 @@ class CaxaQueryService:
         idempotent: bool | None = None,
     ) -> dict:
         with self._lock:
-            if self._bridge is None:
+            with self._state_lock:
+                bridge = self._bridge
+            if bridge is None:
                 raise QueryServiceError("图纸查询尚未连接 CAXA")
-            bridge = self._bridge
             try:
                 if idempotent is not None:
                     try:
@@ -875,16 +891,19 @@ class CaxaQueryService:
                     int(doc.get("class_id") or 0),
                     int(doc.get("object_id") or 0),
                 )
-                if key in seen_docs:
-                    continue
-                seen_docs.add(key)
-                total_documents += 1
-                if query_logic.document_matches_export_filter(
+                matched_this_doc = query_logic.document_matches_export_filter(
                     doc,
                     categories=categories,
                     file_type_mode=file_type_mode,
                     state_filter=state_filter,
-                ):
+                )
+                if key in seen_docs:
+                    if matched_this_doc:
+                        matched_for_part += 1
+                    continue
+                seen_docs.add(key)
+                total_documents += 1
+                if matched_this_doc:
                     matched_items.append((part_entry, doc))
                     matched_for_part += 1
                 else:
@@ -1186,8 +1205,19 @@ class CaxaQueryService:
                             )
                             child_nav = self.navigate(c_code)
                             queue_items.append((child_nav, depth + 1))
-                        except Exception:
-                            pass
+                        except QueryCancelledError:
+                            raise
+                        except Exception as exc:
+                            if getattr(exc, "cancelled", False):
+                                raise QueryCancelledError("查询已取消") from exc
+                            if is_cancelled():
+                                break
+                            if getattr(exc, "timed_out", False) or getattr(
+                                exc, "response_lost", False
+                            ):
+                                raise
+                            if self._bridge is None:
+                                raise QueryServiceError("图纸查询尚未连接 CAXA") from exc
 
         root_label = query_logic.sanitize_folder_segment(
             ("%s %s" % (root_code, root_name)).strip(),
@@ -1223,8 +1253,9 @@ class CaxaQueryService:
         cancel_event: threading.Event | None = None,
         progress_callback=None,
     ) -> dict:
+        raw_codes_iter = [codes] if isinstance(codes, str) else (codes or ())
         normalized_codes = query_logic.parse_export_code_list(
-            "\n".join(str(c or "") for c in (codes or ()))
+            "\n".join(str(c or "") for c in raw_codes_iter)
         )
         if not normalized_codes:
             raise QueryServiceError("请至少输入一个有效图号")
@@ -1266,21 +1297,75 @@ class CaxaQueryService:
             )
             nav = None
             resolve_err = ""
+            transport_error = False
             try:
                 nav = self.navigate(code)
+            except QueryCancelledError:
+                raise
             except Exception as exc:
-                resolve_err = str(exc)
-                try:
-                    sr = self.search_parts(code, limit=10)
-                    for match in sr.get("matches") or []:
-                        ident = str(match.get("identity") or "").strip()
-                        if ident.casefold() == code.casefold():
-                            nav = self.navigate(ident)
-                            resolve_err = ""
+                if getattr(exc, "cancelled", False):
+                    raise QueryCancelledError("查询已取消") from exc
+                if is_cancelled():
+                    break
+                if self._bridge is None:
+                    raise QueryServiceError("图纸查询尚未连接 CAXA") from exc
+                if getattr(exc, "timed_out", False) or getattr(
+                    exc, "response_lost", False
+                ):
+                    transport_error = True
+                    resolve_err = str(exc)
+                else:
+                    resolve_err = str(exc)
+                    try:
+                        sr = self.search_parts(code, limit=10)
+                        for match in sr.get("matches") or []:
+                            ident = str(match.get("identity") or "").strip()
+                            if ident.casefold() == code.casefold():
+                                nav = self.navigate(ident)
+                                resolve_err = ""
+                                break
+                    except QueryCancelledError:
+                        raise
+                    except Exception as exc2:
+                        if getattr(exc2, "cancelled", False):
+                            raise QueryCancelledError("查询已取消") from exc2
+                        if is_cancelled():
                             break
-                except Exception as exc2:
-                    resolve_err = str(exc2)
+                        if self._bridge is None:
+                            raise QueryServiceError(
+                                "图纸查询尚未连接 CAXA"
+                            ) from exc2
+                        if getattr(exc2, "timed_out", False) or getattr(
+                            exc2, "response_lost", False
+                        ):
+                            transport_error = True
+                        resolve_err = str(exc2)
+            if is_cancelled():
+                break
             if nav is None:
+                if transport_error:
+                    extra_errors.append(
+                        "查询失败（连接/超时）：%s（%s）"
+                        % (code, resolve_err or "通信中断")
+                    )
+                    extra_records.append(
+                        {
+                            "part_identity": code,
+                            "part_name": "",
+                            "relation": "清单",
+                            "document_name": "",
+                            "category": "",
+                            "file_state": "",
+                            "file_type": "",
+                            "file_size": 0,
+                            "creator": "",
+                            "creation_date": "",
+                            "relative_path": "",
+                            "status": "查询失败",
+                            "error": resolve_err or "CAXA 连接中断或超时",
+                        }
+                    )
+                    continue
                 missing_codes.append(code)
                 extra_errors.append("未找到零件：%s（%s）" % (code, resolve_err or "无匹配"))
                 extra_records.append(

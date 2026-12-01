@@ -147,6 +147,78 @@ class BridgeProtocolTests(unittest.TestCase):
         self.assertTrue(caught.exception.timed_out)
         bridge._send_raw.assert_called_once()
 
+    def test_abort_before_login_spawn_does_not_spawn_orphan(self):
+        bridge = CaxaBridge()
+        bridge._spawn = Mock()
+        bridge._drop_process = Mock()
+        bridge._login_params = {"cmd": "login"}
+        bridge._generation = 1
+
+        def abort_on_alive():
+            bridge.abort()
+            return False
+
+        bridge._alive = Mock(side_effect=abort_on_alive)
+
+        with self.assertRaises(CaxaError) as caught:
+            bridge._login_locked(expected_gen=1)
+
+        self.assertTrue(caught.exception.cancelled)
+        bridge._spawn.assert_not_called()
+
+    def test_abort_closing_stdin_wraps_value_error_as_cancelled(self):
+        bridge = CaxaBridge()
+        bridge._ensure_ready = Mock()
+        bridge._drop_process = Mock()
+
+        def closed_pipe(_cmd):
+            bridge.abort()
+            raise ValueError("I/O operation on closed file")
+
+        bridge._send_raw = Mock(side_effect=closed_pipe)
+
+        with self.assertRaises(CaxaError) as caught:
+            bridge.call({"cmd": "query_parts", "keyword": "01"})
+
+        self.assertTrue(caught.exception.cancelled)
+        self.assertTrue(caught.exception.as_dict()["cancelled"])
+
+    def test_abort_during_com_registration_marks_cancelled(self):
+        bridge = CaxaBridge()
+        bridge._alive = Mock(return_value=True)
+        bridge._drop_process = Mock()
+
+        def abort_on_send(_cmd):
+            bridge.abort()
+            raise ValueError("closed")
+
+        bridge._send_raw = Mock(side_effect=abort_on_send)
+
+        with self.assertRaises(CaxaError) as caught:
+            bridge.ensure_plm_com_registration()
+
+        self.assertTrue(caught.exception.cancelled)
+
+    def test_readline_rejects_nonpositive_timeout_and_formats_subsecond(self):
+        bridge = CaxaBridge()
+        with self.assertRaises(CaxaError):
+            bridge._readline(0)
+        with self.assertRaises(CaxaError):
+            bridge._readline(-1)
+
+        class HangingStdout:
+            def readline(self):
+                import time
+                time.sleep(0.5)
+                return ""
+
+        bridge._proc = SimpleNamespace(stdout=HangingStdout(), poll=lambda: 0)
+        bridge._drop_process = Mock()
+        with self.assertRaises(CaxaError) as caught:
+            bridge._readline(0.05)
+        self.assertTrue(caught.exception.timed_out)
+        self.assertIn("0.05s", str(caught.exception))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -642,12 +642,25 @@ def parse_export_code_list(raw_text: str) -> list[str]:
             cells = [cell.strip() for cell in line.split("\t") if cell.strip()]
             if not cells:
                 continue
+            candidates = [
+                (cell, normalize_query_input(cell)["code"])
+                for cell in cells
+            ]
             chosen = ""
-            for cell in cells:
-                code = normalize_query_input(cell)["code"]
-                if code:
+            for _cell, code in candidates:
+                if code and ("." in code or "-" in code or "_" in code):
                     chosen = code
                     break
+            if not chosen:
+                for _cell, code in candidates:
+                    if code and (not code.isdigit() or len(code) >= 4):
+                        chosen = code
+                        break
+            if not chosen:
+                for _cell, code in candidates:
+                    if code:
+                        chosen = code
+                        break
             if not chosen:
                 chosen = cells[0].upper()
             tokens.append(chosen)

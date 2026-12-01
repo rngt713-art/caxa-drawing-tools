@@ -115,6 +115,7 @@ class CaxaError(Exception):
             "response_lost": self.response_lost,
             "timed_out": self.timed_out,
             "partial": self.partial,
+            "cancelled": self.cancelled,
             "uncertain": self.uncertain,
             "result": self.result,
         }
@@ -125,6 +126,7 @@ class CaxaBridge:
         self.helper_path = helper_path
         self._proc = None
         self._lock = threading.RLock()
+        self._state_lock = threading.RLock()
         self._login_params: dict | None = None
         self._logged_in = False
         self._user = ""
@@ -134,10 +136,23 @@ class CaxaBridge:
         self._stderr_lock = threading.Lock()
 
     # ---------- process management (call with the lock held) ----------
+    def _is_cancelled(self, expected_gen: int | None = None) -> bool:
+        with self._state_lock:
+            if self._aborted:
+                return True
+            if expected_gen is not None and self._generation != expected_gen:
+                return True
+            return False
+
+    def _raise_if_cancelled(self, stage: str, expected_gen: int | None = None):
+        if self._is_cancelled(expected_gen):
+            self._drop_process()
+            raise CaxaError("CAXA 调用已取消", stage=stage, cancelled=True)
+
     def _spawn(self):
         with self._stderr_lock:
             self._stderr_lines.clear()
-        self._proc = subprocess.Popen(
+        proc = subprocess.Popen(
             [self.helper_path],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
@@ -148,10 +163,12 @@ class CaxaBridge:
             bufsize=1,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
-        self._logged_in = False
+        with self._state_lock:
+            self._proc = proc
+            self._logged_in = False
         threading.Thread(
             target=self._drain_stderr,
-            args=(self._proc,),
+            args=(proc,),
             name="caxa-helper-stderr",
             daemon=True,
         ).start()
@@ -185,7 +202,9 @@ class CaxaBridge:
                 self._spawn()
 
     def _alive(self) -> bool:
-        return self._proc is not None and self._proc.poll() is None
+        with self._state_lock:
+            proc = self._proc
+        return proc is not None and proc.poll() is None
 
     def _close_proc(self, proc, *, graceful_wait: float = 0.0):
         if proc is None:
@@ -229,17 +248,19 @@ class CaxaBridge:
                         pass
 
     def _drop_process(self):
-        proc = self._proc
-        self._proc = None
-        self._logged_in = False
+        with self._state_lock:
+            proc = self._proc
+            self._proc = None
+            self._logged_in = False
         self._close_proc(proc, graceful_wait=0.0)
 
     def stop(self):
         with self._lock:
-            proc = self._proc
-            self._proc = None
-            self._logged_in = False
-            self._login_params = None
+            with self._state_lock:
+                proc = self._proc
+                self._proc = None
+                self._logged_in = False
+                self._login_params = None
             if proc is not None:
                 try:
                     if getattr(proc, "stdin", None) is not None:
@@ -251,13 +272,14 @@ class CaxaBridge:
 
     def abort(self):
         """Terminate an in-flight helper call without waiting for its lock."""
-        self._generation += 1
-        self._aborted = True
-        proc = self._proc
-        self._proc = None
-        self._logged_in = False
-        self._login_params = None
-        self._user = ""
+        with self._state_lock:
+            self._generation += 1
+            self._aborted = True
+            proc = self._proc
+            self._proc = None
+            self._logged_in = False
+            self._login_params = None
+            self._user = ""
         if proc is None:
             return
         try:
@@ -290,37 +312,66 @@ class CaxaBridge:
         timeout: float = 120.0,
     ) -> dict:
         with self._lock:
-            self._aborted = False
-            self._generation += 1
-            self._login_params = {
-                "cmd": "login",
-                "server_ip": server_ip,
-                "server_port": int(server_port),
-                "user": user,
-                "password": password,
-            }
-            self._user = user
-            self._logged_in = False
-            self._login_timeout = float(timeout)
-            return self._login_locked()
+            with self._state_lock:
+                self._aborted = False
+                self._generation += 1
+                gen = self._generation
+                self._login_params = {
+                    "cmd": "login",
+                    "server_ip": server_ip,
+                    "server_port": int(server_port),
+                    "user": user,
+                    "password": password,
+                }
+                self._user = user
+                self._logged_in = False
+                self._login_timeout = float(timeout)
+            return self._login_locked(expected_gen=gen)
 
-    def _login_locked(self) -> dict:
-        params = self._login_params
+    def _login_locked(self, expected_gen: int | None = None) -> dict:
+        with self._state_lock:
+            if expected_gen is None:
+                expected_gen = self._generation
+            params = self._login_params
+        self._raise_if_cancelled("login", expected_gen)
         if not params:
             raise CaxaError("尚未提供登录参数", stage="login")
         if not self._alive():
+            self._raise_if_cancelled("login", expected_gen)
             self._spawn()
+            self._raise_if_cancelled("login", expected_gen)
         try:
             self._send_raw(params)
             line = self._readline(float(getattr(self, "_login_timeout", 120.0)))
         except CaxaError as exc:
-            self._logged_in = False
+            if self._is_cancelled(expected_gen):
+                self._drop_process()
+                raise CaxaError(
+                    "CAXA 调用已取消",
+                    stage="login",
+                    detail=exc.detail,
+                    cancelled=True,
+                ) from exc
+            with self._state_lock:
+                self._logged_in = False
             raise CaxaError(
                 "CAXA 助手登录无响应：%s" % exc,
                 stage="login",
                 detail=exc.detail,
                 timed_out=exc.timed_out,
             ) from exc
+        except (OSError, ValueError) as exc:
+            self._drop_process()
+            if self._is_cancelled(expected_gen):
+                raise CaxaError(
+                    "CAXA 调用已取消", stage="login", cancelled=True
+                ) from exc
+            raise CaxaError(
+                "CAXA 助手登录通信失败：%s" % exc,
+                stage="login",
+                detail=self.stderr_tail(),
+            ) from exc
+        self._raise_if_cancelled("login", expected_gen)
         if line is None:
             self._drop_process()
             raise CaxaError("CAXA 助手登录无响应（进程已退出）", stage="login")
@@ -331,14 +382,20 @@ class CaxaBridge:
             raise CaxaError(
                 "CAXA 助手登录返回无法解析", stage="login", detail=str(exc)
             ) from exc
+        self._raise_if_cancelled("login", expected_gen)
         if not resp.get("ok") or resp.get("logged_in") is False:
-            self._logged_in = False
+            with self._state_lock:
+                self._logged_in = False
             raise CaxaError(
                 resp.get("error") or "登录失败",
                 stage=resp.get("stage") or "login",
                 detail=resp.get("detail"),
             )
-        self._logged_in = True
+        with self._state_lock:
+            if self._aborted or self._generation != expected_gen:
+                self._drop_process()
+                raise CaxaError("CAXA 调用已取消", stage="login", cancelled=True)
+            self._logged_in = True
         return resp
 
     def ensure_plm_com_registration(self, *, timeout: float = 120.0) -> dict:
@@ -351,18 +408,44 @@ class CaxaBridge:
             "cmd": "ensure_plm_com_registered",
         }
         with self._lock:
+            with self._state_lock:
+                gen = self._generation
+            self._raise_if_cancelled("plm_com_registration", gen)
             if not self._alive():
+                self._raise_if_cancelled("plm_com_registration", gen)
                 self._spawn()
+                self._raise_if_cancelled("plm_com_registration", gen)
             try:
                 self._send_raw(cmd)
                 line = self._readline(timeout)
             except CaxaError as exc:
                 self._drop_process()
+                if self._is_cancelled(gen):
+                    raise CaxaError(
+                        "CAXA 调用已取消",
+                        stage="plm_com_registration",
+                        detail=exc.detail,
+                        cancelled=True,
+                    ) from exc
                 raise CaxaError(
                     "CAXA 本机 COM 注册未完成：%s" % exc,
                     stage="plm_com_registration",
                     detail=exc.detail,
                 ) from exc
+            except (OSError, ValueError) as exc:
+                self._drop_process()
+                if self._is_cancelled(gen):
+                    raise CaxaError(
+                        "CAXA 调用已取消",
+                        stage="plm_com_registration",
+                        cancelled=True,
+                    ) from exc
+                raise CaxaError(
+                    "CAXA 本机 COM 注册通信失败：%s" % exc,
+                    stage="plm_com_registration",
+                    detail=self.stderr_tail(),
+                ) from exc
+            self._raise_if_cancelled("plm_com_registration", gen)
             if line is None:
                 self._drop_process()
                 raise CaxaError(
@@ -378,6 +461,7 @@ class CaxaBridge:
                     stage="plm_com_registration",
                     detail=str(exc),
                 ) from exc
+            self._raise_if_cancelled("plm_com_registration", gen)
             if not resp.get("ok"):
                 raise self._helper_error(resp, cmd)
             return resp
@@ -388,14 +472,23 @@ class CaxaBridge:
 
     def _ensure_ready(self):
         """Guarantee: alive process + completed login, before any business call."""
-        if self._aborted:
+        with self._state_lock:
+            aborted = self._aborted
+            logged_in = self._logged_in
+            has_params = bool(self._login_params)
+            gen = self._generation
+        if aborted:
             raise CaxaError("CAXA 调用已取消", stage="login", cancelled=True)
-        if not self._logged_in and not self._login_params:
+        if not logged_in and not has_params:
             raise CaxaError("CAXA 助手未登录", stage="login")
         if not self._alive():
+            self._raise_if_cancelled("login", gen)
             self._spawn()
-        if not self._logged_in:
-            self._login_locked()
+            self._raise_if_cancelled("login", gen)
+        with self._state_lock:
+            logged_in = self._logged_in
+        if not logged_in:
+            self._login_locked(expected_gen=gen)
 
     # ---------- command dispatch ----------
     def call(self, cmd: dict, timeout: float = 240.0, idempotent: bool | None = None) -> dict:
@@ -404,17 +497,20 @@ class CaxaBridge:
         attempts = 2 if idempotent else 1
         stage = str(cmd.get("cmd") or "")
         with self._lock:
-            gen = self._generation
+            with self._state_lock:
+                gen = self._generation
             last_error = None
             for attempt in range(attempts):
-                if self._aborted or self._generation != gen:
+                if self._is_cancelled(gen):
                     raise CaxaError("CAXA 调用已取消", stage=stage, cancelled=True)
                 self._ensure_ready()
+                self._raise_if_cancelled(stage, gen)
                 try:
                     self._send_raw(cmd)
                     line = self._readline(timeout)
                 except CaxaError as exc:
-                    if self._aborted or self._generation != gen:
+                    if self._is_cancelled(gen):
+                        self._drop_process()
                         raise CaxaError(
                             "CAXA 调用已取消",
                             stage=stage,
@@ -431,9 +527,9 @@ class CaxaBridge:
                         timed_out=exc.timed_out,
                         response_lost=not idempotent,
                     ) from exc
-                except OSError as exc:
+                except (OSError, ValueError) as exc:
                     self._drop_process()
-                    if self._aborted or self._generation != gen:
+                    if self._is_cancelled(gen):
                         raise CaxaError(
                             "CAXA 调用已取消",
                             stage=stage,
@@ -449,7 +545,7 @@ class CaxaBridge:
                     ) from exc
                 if line is None:
                     self._drop_process()
-                    if self._aborted or self._generation != gen:
+                    if self._is_cancelled(gen):
                         raise CaxaError(
                             "CAXA 调用已取消",
                             stage=stage,
@@ -463,6 +559,13 @@ class CaxaBridge:
                         detail=self.stderr_tail(),
                         response_lost=not idempotent,
                     )
+                if self._is_cancelled(gen):
+                    self._drop_process()
+                    raise CaxaError(
+                        "CAXA 调用已取消",
+                        stage=stage,
+                        cancelled=True,
+                    )
                 try:
                     resp = json.loads(line)
                 except ValueError as exc:
@@ -473,6 +576,13 @@ class CaxaBridge:
                         detail=self.stderr_tail(),
                         response_lost=not idempotent,
                     ) from exc
+                if self._is_cancelled(gen):
+                    self._drop_process()
+                    raise CaxaError(
+                        "CAXA 调用已取消",
+                        stage=stage,
+                        cancelled=True,
+                    )
                 if not resp.get("ok"):
                     raise self._helper_error(resp, cmd)
                 return resp
@@ -490,15 +600,22 @@ class CaxaBridge:
         )
 
     def _send_raw(self, cmd: dict):
-        if self._proc is None or self._proc.stdin is None:
+        with self._state_lock:
+            proc = self._proc
+        stdin = getattr(proc, "stdin", None) if proc is not None else None
+        if stdin is None:
             raise OSError("助手进程不可写")
-        self._proc.stdin.write(json.dumps(cmd, ensure_ascii=False) + "\n")
-        self._proc.stdin.flush()
+        stdin.write(json.dumps(cmd, ensure_ascii=False) + "\n")
+        stdin.flush()
 
     def _readline(self, timeout: float):
-        if self._proc is None or self._proc.stdout is None:
+        timeout_val = float(timeout)
+        if timeout_val <= 0:
+            raise CaxaError("CAXA 调用超时时间无效：%s" % timeout)
+        with self._state_lock:
+            proc = self._proc
+        if proc is None or proc.stdout is None:
             return None
-        proc = self._proc
         q: queue.Queue = queue.Queue()
 
         def reader():
@@ -509,11 +626,14 @@ class CaxaBridge:
 
         threading.Thread(target=reader, daemon=True).start()
         try:
-            line = q.get(timeout=timeout)
+            line = q.get(timeout=timeout_val)
         except queue.Empty:
             self._drop_process()
+            timeout_text = (
+                ("%g" % timeout_val) if timeout_val < 1.0 else str(int(timeout_val))
+            )
             raise CaxaError(
-                "CAXA 调用超时（%ss），已终止助手进程" % int(timeout),
+                "CAXA 调用超时（%ss），已终止助手进程" % timeout_text,
                 detail=self.stderr_tail(),
                 timed_out=True,
             )

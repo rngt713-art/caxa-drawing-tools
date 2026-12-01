@@ -906,8 +906,9 @@ class QueryServiceTests(unittest.TestCase):
             try:
                 roots = svc.product_root_parts(10)
                 self.assertEqual([r["object_id"] for r in roots], [100, 101])
+                self.assertEqual(svc.part_children_sql(999999), [])
                 with self.assertRaises(CaxaError):
-                    svc.part_children_sql(999999)
+                    svc.part_children_sql(0)
             finally:
                 svc.close()
 
@@ -1003,6 +1004,76 @@ class QueryServiceTests(unittest.TestCase):
                 self.assertTrue(os.path.isfile(summary["zip_path"]))
             finally:
                 svc.close()
+
+    def test_parse_export_code_list_skips_excel_serial_column(self):
+        raw_pasted = (
+            "1\t01.02.003\t底座\n"
+            "2\t端盖\tM03.NA.030250-T01EX\n"
+            "10\t1001\t法兰\n"
+        )
+        self.assertEqual(
+            query_logic.parse_export_code_list(raw_pasted),
+            ["01.02.003", "M03.NA.030250-T01EX", "1001"],
+        )
+
+    def test_code_list_export_propagates_cancel_and_shared_doc_and_transport_error(self):
+        with _support.temp_dir("code_list_edge_") as root:
+            cache_root = os.path.join(root, "cache")
+            out_dir = os.path.join(root, "out")
+            os.makedirs(out_dir, exist_ok=True)
+            pdf_src = os.path.join(root, "shared.pdf")
+            with open(pdf_src, "wb") as fh:
+                fh.write(b"%PDF-1.4 shared")
+
+            class SharedAndTimeoutService(CaxaQueryService):
+                def __init__(self):
+                    super().__init__(cache_root=cache_root)
+                    self._bridge = object()
+
+                def navigate(self, identity: str) -> dict:
+                    ident = str(identity).upper()
+                    if ident == "01.TIMEOUT":
+                        raise CaxaError("timed out", stage="query_part_navigation", timed_out=True)
+                    if ident == "01.CANCEL":
+                        raise QueryCancelledError("cancelled")
+                    oid = 1 if ident == "01.A" else 2
+                    return {
+                        "part": {"object_id": oid, "identity": ident, "name": ident},
+                        "own_parents": [],
+                        "children": [],
+                        "products": [],
+                    }
+
+                def documents(self, part_id: int) -> list[dict]:
+                    return [
+                        {
+                            "object_id": 900,
+                            "class_id": 1002,
+                            "class_name": "Drawing",
+                            "category": "drawing",
+                            "name": "shared.pdf",
+                            "file_name": "shared.pdf",
+                            "file_type": "PDF",
+                            "file_state": "发布",
+                        }
+                    ]
+
+                def download_version(self, document: dict, *, version_object_id=None) -> str:
+                    return pdf_src
+
+            svc = SharedAndTimeoutService()
+            with self.assertRaises(QueryCancelledError):
+                svc.export_drawings_by_code_list(["01.A", "01.CANCEL"], out_dir)
+
+            summary = svc.export_drawings_by_code_list(["01.A", "01.B", "01.TIMEOUT"], out_dir)
+            self.assertEqual(summary["exported_count"], 1)
+            self.assertEqual(summary["no_doc_codes"], [])
+            self.assertEqual(summary["missing_codes"], [])
+            statuses = {r["part_identity"]: r["status"] for r in summary["records"]}
+            self.assertEqual(statuses["01.TIMEOUT"], "查询失败")
+
+            summary_str = svc.export_drawings_by_code_list("01.A", out_dir)
+            self.assertEqual(summary_str["exported_count"], 1)
 
 
 if __name__ == "__main__":

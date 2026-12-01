@@ -35,7 +35,7 @@ _KIND_ORDER = {
 
 def sort_design_rows(rows: Iterable[dict], mode: str = "ascii_asc") -> list[dict]:
     """Sort sibling design-tree rows while keeping folder -> product -> part grouping."""
-    items = list(rows)
+    items = [row for row in rows if isinstance(row, dict)]
     sort_mode = mode if mode in _SORT_MODE_KEYS else "ascii_asc"
     grouped: dict[int, list] = {}
     for row in items:
@@ -698,13 +698,18 @@ class DesignTreeCache:
                     (folder_node_id_value,),
                 )
                 self._delete_orphans_recursive(connection)
+                folder_path_key = (
+                    ""
+                    if folder_node_id_value == ROOT_NODE_ID
+                    else folder_node_id_value.removeprefix("folder:")
+                )
                 for value in product_rows:
                     product_id = int(value.get("object_id") or 0)
                     if product_id <= 0:
                         continue
                     node_id = product_node_id(
                         product_id,
-                        folder_node_id_value.removeprefix("folder:"),
+                        folder_path_key,
                     )
                     data = dict(value)
                     data.update(
@@ -853,7 +858,7 @@ class DesignTreeCache:
         existing_node_ids: set[str] | None = None,
     ) -> int:
         used_ids = set(existing_node_ids or ())
-        inserted = 0
+        written_ids: set[str] = set()
         for value in child_rows:
             child_id = int(
                 value.get("child_id")
@@ -911,8 +916,8 @@ class DesignTreeCache:
                     child_updated,
                 ),
             )
-            inserted += 1
-        return inserted
+            written_ids.add(node_id)
+        return len(written_ids)
 
     def replace_part_children(
         self,

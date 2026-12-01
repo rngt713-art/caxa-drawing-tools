@@ -156,6 +156,66 @@ class DiagnosticsTests(unittest.TestCase):
                 finally:
                     conn.close()
 
+    def test_backup_sqlite_fallback_and_log_and_wal_size_caps(self):
+        with _support.temp_dir("diag_caps_") as root:
+            root_path = Path(root)
+            cfg_path = root_path / "config.json"
+            cfg_path.write_text("{}", encoding="utf-8")
+            j_path = root_path / "journal.sqlite3"
+            j = journal_module.TaskJournal(str(j_path))
+            j.close()
+
+            tree_dir = root_path / "design_tree"
+            tree_dir.mkdir(parents=True, exist_ok=True)
+            big_db = tree_dir / "big_wal.sqlite3"
+            conn = sqlite3.connect(str(big_db))
+            conn.execute("CREATE TABLE t(x INT)")
+            conn.commit()
+            conn.close()
+            # Simulate a huge WAL file exceeding the 50 MB threshold
+            wal_file = tree_dir / "big_wal.sqlite3-wal"
+            with wal_file.open("wb") as fh:
+                fh.seek(diagnostics._MAX_DESIGN_TREE_DB_BYTES + 1024)
+                fh.write(b"\x00")
+
+            huge_ui_log = "A" * (diagnostics._MAX_LOG_BYTES + 2048)
+            out_zip = root_path / "diag_caps.zip"
+            res = diagnostics.export_diagnostic_bundle(
+                out_zip,
+                ui_upload_log=huge_ui_log,
+                config_path=cfg_path,
+                journal_path=j_path,
+                design_tree_dir=tree_dir,
+                update_dir=root_path,
+            )
+            skipped_items = {item["item"] for item in res["skipped"]}
+            self.assertIn("design_tree/big_wal.sqlite3", skipped_items)
+            self.assertIn("logs/ui_upload_log.txt", skipped_items)
+            with zipfile.ZipFile(out_zip, "r") as zf:
+                ui_bytes = zf.read("logs/ui_upload_log.txt")
+                self.assertIn(b"[truncated to last", ui_bytes)
+                self.assertLessEqual(
+                    len(ui_bytes), diagnostics._MAX_LOG_BYTES + 128
+                )
+
+            # Verify _backup_sqlite falls back when URI backup raises sqlite3.Error
+            snap_dst = root_path / "snap.sqlite3"
+            real_connect = sqlite3.connect
+
+            def flaky_connect(target, *args, **kwargs):
+                if kwargs.get("uri"):
+                    class FailingRoConn:
+                        def backup(self, _dst):
+                            raise sqlite3.OperationalError("attempt to write a readonly database")
+                        def close(self):
+                            pass
+                    return FailingRoConn()
+                return real_connect(target, *args, **kwargs)
+
+            with patch.object(sqlite3, "connect", side_effect=flaky_connect):
+                diagnostics._backup_sqlite(j_path, snap_dst)
+            self.assertTrue(snap_dst.is_file())
+
 
 if __name__ == "__main__":
     unittest.main()

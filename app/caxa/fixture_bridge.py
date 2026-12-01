@@ -73,6 +73,7 @@ class FixtureBridge:
         for row in self.workflows:
             self.workflows_by_document[int(row["document_id"])].append(row)
         self.logged_in = False
+        self._aborted = False
 
     def _ok(self, **payload) -> dict:
         return {"ok": True, **payload}
@@ -81,11 +82,32 @@ class FixtureBridge:
         return None
 
     def login(self, *_args, **_kwargs) -> dict:
+        self._aborted = False
         self.logged_in = True
         return self._ok(logged_in=True, fixture=True)
 
     def stop(self):
         self.logged_in = False
+
+    def abort(self):
+        self._aborted = True
+        self.logged_in = False
+
+    def ensure_logged_in(self):
+        if self._aborted:
+            raise CaxaError("CAXA 调用已取消", stage="login", cancelled=True)
+        if not self.logged_in:
+            raise CaxaError("fixture bridge is not logged in", stage="login")
+
+    def ensure_plm_com_registration(self, *, timeout: float = 120.0) -> dict:
+        del timeout
+        if self._aborted:
+            raise CaxaError(
+                "CAXA 调用已取消",
+                stage="plm_com_registration",
+                cancelled=True,
+            )
+        return self._ok(registered=True, fixture=True)
 
     def _part_item(self, row: dict) -> dict:
         return {
@@ -129,13 +151,14 @@ class FixtureBridge:
             child = self.part_by_id[child_id]
             serial_no = int(link.get("serial_no", link.get("serial", index + 1)) or 0)
             link_id = int(link.get("link_id") or (index + 1))
+            raw_qty = link.get("quantity", 1)
             rows.append(
                 {
                     "child_id": child_id,
                     "child_identity": child.get("identity") or "",
                     "child_name": child.get("name") or "",
                     "reference": bool(link.get("reference")),
-                    "quantity": link.get("quantity", 1),
+                    "quantity": "" if raw_qty is None else str(raw_qty),
                     "serial": serial_no,
                     "serial_no": serial_no,
                     "link_id": link_id,
@@ -144,6 +167,23 @@ class FixtureBridge:
                 }
             )
         return rows
+
+    def _part_children_eap(self, part_id: int) -> list[dict]:
+        return [
+            {
+                key: row[key]
+                for key in (
+                    "child_id",
+                    "child_identity",
+                    "child_name",
+                    "reference",
+                    "quantity",
+                    "link_id",
+                    "link_class_id",
+                )
+            }
+            for row in self._part_children(part_id)
+        ]
 
     def _document_item(self, row: dict) -> dict:
         return {
@@ -177,9 +217,15 @@ class FixtureBridge:
         )
 
     def call(self, cmd: dict, timeout: float = 0, idempotent=True) -> dict:
+        name = str(cmd.get("cmd") or "")
+        if self._aborted:
+            raise CaxaError(
+                "CAXA 调用已取消",
+                stage=name or "fixture",
+                cancelled=True,
+            )
         if not self.logged_in:
             raise CaxaError("fixture bridge is not logged in", stage="login")
-        name = str(cmd.get("cmd") or "")
         if name in ("logout",):
             self.stop()
             return self._ok()
@@ -454,7 +500,7 @@ class FixtureBridge:
             part = self.part_by_id.get(part_id)
             if part is None:
                 raise CaxaError("part not found: %s" % part_id, stage="part_children")
-            children = self._part_children(part_id)
+            children = self._part_children_eap(part_id)
             return self._ok(
                 part_id=part_id,
                 identity=part.get("identity") or "",
@@ -464,11 +510,12 @@ class FixtureBridge:
         if name == "part_children_page":
             part_id = int(cmd["part_id"])
             start = max(0, int(cmd.get("start") or 0))
-            limit = max(1, int(cmd.get("limit") or 100))
+            raw_limit = cmd.get("limit")
+            limit = max(1, min(500, int(raw_limit))) if raw_limit is not None else 100
             part = self.part_by_id.get(part_id)
             if part is None:
                 raise CaxaError("part not found: %s" % part_id, stage="part_children_page")
-            children = self._part_children(part_id)
+            children = self._part_children_eap(part_id)
             page = children[start : start + limit]
             next_offset = start + len(page)
             return self._ok(
@@ -482,9 +529,10 @@ class FixtureBridge:
             )
         if name == "part_children_sql":
             part_id = int(cmd["part_id"])
-            part = self.part_by_id.get(part_id)
-            if part is None:
-                raise CaxaError("part not found: %s" % part_id, stage="part_children_sql")
+            if part_id <= 0:
+                raise CaxaError(
+                    "part_id must be positive", stage="part_children_sql"
+                )
             children = self._part_children(part_id)
             children.sort(key=lambda r: (int(r.get("serial_no", 0)), int(r.get("link_id", 0))))
             limit = cmd.get("limit")
@@ -508,7 +556,7 @@ class FixtureBridge:
                     "elapsed_ms": 0,
                     "has_more": has_more,
                 }
-                if has_more and page:
+                if page:
                     extra["next_serial"] = page[-1]["serial_no"]
                     extra["next_link_id"] = page[-1]["link_id"]
                 return self._ok(**extra)

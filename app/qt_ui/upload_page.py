@@ -1434,6 +1434,7 @@ class QtUploadPage(QWidget):
                 manual_override=True,
                 refresh=False,
             )
+        self._sync_relation_item_fields()
         if self.bundle is not None:
             self.bundle["relations"] = self.relations
         target_item["ok"] = bool(target_item.get("code"))
@@ -1760,7 +1761,7 @@ class QtUploadPage(QWidget):
         }
 
     def normalize_and_precheck(self) -> None:
-        if self._blocked_by_busy():
+        if self._blocked_by_busy() or self._blocked_by_update():
             return
         if not self.items:
             QMessageBox.information(self, "提示", "当前列表中没有图纸条目")
@@ -1776,7 +1777,7 @@ class QtUploadPage(QWidget):
         self.check_bundle()
 
     def check_bundle(self) -> None:
-        if self._blocked_by_busy():
+        if self._blocked_by_busy() or self._blocked_by_update():
             return
         if not self.bundle:
             QMessageBox.warning(self, "提示", "请先打开上传包或添加 PDF")
@@ -2531,7 +2532,7 @@ class QtUploadPage(QWidget):
     # ------------------------------------------------------------------
 
     def recover_pending(self) -> None:
-        if self._blocked_by_busy():
+        if self._blocked_by_busy() or self._blocked_by_update():
             return
         journal = None
         try:

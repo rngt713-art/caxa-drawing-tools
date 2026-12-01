@@ -135,6 +135,9 @@ class FixtureBridgeTests(unittest.TestCase):
             )
             self.assertEqual(child_page["children"][0]["child_id"], 101)
             self.assertFalse(child_page["has_more"])
+            self.assertIsInstance(child_page["children"][0]["quantity"], str)
+            self.assertNotIn("has_children", child_page["children"][0])
+            self.assertNotIn("serial_no", child_page["children"][0])
             child_sql = bridge.call(
                 {
                     "cmd": "part_children_sql",
@@ -142,7 +145,15 @@ class FixtureBridgeTests(unittest.TestCase):
                 }
             )
             self.assertEqual(child_sql["children"][0]["child_id"], 101)
+            self.assertIn("has_children", child_sql["children"][0])
+            self.assertIn("serial_no", child_sql["children"][0])
+            self.assertFalse(child_sql["children"][0]["has_children"])
             self.assertEqual(child_sql["source"], "fixture_readonly")
+            missing_sql = bridge.call(
+                {"cmd": "part_children_sql", "part_id": 999999}
+            )
+            self.assertEqual(missing_sql["children"], [])
+            self.assertEqual(missing_sql["count"], 0)
             documents = bridge.call(
                 {"cmd": "query_part_documents", "part_id": 100}
             )
@@ -163,6 +174,13 @@ class FixtureBridgeTests(unittest.TestCase):
                 }
             )
             self.assertEqual(workflows["items"][0]["template_id"], "1")
+            self.assertTrue(bridge.ensure_plm_com_registration()["registered"])
+            bridge.ensure_logged_in()
+            bridge.abort()
+            from caxa.bridge import CaxaError
+            with self.assertRaises(CaxaError) as caught:
+                bridge.call({"cmd": "query_parts", "keyword": "SYN"})
+            self.assertTrue(caught.exception.cancelled)
 
 
 if __name__ == "__main__":

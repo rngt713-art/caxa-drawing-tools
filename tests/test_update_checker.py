@@ -236,7 +236,7 @@ class UpdateCheckerTests(unittest.TestCase):
             )
         self.assertIsInstance(process, Process)
         self.assertEqual(calls[0][0], [os.path.abspath(path)])
-        self.assertEqual(calls[1], ("sleep", 1.2))
+        self.assertEqual(calls[1], ("sleep", 2.5))
 
     def test_launch_update_rejects_immediate_exit(self):
         class Process:
@@ -326,7 +326,7 @@ class UpdateCheckerTests(unittest.TestCase):
         self.assertEqual(events[0], ("wait", 456))
         self.assertEqual(events[1][0], "launch")
         self.assertEqual(events[1][1], [os.path.abspath(old)])
-        self.assertEqual(events[2], ("sleep", 1.2))
+        self.assertEqual(events[2], ("sleep", 2.5))
 
     def test_failed_final_restart_restores_old_exe(self):
         class FailedProcess:
@@ -379,7 +379,7 @@ class UpdateCheckerTests(unittest.TestCase):
                 )
             self.assertEqual(old.read_bytes(), b"new-version")
             self.assertEqual(backup.read_bytes(), b"old-version")
-            self.assertEqual(sleep_calls, [0.2, 0.2, 1.2])
+            self.assertEqual(sleep_calls, [0.2, 0.2, 2.5])
 
     def test_apply_update_stops_retrying_permanent_windows_replace_error(self):
         error = PermissionError("access denied")
@@ -465,6 +465,36 @@ class UpdateCheckerTests(unittest.TestCase):
                     )
             self.assertEqual(old.read_bytes(), b"old-version")
             self.assertEqual(sleep_calls, [0.2])
+
+    def test_from_state_rejects_non_https_and_invalid_sha256(self):
+        base_state = {
+            "latest_version": "1.5.0",
+            "tag_name": "v1.5.0",
+            "asset_name": "图纸上传助手.exe",
+            "download_url": "https://example.test/app.exe",
+            "sha256": "a" * 64,
+        }
+        self.assertIsNotNone(
+            update_checker.UpdateInfo.from_state("1.4.0", base_state)
+        )
+        bad_url_state = dict(base_state, download_url="http://example.test/app.exe")
+        self.assertIsNone(
+            update_checker.UpdateInfo.from_state("1.4.0", bad_url_state)
+        )
+        bad_hash_state = dict(base_state, sha256="not-a-sha256")
+        self.assertIsNone(
+            update_checker.UpdateInfo.from_state("1.4.0", bad_hash_state)
+        )
+
+    def test_https_only_redirect_handler_rejects_http_downgrade(self):
+        import urllib.request
+
+        handler = update_checker._HttpsOnlyRedirectHandler()
+        req = urllib.request.Request("https://github.com/release/asset.exe")
+        with self.assertRaises(update_checker.UpdateError):
+            handler.redirect_request(
+                req, None, 302, "Found", {}, "http://evil.test/asset.exe"
+            )
 
 
 if __name__ == "__main__":

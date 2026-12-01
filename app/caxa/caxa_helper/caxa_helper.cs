@@ -78,6 +78,7 @@ class CaxaHelper
         public object Result;
         public System.Collections.IEnumerator Enumerator;
         public object Pending;
+        public List<Dictionary<string, object>> Rows;
         public int NextOffset;
         public int TotalCount;
         public string ParentIdentity;
@@ -94,6 +95,7 @@ class CaxaHelper
         }
         cursor.Enumerator = null;
         cursor.Pending = null;
+        cursor.Rows = null;
         cursor.Result = null;
         cursor.Query = null;
     }
@@ -940,7 +942,13 @@ class CaxaHelper
     static Dictionary<string, object> CmdProductsInFolder(Dictionary<string, object> a)
     {
         if (_svc == null || !_svc.HasLogin) return Err("not logged in");
-        string requestedPath = Convert.ToString(a["folder_path"]).Trim();
+        string requestedPath = (a.ContainsKey("folder_path") && a["folder_path"] != null)
+            ? Convert.ToString(a["folder_path"]).Trim()
+            : "";
+        if (string.IsNullOrEmpty(requestedPath))
+        {
+            return Err("folder_path is required");
+        }
         string matchedPath = null;
         IEAPProductFolderEntity folder = FindProductFolderRecursive(
             requestedPath, out matchedPath);
@@ -2443,8 +2451,9 @@ class CaxaHelper
             "b.OBJ_ID AS CHILD_ID,b.IdentityNo AS CHILD_IDENTITY," +
             "b.name AS CHILD_NAME," +
             "CASE WHEN EXISTS (SELECT 1 FROM T_PartPartLink c WITH (NOLOCK) " +
+            "INNER JOIN T_Part d WITH (NOLOCK) ON c.ROLEB_ID=d.OBJ_ID AND c.ROLEB_CLASS_ID=d.CLASS_ID " +
             "WHERE c.ROLEA_ID=b.OBJ_ID AND c.ROLEA_CLASS_ID=1019 " +
-            "AND c.Recycle_ID=0 AND c.Qualification_ID=0) THEN 1 ELSE 0 END AS HAS_CHILDREN " +
+            "AND c.Recycle_ID=0 AND c.Qualification_ID=0 AND d.Recycle_ID=0) THEN 1 ELSE 0 END AS HAS_CHILDREN " +
             "FROM T_PartPartLink a WITH (NOLOCK) INNER JOIN T_Part b WITH (NOLOCK) " +
             "ON a.ROLEB_ID=b.OBJ_ID AND a.ROLEB_CLASS_ID=b.CLASS_ID " +
             "WHERE a.ROLEA_ID=" + partId + " AND a.ROLEA_CLASS_ID=1019 " +
@@ -2543,10 +2552,13 @@ class CaxaHelper
             return null;
         try
         {
-            if (link.RoleAObject != null && link.RoleAObject.ObjectId != partId)
+            if (link.RoleAObject == null || link.RoleAObject.ObjectId != partId)
                 return null;
         }
-        catch { }
+        catch
+        {
+            return null;
+        }
         var child = link.RoleBObject;
         bool reference = false;
         string quantityText = "";
@@ -2577,8 +2589,10 @@ class CaxaHelper
     {
         if (_svc == null || !_svc.HasLogin) return Err("not logged in");
         int partId = Convert.ToInt32(a["part_id"]);
-        int start = a.ContainsKey("start") ? Math.Max(0, Convert.ToInt32(a["start"])) : 0;
-        int limit = a.ContainsKey("limit")
+        int start = (a.ContainsKey("start") && a["start"] != null)
+            ? Math.Max(0, Convert.ToInt32(a["start"]))
+            : 0;
+        int limit = (a.ContainsKey("limit") && a["limit"] != null)
             ? Math.Max(1, Math.Min(500, Convert.ToInt32(a["limit"])))
             : 100;
         var engine = CAXA.A5.EAP.CommonLibrary.EAPLibEngine.Instance;
@@ -2592,8 +2606,7 @@ class CaxaHelper
             PartChildrenCursor cursor = null;
             bool hasCursor = _partChildrenCursors.TryGetValue(
                 partId, out cursor);
-            bool reset = start == 0 || !hasCursor ||
-                cursor.NextOffset != start;
+            bool reset = start == 0 || !hasCursor || cursor.Rows == null;
             string parentIdentity = hasCursor ? (cursor.ParentIdentity ?? "") : "";
             if (reset)
             {
@@ -2636,20 +2649,37 @@ class CaxaHelper
                     : null;
                 if (values == null)
                     return Err("part children result unavailable");
-                EvictOldestCursorIfNeeded(4);
+                var filteredRows = new List<Dictionary<string, object>>();
+                var enumerator = values.GetEnumerator();
+                try
+                {
+                    while (enumerator.MoveNext())
+                    {
+                        var row = BuildPartChildRow(partId, enumerator.Current);
+                        if (row != null) filteredRows.Add(row);
+                    }
+                }
+                finally
+                {
+                    var disp = enumerator as IDisposable;
+                    if (disp != null)
+                    {
+                        try { disp.Dispose(); } catch { }
+                    }
+                }
+                filteredRows.Sort((left, right) =>
+                    Convert.ToInt32(left["link_id"]).CompareTo(
+                        Convert.ToInt32(right["link_id"])));
+                EvictOldestCursorIfNeeded(32);
                 cursor = new PartChildrenCursor
                 {
-                    Query = query,
-                    Result = result,
-                    Enumerator = values.GetEnumerator(),
+                    Rows = filteredRows,
                     NextOffset = 0,
-                    TotalCount = result.Count,
+                    TotalCount = filteredRows.Count,
                     ParentIdentity = parentIdentity,
                     LastUsedTicks = Stopwatch.GetTimestamp()
                 };
                 _partChildrenCursors[partId] = cursor;
-                while (cursor.NextOffset < start && cursor.Enumerator.MoveNext())
-                    cursor.NextOffset++;
             }
             else
             {
@@ -2657,25 +2687,15 @@ class CaxaHelper
                 cursor.LastUsedTicks = Stopwatch.GetTimestamp();
             }
 
-            var rows = new List<object>();
-            while (rows.Count < limit)
-            {
-                object raw = cursor.Pending;
-                cursor.Pending = null;
-                if (raw == null)
-                {
-                    if (!cursor.Enumerator.MoveNext()) break;
-                    raw = cursor.Enumerator.Current;
-                }
-                cursor.NextOffset++;
-                var row = BuildPartChildRow(partId, raw);
-                if (row != null) rows.Add(row);
-            }
-            if (cursor.Pending == null && cursor.Enumerator.MoveNext())
-                cursor.Pending = cursor.Enumerator.Current;
-            bool hasMore = cursor.Pending != null;
-            int finalOffset = cursor.NextOffset;
+            int clampedStart = Math.Min(start, cursor.Rows.Count);
+            int take = Math.Min(limit, cursor.Rows.Count - clampedStart);
+            var rows = new List<object>(take);
+            for (int i = 0; i < take; i++)
+                rows.Add(cursor.Rows[clampedStart + i]);
+            int finalOffset = clampedStart + rows.Count;
+            cursor.NextOffset = finalOffset;
             int totalCount = cursor.TotalCount;
+            bool hasMore = finalOffset < totalCount;
             if (!hasMore)
                 RemovePartChildrenCursor(partId);
             totalTimer.Stop();
@@ -2684,7 +2704,7 @@ class CaxaHelper
                 { "part_id", partId },
                 { "identity", parentIdentity },
                 { "children", rows },
-                { "start", start },
+                { "start", clampedStart },
                 { "next_offset", finalOffset },
                 { "has_more", hasMore },
                 { "total_count", totalCount },
@@ -2829,7 +2849,7 @@ class CaxaHelper
         string keyword = SanitizeSqlKeyword(
             a.ContainsKey("keyword") ? Convert.ToString(a["keyword"]) : "");
         if (keyword.Length == 0) return Err("keyword is required");
-        int limit = a.ContainsKey("limit")
+        int limit = (a.ContainsKey("limit") && a["limit"] != null)
             ? Math.Max(1, Math.Min(500, Convert.ToInt32(a["limit"])))
             : 100;
         string mode = a.ContainsKey("mode") && a["mode"] != null

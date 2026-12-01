@@ -19,13 +19,13 @@ HAS_PYPDFIUM2 = importlib.util.find_spec("pypdfium2") is not None
 
 if HAS_PYSIDE6:
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    import shiboken6
     from PySide6.QtCore import Qt
-    from PySide6.QtWidgets import QApplication, QMessageBox, QTreeWidgetItem
+    from PySide6.QtWidgets import QApplication, QDialog, QMessageBox, QTreeWidgetItem, QWidget
 
     import qt_main
     from caxa.bridge import CaxaError
     from caxa.fixture_bridge import FixtureBridge
-    from qt_ui.query_dialogs import PartSearchChoiceDialog, QtExportDrawingsDialog
     from qt_ui.query_dialogs import PartSearchChoiceDialog, QtExportDrawingsDialog
     from qt_ui.query_page import QtQueryPage
     from qt_ui.query_preview import QtPdfPreviewWidget
@@ -33,6 +33,7 @@ if HAS_PYSIDE6:
     from qt_ui.upload_dialogs import EditItemDialog
     from qt_ui.upload_page import QtUploadPage
     from qt_ui.upload_tree import COL_PARENT
+    from qt_ui.workers import WorkerHandle, run_in_daemon
     from query_service import CaxaQueryService
 
 
@@ -1030,6 +1031,361 @@ class QtFrontendTests(unittest.TestCase):
                     dlg.deleteLater()
             finally:
                 svc.close()
+
+    def test_worker_handle_and_main_window_close_guards(self):
+        import threading
+        import time
+
+        # 1. WorkerHandle must survive parent destruction without RuntimeError or leaking _active_workers
+        parent = QWidget()
+        gate = threading.Event()
+        thread_errors = []
+        orig_hook = threading.excepthook
+        threading.excepthook = lambda args: thread_errors.append(args.exc_value)
+        try:
+            def slow(emit_progress):
+                gate.wait(2.0)
+                emit_progress("after-delete")
+                return "ok"
+
+            handle = run_in_daemon(
+                slow,
+                on_result=lambda _v: None,
+                on_progress=lambda _p: None,
+                pass_progress=True,
+                parent=parent,
+                name="qt-test-worker-del",
+            )
+            shiboken6.delete(parent)
+            self.assertFalse(shiboken6.isValid(handle))
+            gate.set()
+            deadline = time.monotonic() + 2.0
+            while handle in WorkerHandle._active_workers and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertNotIn(handle, WorkerHandle._active_workers)
+            self.assertEqual(thread_errors, [])
+        finally:
+            threading.excepthook = orig_hook
+
+        # 2. MainWindow.closeEvent marks _closed=True so late diagnostics callbacks are ignored
+        with _support.temp_dir("qt_diag_close_") as root:
+            diag_zip = Path(root) / "diag_closed.zip"
+            diag_gate = threading.Event()
+            win = qt_main.MainWindow()
+            try:
+                def slow_diag(*_args, **_kwargs):
+                    diag_gate.wait(2.0)
+                    return {
+                        "zip_path": str(diag_zip),
+                        "included": ["environment.json"],
+                        "skipped": [],
+                        "total_bytes": 128,
+                    }
+
+                with patch("diagnostics.export_diagnostic_bundle", side_effect=slow_diag):
+                    with patch.object(QMessageBox, "exec") as msg_exec:
+                        win.export_diagnostics(str(diag_zip))
+                        self.assertTrue(win._diag_exporting)
+                        win.close()
+                        self.assertTrue(win._closed)
+                        shiboken6.delete(win.diagnostics_button)
+                        diag_gate.set()
+                        _pump_events(self.app)
+                        time.sleep(0.05)
+                        _pump_events(self.app)
+                        msg_exec.assert_not_called()
+            finally:
+                if shiboken6.isValid(win):
+                    win.deleteLater()
+
+    def test_query_page_nav_request_cache_race_and_settings_error_reset(self):
+        import threading
+
+        with _support.temp_dir("qt_nav_race_") as root:
+            snap = _create_mini_snapshot(root)
+            gate = threading.Event()
+
+            class SlowChildBridge(FixtureBridge):
+                def call(self, cmd: dict, timeout: float = 0, idempotent=True) -> dict:
+                    if cmd.get("cmd") == "query_part_navigation" and str(cmd.get("identity")) == "01.QT.CHILD":
+                        gate.wait(3.0)
+                    return super().call(cmd, timeout=timeout, idempotent=idempotent)
+
+            def make_service():
+                return CaxaQueryService(
+                    bridge_factory=lambda: SlowChildBridge(snap),
+                    cache_root=os.path.join(root, "cache"),
+                )
+
+            with patch.dict(
+                os.environ,
+                {
+                    "CAXA_FIXTURE_ROOT": snap,
+                    "LOCALAPPDATA": os.path.join(root, "local"),
+                },
+            ):
+                page = QtQueryPage(service_factory=make_service)
+            try:
+                # Populate _nav_cache with 01.QT.ROOT first
+                self.assertTrue(page.search("01.QT.ROOT"))
+                ok_root = _wait_until(
+                    self.app,
+                    lambda: (
+                        not page._query_busy
+                        and page._navigation is not None
+                        and page._navigation["part"]["identity"] == "01.QT.ROOT"
+                    ),
+                    timeout=5.0,
+                )
+                self.assertTrue(ok_root)
+
+                # Start uncached nav request for 01.QT.CHILD
+                page._activate_part_identity(101, "01.QT.CHILD")
+                self.assertTrue(page._lower_busy)
+
+                # Before 01.QT.CHILD finishes, activate cached 01.QT.ROOT
+                page._activate_part_identity(100, "01.QT.ROOT")
+                self.assertFalse(page._lower_busy)
+                self.assertEqual(page._navigation["part"]["identity"], "01.QT.ROOT")
+
+                # Release slow 01.QT.CHILD worker -> stale response must NOT overwrite 01.QT.ROOT
+                gate.set()
+                _pump_events(self.app)
+                import time
+                time.sleep(0.08)
+                _pump_events(self.app)
+                self.assertEqual(page._navigation["part"]["identity"], "01.QT.ROOT")
+            finally:
+                page.shutdown()
+                page.deleteLater()
+
+        # Verify QueryServiceError in _activate_part_identity cleanly resets _lower_busy
+        with _support.temp_dir("qt_nav_err_") as root:
+            snap = _create_mini_snapshot(root)
+            with patch.dict(os.environ, {"CAXA_FIXTURE_ROOT": snap, "LOCALAPPDATA": root}):
+                page = QtQueryPage()
+            try:
+                from query_service import QueryServiceError
+
+                page._set_lower_busy(True)
+                with patch.object(page, "_settings", side_effect=QueryServiceError("missing settings")):
+                    page._activate_part_identity(999, "01.UNCACHED")
+                self.assertFalse(page._lower_busy)
+                self.assertEqual(page.status_label.text(), "missing settings")
+            finally:
+                page.shutdown()
+                page.deleteLater()
+
+    def test_design_tree_paging_error_restores_load_more_and_partial_cache_keeps_sentinel(self):
+        with _support.temp_dir("qt_paging_err_") as root:
+            snap = os.path.join(root, "snap")
+            os.makedirs(os.path.join(snap, "templates"), exist_ok=True)
+            parts = [{"object_id": 100, "identity": "01.P.ROOT", "name": "总装100"}]
+            links = []
+            for i in range(95):
+                pid = 3000 + i
+                parts.append({"object_id": pid, "identity": f"01.C.{i:04d}", "name": f"子件{i:04d}"})
+                links.append({"link_id": 1 + i, "parent_id": 100, "child_id": pid, "reference": False, "serial_no": 1 + i})
+            files = {
+                "product-folders.jsonl": [{"object_id": 1, "name": "通用件", "path": "通用件"}],
+                "products.jsonl": [{"object_id": 10, "identity": "01", "name": "通用件产品", "folder_paths": ["通用件"]}],
+                "product-part-links.jsonl": [{"link_id": 1, "product_id": 10, "part_id": 100}],
+                "parts.jsonl": parts,
+                "part-part-links.jsonl": links,
+                "documents.jsonl": [],
+                "drawing-history.jsonl": [],
+                "workflows.jsonl": [],
+            }
+            for name, rows in files.items():
+                with open(os.path.join(snap, name), "w", encoding="utf-8") as fh:
+                    for row in rows:
+                        fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+            with open(os.path.join(snap, "manifest.json"), "w", encoding="utf-8") as fh:
+                json.dump({"schema_version": 1}, fh)
+
+            fail_second_click = {"flag": False}
+
+            class PagingFailBridge(FixtureBridge):
+                def call(self, cmd: dict, timeout: float = 0, idempotent=True) -> dict:
+                    if cmd.get("cmd") == "part_children_sql":
+                        raise CaxaError("sql unavailable", stage="part_children_sql")
+                    if (
+                        cmd.get("cmd") == "part_children_page"
+                        and fail_second_click["flag"]
+                        and int(cmd.get("start") or 0) >= 80
+                    ):
+                        raise CaxaError("transient network error", stage="part_children_page")
+                    return super().call(cmd, timeout=timeout, idempotent=idempotent)
+
+            def make_service():
+                return CaxaQueryService(
+                    bridge_factory=lambda: PagingFailBridge(snap),
+                    cache_root=os.path.join(root, "query-cache"),
+                )
+
+            with patch.dict(
+                os.environ,
+                {"CAXA_FIXTURE_ROOT": snap, "LOCALAPPDATA": os.path.join(root, "local")},
+            ):
+                page = QtQueryPage(service_factory=make_service)
+            try:
+                page.on_tab_selected()
+                synced = _wait_until(
+                    self.app,
+                    lambda: (
+                        not page._design_syncing
+                        and page.design_tree.topLevelItemCount() > 0
+                        and page.design_tree.topLevelItem(0).childCount() > 0
+                    ),
+                    timeout=8.0,
+                )
+                self.assertTrue(synced)
+                folder_item = page.design_tree.topLevelItem(0).child(0)
+                folder_item.setExpanded(True)
+                self.assertTrue(_wait_until(self.app, lambda: folder_item.childCount() == 1 and not page._design_loading, timeout=5.0))
+                prod_item = folder_item.child(0)
+                prod_item.setExpanded(True)
+                self.assertTrue(_wait_until(self.app, lambda: prod_item.childCount() == 1 and not page._design_loading, timeout=5.0))
+                root_part = prod_item.child(0)
+                root_part.setExpanded(True)
+                self.assertTrue(_wait_until(self.app, lambda: not page._design_loading and root_part.childCount() == 81, timeout=8.0))
+
+                # Click load_more while page>=80 fails -> sentinel must be restored
+                fail_second_click["flag"] = True
+                sentinel = root_part.child(root_part.childCount() - 1)
+                page._on_design_tree_clicked(sentinel, 0)
+                self.assertTrue(_wait_until(self.app, lambda: not page._design_loading, timeout=5.0))
+                self.assertEqual(root_part.childCount(), 81)
+                restored_sentinel = root_part.child(root_part.childCount() - 1)
+                self.assertTrue((restored_sentinel.data(0, Qt.ItemDataRole.UserRole) or {}).get("load_more"))
+
+                # Partial cache restore via _load_design_cached_children(..., allow_partial=True) keeps load_more
+                self.assertTrue(page._load_design_cached_children(root_part, allow_partial=True))
+                self.assertEqual(root_part.childCount(), 81)
+                self.assertTrue((root_part.child(root_part.childCount() - 1).data(0, Qt.ItemDataRole.UserRole) or {}).get("load_more"))
+
+                # Retry after network recovers -> finishes all 95 items
+                fail_second_click["flag"] = False
+                page._on_design_tree_clicked(root_part.child(root_part.childCount() - 1), 0)
+                self.assertTrue(_wait_until(self.app, lambda: not page._design_loading and root_part.childCount() == 95, timeout=8.0))
+            finally:
+                page.shutdown()
+                page.deleteLater()
+
+    def test_reuse_check_persists_true_and_sync_closed_guard(self):
+        import threading
+        import time
+
+        saved_cfgs = []
+        with patch("config.load", return_value={"query_reuse_upload_config": False}), patch(
+            "config.save", side_effect=lambda cfg: saved_cfgs.append(dict(cfg))
+        ):
+            with patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("CAXA_FIXTURE_ROOT", None)
+                page = QtQueryPage()
+            try:
+                self.assertFalse(page.reuse_check.isChecked())
+                page.reuse_check.setChecked(True)
+                self.assertTrue(saved_cfgs)
+                self.assertTrue(saved_cfgs[-1]["query_reuse_upload_config"])
+            finally:
+                page.shutdown()
+                page.deleteLater()
+
+        # Verify _sync_design_tree late completion after shutdown + button deletion does not crash
+        with _support.temp_dir("qt_sync_close_") as root:
+            snap = _create_mini_snapshot(root)
+            gate = threading.Event()
+
+            class SlowSyncBridge(FixtureBridge):
+                def call(self, cmd: dict, timeout: float = 0, idempotent=True) -> dict:
+                    if cmd.get("cmd") == "product_folder_index":
+                        gate.wait(2.0)
+                    return super().call(cmd, timeout=timeout, idempotent=idempotent)
+
+            def make_service():
+                return CaxaQueryService(
+                    bridge_factory=lambda: SlowSyncBridge(snap),
+                    cache_root=os.path.join(root, "cache"),
+                )
+
+            with patch.dict(
+                os.environ,
+                {"CAXA_FIXTURE_ROOT": snap, "LOCALAPPDATA": os.path.join(root, "local")},
+            ):
+                page = QtQueryPage(service_factory=make_service)
+            try:
+                page.on_tab_selected()
+                self.assertTrue(page._design_syncing)
+                page.shutdown()
+                shiboken6.delete(page.design_refresh_button)
+                gate.set()
+                _pump_events(self.app)
+                time.sleep(0.05)
+                _pump_events(self.app)
+                self.assertTrue(page._design_syncing)
+            finally:
+                if shiboken6.isValid(page):
+                    page.deleteLater()
+
+    def test_upload_edit_item_syncs_multi_relation_and_blocks_during_update(self):
+        page = QtUploadPage()
+        try:
+            item = {
+                "code": "04.001",
+                "name": "组件",
+                "kind": "component",
+                "machine": "",
+                "borrow": False,
+                "borrow_to": "",
+                "parent_code": "01.A",
+                "status": "待上传",
+                "upload_sel": True,
+            }
+            page.items = [item]
+            page.relations = [
+                {"parent_code": "01.A", "child_code": "04.001", "link_type": "own", "source": "manual"},
+                {"parent_code": "03.B", "child_code": "04.001", "link_type": "borrow", "source": "manual"},
+            ]
+            with patch.object(EditItemDialog, "exec", return_value=QDialog.DialogCode.Accepted), patch.object(
+                EditItemDialog,
+                "result_data",
+                return_value={
+                    "changed": True,
+                    "old_code": "04.001",
+                    "old_parent": "01.A",
+                    "old_link_type": "own",
+                    "code": "04.001",
+                    "name": "组件",
+                    "machine": "",
+                    "kind": "component",
+                    "series_product_name": "",
+                    "series_product_folder": "",
+                    "link_type": "",
+                    "parent_code": "",
+                    "manual_machine_override": None,
+                },
+            ):
+                page._edit_item(item)
+            self.assertTrue(item["borrow"])
+            self.assertEqual(item["borrow_to"], "03.B")
+            self.assertEqual(item["parent_code"], "")
+
+            # normalize_and_precheck / check_bundle / recover_pending respect _update_busy
+            page._update_busy = True
+            with patch.object(page, "normalize_filenames") as norm_mock:
+                page.normalize_and_precheck()
+                norm_mock.assert_not_called()
+            with patch("qt_ui.upload_page.preview_bundle") as prev_mock:
+                page.bundle = {"items": page.items, "relations": page.relations}
+                page.check_bundle()
+                prev_mock.assert_not_called()
+            with patch("journal.TaskJournal") as j_mock:
+                page.recover_pending()
+                j_mock.assert_not_called()
+        finally:
+            page.shutdown()
+            page.deleteLater()
 
 
 if __name__ == "__main__":

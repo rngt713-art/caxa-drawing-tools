@@ -72,12 +72,19 @@ def _backup_sqlite(src: Path, dst: Path) -> None:
     src_conn = None
     dst_conn = None
     try:
+        dst_conn = sqlite3.connect(str(dst), timeout=5.0)
         try:
             src_conn = sqlite3.connect(src_uri, uri=True, timeout=5.0)
+            src_conn.backup(dst_conn)
         except sqlite3.Error:
+            if src_conn is not None:
+                try:
+                    src_conn.close()
+                except Exception:
+                    pass
+                src_conn = None
             src_conn = sqlite3.connect(str(src), timeout=5.0)
-        dst_conn = sqlite3.connect(str(dst), timeout=5.0)
-        src_conn.backup(dst_conn)
+            src_conn.backup(dst_conn)
         dst_conn.commit()
     finally:
         if dst_conn is not None:
@@ -399,10 +406,28 @@ def export_diagnostic_bundle(
 
                 ui_log_text = str(ui_upload_log or "").strip()
                 if ui_log_text:
+                    ui_log_bytes = (ui_log_text + "\n").encode("utf-8")
+                    if len(ui_log_bytes) > _MAX_LOG_BYTES:
+                        orig_len = len(ui_log_bytes)
+                        tail = ui_log_bytes[-_MAX_LOG_BYTES:].decode(
+                            "utf-8", errors="ignore"
+                        ).encode("utf-8")
+                        prefix = (
+                            "[truncated to last %d bytes of %d bytes]\n"
+                            % (_MAX_LOG_BYTES, orig_len)
+                        ).encode("utf-8")
+                        ui_log_bytes = prefix + tail
+                        skipped.append(
+                            {
+                                "item": "logs/ui_upload_log.txt",
+                                "reason": "truncated to last %d bytes"
+                                % _MAX_LOG_BYTES,
+                            }
+                        )
                     add_bytes(
                         archive,
                         "logs/ui_upload_log.txt",
-                        (ui_log_text + "\n").encode("utf-8"),
+                        ui_log_bytes,
                     )
 
                 if tree_dir.is_dir():
@@ -410,6 +435,9 @@ def export_diagnostic_bundle(
                         arcname = "design_tree/%s" % db_path.name
                         try:
                             db_size = db_path.stat().st_size
+                            wal_path = db_path.with_name(db_path.name + "-wal")
+                            if wal_path.is_file():
+                                db_size += wal_path.stat().st_size
                             if db_size > _MAX_DESIGN_TREE_DB_BYTES:
                                 skipped.append(
                                     {

@@ -52,6 +52,17 @@ function Assert-File([string]$Path, [string]$What) {
     if (-not (Test-Path $Path)) { throw "缺少$What：$Path" }
 }
 
+$VersionPyPath = Join-Path $AppDir "version.py"
+Assert-File $VersionPyPath "应用版本文件"
+$VersionPyRaw = Get-Content $VersionPyPath -Raw
+if ($VersionPyRaw -notmatch '__version__\s*=\s*["'']([^"'']+)["'']') {
+    throw "无法从 $VersionPyPath 解析 __version__"
+}
+$AppVersion = $Matches[1].Trim()
+if ($AppVersion -ne $Version) {
+    throw "VERSION ($Version) 与 app/version.py ($AppVersion) 不一致"
+}
+
 Write-Host "== 构建环境 =="
 Write-Host "工作区：$Root"
 $python = (Get-Command python -ErrorAction SilentlyContinue)
@@ -103,9 +114,6 @@ function Invoke-PyInstaller(
     [string[]]$ExtraArguments = @()
 ) {
     $target = Join-Path $OutRoot ("{0}.exe" -f $Name)
-    if ((Test-Path $target) -and -not $Force) {
-        throw "输出文件已存在：$target（加 -Force 覆盖，避免误覆盖已验收产物）"
-    }
     $arguments = @(
         "-m", "PyInstaller",
         "--noconfirm", "--clean", "--windowed", "--onefile",
@@ -119,6 +127,9 @@ function Invoke-PyInstaller(
     $arguments += $Entry
     Write-Host ("PyInstaller：{0} -> {1}" -f $Entry, $target)
     if ($PlanOnly) { return }
+    if ((Test-Path $target) -and -not $Force) {
+        throw "输出文件已存在：$target（加 -Force 覆盖，避免误覆盖已验收产物）"
+    }
     & python @arguments
     if ($LASTEXITCODE -ne 0) { throw "PyInstaller 失败（退出码 $LASTEXITCODE）：$Entry" }
     if (-not (Test-Path $target)) { throw "未生成输出：$target" }
@@ -191,6 +202,14 @@ if ($QtPreview) {
         "--exclude-module", "_tkinter",
         "--exclude-module", "tkinterdnd2"
     )
+    $qtMetaDists = & python -c "import importlib.metadata as m; names = {dist.metadata['Name'].lower().replace('_', '-') for dist in m.distributions() if dist.metadata.get('Name')}; print('\n'.join(d for d in ('PySide6', 'PySide6-Essentials') if d.lower() in names))" 2>$null
+    foreach ($distName in ($qtMetaDists -split "`r?`n")) {
+        $trimmed = $distName.Trim()
+        if ($trimmed) {
+            $qtExtra += "--copy-metadata"
+            $qtExtra += $trimmed
+        }
+    }
     if (Test-Path $helperExe) {
         $qtExtra += "--add-binary"
         $qtExtra += "$helperExe;caxa/caxa_helper"

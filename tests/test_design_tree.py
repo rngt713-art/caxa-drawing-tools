@@ -331,6 +331,41 @@ class DesignTreeCacheTests(unittest.TestCase):
             ["pt_0", "pt_1", "pt_2"],
         )
 
+    def test_sort_filters_none_and_root_products_and_dedup_children_count(self):
+        sorted_rows = design_tree.sort_design_rows(
+            [None, {"node_id": "p1", "kind": "product", "identity": "P1", "name": "P1"}],
+            "ascii_asc",
+        )
+        self.assertEqual([r["node_id"] for r in sorted_rows], ["p1"])
+
+        with _support.temp_dir("design_tree_root_prod_") as root:
+            cache = design_tree.DesignTreeCache(
+                os.path.join(root, "tree.sqlite3"),
+                account_key="offline",
+            )
+            cache.replace_skeleton([], [], preserve_products=False)
+            cache.replace_folder_products(
+                design_tree.ROOT_NODE_ID,
+                [{"object_id": 77, "identity": "P77", "name": "RootProd"}],
+            )
+            self.assertIsNotNone(cache.node(design_tree.product_node_id(77, "")))
+
+            prod_node = design_tree.product_node_id(77, "")
+            cache.replace_product_roots(
+                [prod_node],
+                [{"object_id": 700, "identity": "01.700", "name": "RootPart"}],
+            )
+            part_node = design_tree.part_node_id(prod_node, 700)
+            cache.replace_part_children(
+                part_node,
+                [
+                    {"child_id": 701, "child_identity": "01.701", "child_name": "Sub"},
+                    {"child_id": 701, "child_identity": "01.701", "child_name": "SubDup"},
+                ],
+                complete=True,
+            )
+            self.assertEqual(cache.node(part_node)["children_total"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()
