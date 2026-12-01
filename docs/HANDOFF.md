@@ -22,9 +22,9 @@
 ## 当前 Qt6 预览分支（2026-12-01）
 
 - 分支：`feat/qt6-frontend`
-- 最新功能提交：`f2a77a5 fix(query): support name search and cancellation`
-- 本地与 `origin/feat/qt6-frontend` 的功能提交均指向 `f2a77a5`；本轮文档维护
-  改动在功能提交之后完成，是否提交由后续交接决定。
+- 最新已推送提交：
+  `52dbc1a fix(upload): validate parents and process document suffixes`
+- 本地与 `origin/feat/qt6-frontend` 均指向 `52dbc1a`。
 - 状态：功能完成，待业务现场小批验收；尚未提升版本或发布正式 Release。
 - `VERSION` 与 `app/version.py` 仍为 `1.3.3`。本地验收包以
   `outputs/release-v1.4.0-qt6-preview.4/` 标识，不能视为正式 `v1.4.0`。
