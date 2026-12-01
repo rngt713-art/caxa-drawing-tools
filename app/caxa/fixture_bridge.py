@@ -413,6 +413,17 @@ class FixtureBridge:
                 has_more=next_offset < len(children),
                 total_count=len(children),
             )
+        if name == "part_children_sql":
+            part_id = int(cmd["part_id"])
+            part = self.part_by_id[part_id]
+            children = self._part_children(part_id)
+            return self._ok(
+                part_id=part_id,
+                identity=part.get("identity") or "",
+                children=children,
+                count=len(children),
+                source="fixture_readonly",
+            )
         if name == "related_objects":
             object_id = int(cmd["object_id"])
             role = str(cmd.get("role_name") or "")

@@ -240,9 +240,19 @@ EAP SDK 中对应的只读能力：
   第一页约 `3.8s`，后续每页约 `0.32s`，总计约 `7.3s`。Qt 树在第一页返回后
   立即显示，并持续追加后续页。
 
-原生客户端更快是因为它在一条 SQL 中直接 JOIN 出 Link 和子 Part 身份/名称；
-EAP 稳定接口仍需逐链接解析 RoleB 端对象，这是当前第一页约 3-4 秒的主要差异。
-生产工具继续使用 EAP SDK，不复制客户端 1433 直连和数据库凭据。
+原生客户端更快是因为它在一条 SQL 中直接 JOIN 出 Link 和子 Part 身份/名称。
+2026-12-01 已确认可复用 CAXA 自己的数据库管理器：
+
+- `CxDalDatabaseMgr.config_path` 指向 CAXA
+  `template\CommData`；`create_database()` 由 CAXA DLL 内部读取并解密
+  `DBCfg.xml`。
+- helper 不读取、记录或保存数据库密码。
+- 查询页只允许固定的只读 `SELECT`，当前仅用于
+  `T_PartPartLink + T_Part` 的 Part 直接子项查询，参数只有已校验的正整数
+  `part_id`。
+- `01.10` 的 481 个直接子项通过该只读 JOIN 返回约 `0.03s`。
+- 只允许查询页使用该路径；上传、关系删除/解除、建对象和流程写入继续严格走
+  EAP SDK。
 
 生产实现不得依赖客户端 SQL Server 直连，也不得保存数据库账号。Qt 预览版使用
 上述 EAP 命令按节点后台加载，并持久化到本机只读设计树缓存。

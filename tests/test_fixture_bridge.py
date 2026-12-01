@@ -135,6 +135,14 @@ class FixtureBridgeTests(unittest.TestCase):
             )
             self.assertEqual(child_page["children"][0]["child_id"], 101)
             self.assertFalse(child_page["has_more"])
+            child_sql = bridge.call(
+                {
+                    "cmd": "part_children_sql",
+                    "part_id": 100,
+                }
+            )
+            self.assertEqual(child_sql["children"][0]["child_id"], 101)
+            self.assertEqual(child_sql["source"], "fixture_readonly")
             documents = bridge.call(
                 {"cmd": "query_part_documents", "part_id": 100}
             )

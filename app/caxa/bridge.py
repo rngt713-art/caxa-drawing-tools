@@ -48,6 +48,7 @@ READ_COMMANDS = frozenset(
         "part_drawings",
         "part_children",
         "part_children_page",
+        "part_children_sql",
         "part_info",
         "product_folder_index",
         "product_folder_paths",

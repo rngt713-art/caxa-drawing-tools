@@ -1059,7 +1059,7 @@ class QtQueryPage(QWidget):
             self.design_status_label.setText(str(exc))
             return
         if kind == "part":
-            self._load_design_part_children_pages(
+            self._load_design_part_children_sql(
                 item,
                 row,
                 settings,
@@ -1128,6 +1128,67 @@ class QtQueryPage(QWidget):
             on_error=_error,
             parent=self,
             name="caxa-qt-design-tree-children",
+        )
+
+    def _load_design_part_children_sql(
+        self,
+        item: QTreeWidgetItem,
+        row: dict[str, Any],
+        settings: dict[str, Any],
+        request_id: int,
+        node_id: str,
+        part_id: int,
+    ) -> None:
+        cache = self._design_cache
+        if cache is None:
+            return
+
+        def worker():
+            service = self._service_instance()
+            service.connect(settings)
+            return service.part_children_sql(part_id)
+
+        def done(children):
+            if self._closed or request_id != self._design_request:
+                return
+            cache.replace_part_children(node_id, children)
+            current = self._design_nodes.get(node_id)
+            if current is not None:
+                current.takeChildren()
+                for child in cache.children(node_id):
+                    self._design_item_for_row(child, current)
+            self._design_loading = False
+            self.design_tree.unsetCursor()
+            self.design_refresh_button.setEnabled(True)
+            self.design_status_label.setText(
+                "已通过 CAXA 只读数据库加载 %s 的 %d 个直接子项。"
+                % (
+                    row.get("identity") or row.get("name") or "",
+                    len(children),
+                )
+            )
+
+        def error(_exc):
+            if self._closed or request_id != self._design_request:
+                return
+            self.design_status_label.setText(
+                "只读数据库查询不可用，回退到 EAP 分页读取…"
+            )
+            self._load_design_part_children_pages(
+                item,
+                row,
+                settings,
+                request_id,
+                node_id,
+                part_id,
+            )
+
+        run_in_daemon(
+            worker,
+            on_result=done,
+            on_error=error,
+            parent=self,
+            name="caxa-qt-design-tree-part-sql",
         )
 
     def _load_design_part_children_pages(
@@ -1377,6 +1438,13 @@ class QtQueryPage(QWidget):
         def _worker():
             service = self._service_instance()
             service.connect(settings)
+
+            def part_children_fast(current_id):
+                try:
+                    return service.part_children_sql(current_id)
+                except Exception:
+                    return service.part_children(current_id)
+
             if cache.count() <= 1:
                 folders = service.product_folders()
                 cache.replace_skeleton(folders, [])
@@ -1479,7 +1547,7 @@ class QtQueryPage(QWidget):
                         break
                     cache.replace_part_children(
                         current_node,
-                        service.part_children(current_id),
+                        part_children_fast(current_id),
                     )
                     parent_node = current_node
                 if found:

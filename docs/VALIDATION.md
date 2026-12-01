@@ -158,6 +158,8 @@
     `Part.Children()` 的 481 项一致。
   - `part_children_page`：40 项一页，第一页约 `3.8s`，后续每页约
     `0.32s`，总计约 `7.3s`；Qt 树在第一页即开始显示并持续追加。
+  - `part_children_sql`：通过 CAXA 自带只读数据库管理器查询 481 个直接子项，
+    约 `0.03s`；EAP 分页继续作为失败回退。
 - Qt 查询页左侧新增“设计树 / 查询结果”标签页；设计树首屏只显示 ProductFolder。
 - Product、根 Part 和 Part 子项按展开动作后台读取，并持久化到账号隔离的
   SQLite 缓存。

@@ -412,6 +412,20 @@ class CaxaQueryService:
         ]
         return result
 
+    def part_children_sql(self, part_id: int) -> list[dict]:
+        response = self._call(
+            {
+                "cmd": "part_children_sql",
+                "part_id": int(part_id),
+            },
+            timeout=60.0,
+        )
+        return [
+            dict(value)
+            for value in response.get("children") or []
+            if isinstance(value, dict)
+        ]
+
     def workflows(self, document: dict) -> list[dict]:
         response = self._call(
             {

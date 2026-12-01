@@ -69,6 +69,8 @@ class CaxaHelper
     static List<object> _productFolderIndexErrors;
     static readonly Dictionary<int, PartChildrenCursor> _partChildrenCursors =
         new Dictionary<int, PartChildrenCursor>();
+    static Interop.EAPLib.ICxDalDatabase _designTreeDatabase;
+    static string _designTreeDatabaseConfig;
 
     class PartChildrenCursor
     {
@@ -90,6 +92,16 @@ class CaxaHelper
             cursor.Query = null;
         }
         _partChildrenCursors.Clear();
+    }
+
+    static void CloseDesignTreeDatabase()
+    {
+        if (_designTreeDatabase != null)
+        {
+            try { _designTreeDatabase.close(); } catch { }
+        }
+        _designTreeDatabase = null;
+        _designTreeDatabaseConfig = null;
     }
 
     static Dictionary<string, object> Ok(object extra = null)
@@ -647,6 +659,7 @@ class CaxaHelper
         string pass = (string)a["password"];
         EnsureCaxaDependencyPath(FindPlmComApiDll());
         ClearPartChildrenCursors();
+        CloseDesignTreeDatabase();
         if (_svc == null) _svc = new EAPService();
         // 新进程/换账号都要重新登录；旧会话先结束，避免残留身份。
         try
@@ -715,6 +728,7 @@ class CaxaHelper
         _productFolderIndexRows = null;
         _productFolderIndexErrors = null;
         ClearPartChildrenCursors();
+        CloseDesignTreeDatabase();
         return Ok();
     }
 
@@ -2289,6 +2303,125 @@ class CaxaHelper
         catch (Exception ex)
         {
             return Err("part children query error: " + ex.Message);
+        }
+    }
+
+    static Interop.EAPLib.ICxDalDatabase GetDesignTreeDatabase(
+        CAXA.A5.EAP.CommonLibrary.Session.ICaxSession session)
+    {
+        string configPath = null;
+        try
+        {
+            string eapPath = Convert.ToString(session.EAPPath);
+            if (!string.IsNullOrEmpty(eapPath))
+                configPath = Path.Combine(eapPath, "template", "CommData");
+        }
+        catch { }
+        if (string.IsNullOrEmpty(configPath) || !Directory.Exists(configPath))
+        {
+            configPath = Path.Combine(
+                @"C:\Program Files (x86)\Common Files\CAXA Shared",
+                @"CAXA EAP\1.0\template\CommData");
+        }
+        if (!Directory.Exists(configPath))
+            throw new DirectoryNotFoundException(
+                "CAXA CommData configuration directory not found: " +
+                configPath);
+        if (_designTreeDatabase != null &&
+            string.Equals(
+                _designTreeDatabaseConfig,
+                configPath,
+                StringComparison.OrdinalIgnoreCase))
+            return _designTreeDatabase;
+        CloseDesignTreeDatabase();
+        var manager = new Interop.EAPLib.CxDalDatabaseMgrClass();
+        manager.config_path = configPath;
+        _designTreeDatabase = manager.create_database();
+        if (_designTreeDatabase == null)
+            throw new InvalidOperationException(
+                "CAXA database manager returned null");
+        _designTreeDatabaseConfig = configPath;
+        return _designTreeDatabase;
+    }
+
+    static Dictionary<string, object> CmdPartChildrenSql(
+        Dictionary<string, object> a)
+    {
+        if (_svc == null || !_svc.HasLogin) return Err("not logged in");
+        int partId = Convert.ToInt32(a["part_id"]);
+        if (partId <= 0) return Err("part_id must be positive");
+        var engine = CAXA.A5.EAP.CommonLibrary.EAPLibEngine.Instance;
+        var session = engine != null ? engine.CurSession : null;
+        if (session == null) return Err("session unavailable");
+        string sql =
+            "SELECT a.OBJ_ID AS LINK_ID,a.reference,a.AssemblyQuantity," +
+            "b.OBJ_ID AS CHILD_ID,b.IdentityNo AS CHILD_IDENTITY," +
+            "b.name AS CHILD_NAME " +
+            "FROM T_PartPartLink a INNER JOIN T_Part b " +
+            "ON a.ROLEB_ID=b.OBJ_ID AND a.ROLEB_CLASS_ID=b.CLASS_ID " +
+            "WHERE a.ROLEA_ID=" + partId + " AND a.ROLEA_CLASS_ID=1019 " +
+            "AND a.Recycle_ID=0 AND a.Qualification_ID=0 " +
+            "AND b.Recycle_ID=0 " +
+            "ORDER BY a.SerialNO,a.OBJ_ID";
+        var timer = Stopwatch.StartNew();
+        try
+        {
+            var database = GetDesignTreeDatabase(session);
+            try
+            {
+                database.initialize_sql(sql);
+                database.execute_sql();
+            }
+            catch
+            {
+                CloseDesignTreeDatabase();
+                database = GetDesignTreeDatabase(session);
+                database.initialize_sql(sql);
+                database.execute_sql();
+            }
+            var rows = new List<object>();
+            while (!database.is_eof())
+            {
+                bool reference = false;
+                try
+                {
+                    reference = Convert.ToBoolean(
+                        database.get_field("reference"));
+                }
+                catch { }
+                rows.Add(new Dictionary<string, object>
+                {
+                    { "child_id",
+                        Convert.ToInt32(database.get_field("CHILD_ID")) },
+                    { "child_identity",
+                        Convert.ToString(
+                            database.get_field("CHILD_IDENTITY")) ?? "" },
+                    { "child_name",
+                        Convert.ToString(database.get_field("CHILD_NAME")) ?? "" },
+                    { "reference", reference },
+                    { "quantity",
+                        Convert.ToString(
+                            database.get_field("AssemblyQuantity")) ?? "" },
+                    { "link_id",
+                        Convert.ToInt32(database.get_field("LINK_ID")) },
+                    { "link_class_id", 1037 }
+                });
+                database.move_next();
+            }
+            timer.Stop();
+            return Ok(new Dictionary<string, object>
+            {
+                { "part_id", partId },
+                { "children", rows },
+                { "count", rows.Count },
+                { "source", "caxa_dal_readonly" },
+                { "elapsed_ms", timer.ElapsedMilliseconds }
+            });
+        }
+        catch (Exception ex)
+        {
+            timer.Stop();
+            return Err("read-only design tree SQL failed: " + ex.Message);
         }
     }
 
@@ -5944,6 +6077,8 @@ class CaxaHelper
                                     resp = CmdClassAttributes(req); break;
                                 case "part_info": resp = CmdPartInfo(req); break;
                                 case "part_children": resp = CmdPartChildren(req); break;
+                                case "part_children_sql":
+                                    resp = CmdPartChildrenSql(req); break;
                                 case "part_children_page":
                                     resp = CmdPartChildrenPage(req); break;
                                 case "create_part": resp = CmdCreatePart(req); break;
