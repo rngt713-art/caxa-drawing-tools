@@ -271,6 +271,66 @@ class DesignTreeCacheTests(unittest.TestCase):
             )
             self.assertNotEqual(path_a, path_b)
 
+    def test_sort_design_rows_ascii_alpha_and_caxa_order(self):
+        rows = [
+            {"node_id": "p_z", "kind": "product", "identity": "P01", "name": "Prod"},
+            {"node_id": "f_zh", "kind": "folder", "identity": "中文目录", "name": "中文目录"},
+            {"node_id": "f_lower", "kind": "folder", "identity": "aDir", "name": "aDir"},
+            {"node_id": "f_upper_b", "kind": "folder", "identity": "BDir", "name": "BDir"},
+            {"node_id": "f_upper_a", "kind": "folder", "identity": "ADir", "name": "ADir"},
+            {
+                "node_id": "pt_2",
+                "kind": "part",
+                "identity": "01.B",
+                "name": "B件",
+                "data": {"serial_no": 20, "link_id": 2},
+            },
+            {
+                "node_id": "pt_1",
+                "kind": "part",
+                "identity": "01.a",
+                "name": "a件",
+                "data": {"serial_no": 5, "link_id": 1},
+            },
+            {
+                "node_id": "pt_0",
+                "kind": "part",
+                "identity": "01.C",
+                "name": "C件",
+                "data": {"serial_no": 1, "link_id": 3},
+            },
+        ]
+
+        ascii_asc = design_tree.sort_design_rows(rows, "ascii_asc")
+        self.assertEqual(
+            [r["node_id"] for r in ascii_asc],
+            ["f_upper_a", "f_upper_b", "f_lower", "f_zh", "p_z", "pt_2", "pt_0", "pt_1"],
+        )
+
+        alpha_asc = design_tree.sort_design_rows(rows, "alpha_asc")
+        self.assertEqual(
+            [r["node_id"] for r in alpha_asc],
+            ["f_upper_a", "f_lower", "f_upper_b", "f_zh", "p_z", "pt_1", "pt_2", "pt_0"],
+        )
+
+        ascii_desc = design_tree.sort_design_rows(rows, "ascii_desc")
+        self.assertEqual(
+            [r["node_id"] for r in ascii_desc],
+            ["f_zh", "f_lower", "f_upper_b", "f_upper_a", "p_z", "pt_1", "pt_0", "pt_2"],
+        )
+
+        alpha_desc = design_tree.sort_design_rows(rows, "alpha_desc")
+        self.assertEqual(
+            [r["node_id"] for r in alpha_desc],
+            ["f_zh", "f_upper_b", "f_lower", "f_upper_a", "p_z", "pt_0", "pt_2", "pt_1"],
+        )
+
+        caxa_ord = design_tree.sort_design_rows(rows, "caxa_order")
+        self.assertEqual(
+            [r["node_id"] for r in caxa_ord if r["kind"] == "part"],
+            ["pt_0", "pt_1", "pt_2"],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

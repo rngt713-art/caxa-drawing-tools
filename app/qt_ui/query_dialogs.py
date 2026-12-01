@@ -11,6 +11,7 @@ from PySide6.QtCore import Qt
 from PySide6.QtGui import QCloseEvent, QKeyEvent
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QApplication,
     QButtonGroup,
     QCheckBox,
     QDialog,
@@ -234,7 +235,7 @@ class QtExportDrawingsDialog(QDialog):
         *,
         service_provider: Callable[[], CaxaQueryService] | None = None,
         service: CaxaQueryService | None = None,
-        root_identity: str,
+        root_identity: str = "",
         root_name: str = "",
         settings: dict[str, Any],
     ):
@@ -309,6 +310,73 @@ class QtExportDrawingsDialog(QDialog):
             self._scope_radios[key] = radio
             self._option_widgets.append(radio)
             scope_box.addWidget(radio)
+
+        code_list_row = QHBoxLayout()
+        code_list_row.setSpacing(8)
+        code_radio = QRadioButton(
+            "按图号清单导出（粘贴 ERP / Excel 列）", opts_card
+        )
+        code_radio.setChecked(not bool(self.root_identity))
+        self.scope_group.addButton(code_radio)
+        self._scope_radios["code_list"] = code_radio
+        self._option_widgets.append(code_radio)
+        code_list_row.addWidget(code_radio)
+
+        self.paste_list_button = QPushButton("按图号清单…", opts_card)
+        self.paste_list_button.setProperty("mini", "true")
+        self.paste_list_button.clicked.connect(
+            lambda _checked=False: self._activate_code_list_mode()
+        )
+        self._option_widgets.append(self.paste_list_button)
+        code_list_row.addWidget(self.paste_list_button)
+        code_list_row.addStretch(1)
+        scope_box.addLayout(code_list_row)
+
+        self.code_list_panel = QFrame(opts_card)
+        code_panel_layout = QVBoxLayout(self.code_list_panel)
+        code_panel_layout.setContentsMargins(20, 4, 0, 2)
+        code_panel_layout.setSpacing(4)
+
+        self.code_list_edit = QPlainTextEdit(self.code_list_panel)
+        self.code_list_edit.setFixedHeight(88)
+        self.code_list_edit.setPlaceholderText(
+            "每行一个图号，可直接从 K3 ERP / Excel 复制一列粘贴…"
+        )
+        self.code_list_edit.textChanged.connect(
+            self._update_code_list_count
+        )
+        self._option_widgets.append(self.code_list_edit)
+        code_panel_layout.addWidget(self.code_list_edit)
+
+        code_tools = QHBoxLayout()
+        code_tools.setSpacing(6)
+        self.code_list_count_label = QLabel("已识别 0 个图号", self.code_list_panel)
+        self.code_list_count_label.setObjectName("MutedLabel")
+        code_tools.addWidget(self.code_list_count_label, 1)
+
+        self.paste_clipboard_button = QPushButton(
+            "从剪贴板粘贴", self.code_list_panel
+        )
+        self.paste_clipboard_button.setProperty("mini", "true")
+        self.paste_clipboard_button.clicked.connect(
+            lambda _checked=False: self._paste_codes_from_clipboard()
+        )
+        self._option_widgets.append(self.paste_clipboard_button)
+        code_tools.addWidget(self.paste_clipboard_button)
+
+        self.clear_codes_button = QPushButton("清空", self.code_list_panel)
+        self.clear_codes_button.setProperty("mini", "true")
+        self.clear_codes_button.clicked.connect(
+            lambda _checked=False: self.code_list_edit.clear()
+        )
+        self._option_widgets.append(self.clear_codes_button)
+        code_tools.addWidget(self.clear_codes_button)
+        code_panel_layout.addLayout(code_tools)
+
+        self.code_list_panel.setVisible(code_radio.isChecked())
+        for r in self._scope_radios.values():
+            r.toggled.connect(self._on_scope_toggled)
+        scope_box.addWidget(self.code_list_panel)
         grid.addLayout(scope_box, 0, 1)
 
         # Categories
@@ -510,8 +578,49 @@ class QtExportDrawingsDialog(QDialog):
             widget.setEnabled(enabled)
         self.start_button.setEnabled(enabled)
 
+    def _activate_code_list_mode(self) -> None:
+        self._scope_radios["code_list"].setChecked(True)
+        self.code_list_panel.setVisible(True)
+        self.code_list_edit.setFocus()
+
+    def _on_scope_toggled(self) -> None:
+        is_code_list = self._scope_radios["code_list"].isChecked()
+        self.code_list_panel.setVisible(is_code_list)
+
+    def _paste_codes_from_clipboard(self) -> None:
+        cb = QApplication.clipboard()
+        text = cb.text() if cb is not None else ""
+        if text:
+            self.code_list_edit.setPlainText(text)
+        self.code_list_edit.setFocus()
+
+    def _parsed_code_list(self) -> list[str]:
+        return query_logic.parse_export_code_list(
+            self.code_list_edit.toPlainText()
+        )
+
+    def _update_code_list_count(self) -> None:
+        codes = self._parsed_code_list()
+        self.code_list_count_label.setText("已识别 %d 个图号" % len(codes))
+
     def _start_export(self) -> None:
         if self._running:
+            return
+        scope = self._selected_radio_key(
+            self._scope_radios, "direct_children"
+        )
+        codes: list[str] = []
+        if scope == "code_list":
+            codes = self._parsed_code_list()
+            if not codes:
+                QMessageBox.warning(
+                    self, "打包导出图纸", "请先粘贴或输入至少一个零件图号。"
+                )
+                return
+        elif not self.root_identity:
+            QMessageBox.warning(
+                self, "打包导出图纸", "当前未选中根零件，请使用“按图号清单导出”。"
+            )
             return
         categories = [
             key for key, chk in self._category_checks.items() if chk.isChecked()
@@ -525,9 +634,8 @@ class QtExportDrawingsDialog(QDialog):
             return
 
         options = {
-            "scope": self._selected_radio_key(
-                self._scope_radios, "direct_children"
-            ),
+            "scope": scope,
+            "codes": codes,
             "categories": categories,
             "file_type_mode": self._selected_radio_key(
                 self._file_type_radios, "pdf_only"
@@ -548,11 +656,27 @@ class QtExportDrawingsDialog(QDialog):
         self.close_button.setText("取消导出")
         self.result_log.clear()
         self.progress_bar.setRange(0, 0)
-        self._append_log("开始导出：%s %s" % (self.root_identity, self.root_name))
+        if scope == "code_list":
+            self._append_log("开始按图号清单导出：共 %d 个图号" % len(codes))
+        else:
+            self._append_log("开始导出：%s %s" % (self.root_identity, self.root_name))
 
         def _worker(progress_cb):
             service = self._get_service()
             service.connect(self.settings)
+            if options["scope"] == "code_list":
+                return service.export_drawings_by_code_list(
+                    options["codes"],
+                    options["output_dir"],
+                    categories=options["categories"],
+                    file_type_mode=options["file_type_mode"],
+                    state_filter=options["state_filter"],
+                    layout=options["layout"],
+                    write_manifest=options["write_manifest"],
+                    create_zip=options["create_zip"],
+                    cancel_event=self._cancel_event,
+                    progress_callback=progress_cb,
+                )
             return service.export_drawings_package(
                 self.root_identity,
                 options["output_dir"],
@@ -632,6 +756,12 @@ class QtExportDrawingsDialog(QDialog):
             % (summary.get("exported_count", 0), summary.get("failed_count", 0))
         )
         self._append_log("输出目录：%s" % self._last_export_dir)
+        missing_codes = summary.get("missing_codes") or []
+        if missing_codes:
+            self._append_log("未找到零件（%d）：%s" % (len(missing_codes), ", ".join(missing_codes)))
+        no_doc_codes = summary.get("no_doc_codes") or []
+        if no_doc_codes:
+            self._append_log("无符合条件文档（%d）：%s" % (len(no_doc_codes), ", ".join(no_doc_codes)))
         if summary.get("manifest_path"):
             self._append_log("导出清单：%s" % summary["manifest_path"])
         if self._last_zip_path:

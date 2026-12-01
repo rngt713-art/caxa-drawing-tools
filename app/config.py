@@ -126,6 +126,7 @@ DEFAULTS = {
     "query_caxa_server_port": 8900,
     "query_caxa_user": "",
     "query_caxa_password_enc": "",
+    "design_tree_sort_mode": "ascii_asc",
 }
 
 

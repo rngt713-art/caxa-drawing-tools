@@ -629,3 +629,43 @@ def unique_export_filename(
         counter += 1
     used_names_casefold.add(candidate.casefold())
     return candidate
+
+
+def parse_export_code_list(raw_text: str) -> list[str]:
+    """Parse newline/tab/comma/semicolon-separated drawing codes cleanly."""
+    tokens: list[str] = []
+    for raw_line in str(raw_text or "").splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if "\t" in line:
+            cells = [cell.strip() for cell in line.split("\t") if cell.strip()]
+            if not cells:
+                continue
+            chosen = ""
+            for cell in cells:
+                code = normalize_query_input(cell)["code"]
+                if code:
+                    chosen = code
+                    break
+            if not chosen:
+                chosen = cells[0].upper()
+            tokens.append(chosen)
+            continue
+        for chunk in re.split(r"[,，;；]+", line):
+            piece = chunk.strip()
+            if not piece:
+                continue
+            code = normalize_query_input(piece)["code"] or piece.upper()
+            if code:
+                tokens.append(code)
+
+    result: list[str] = []
+    seen: set[str] = set()
+    for code in tokens:
+        key = code.casefold()
+        if key in seen:
+            continue
+        seen.add(key)
+        result.append(code)
+    return result

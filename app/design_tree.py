@@ -17,6 +17,72 @@ ROOT_NODE_ID = "root"
 ROOT_NODE_LABEL = "产品大类"
 _SQL_CHUNK_SIZE = 500
 
+SORT_MODES = (
+    ("ascii_asc", "ASCII 升序"),
+    ("alpha_asc", "字母表 A→Z"),
+    ("ascii_desc", "ASCII 降序"),
+    ("alpha_desc", "字母表 Z→A"),
+    ("caxa_order", "CAXA 原序"),
+)
+_SORT_MODE_KEYS = {key for key, _label in SORT_MODES}
+_KIND_ORDER = {
+    "root": 0,
+    "folder": 1,
+    "product": 2,
+    "part": 3,
+}
+
+
+def sort_design_rows(rows: Iterable[dict], mode: str = "ascii_asc") -> list[dict]:
+    """Sort sibling design-tree rows while keeping folder -> product -> part grouping."""
+    items = list(rows)
+    sort_mode = mode if mode in _SORT_MODE_KEYS else "ascii_asc"
+    grouped: dict[int, list] = {}
+    for row in items:
+        kind = str((row or {}).get("kind") or "")
+        kr = _KIND_ORDER.get(kind, 4)
+        grouped.setdefault(kr, []).append(row)
+
+    def _entry_key(row: dict):
+        kind = str(row.get("kind") or "")
+        ident = _text(row.get("identity"))
+        name = _text(row.get("name"))
+        nid = _text(row.get("node_id"))
+        if sort_mode in ("ascii_asc", "ascii_desc"):
+            if kind == "folder":
+                return (name, ident, nid)
+            return (ident, name, nid)
+        if sort_mode in ("alpha_asc", "alpha_desc"):
+            if kind == "folder":
+                return (name.casefold(), name, ident.casefold(), nid)
+            return (ident.casefold(), ident, name.casefold(), name, nid)
+        # caxa_order
+        if kind == "part":
+            data = row.get("data") if isinstance(row.get("data"), dict) else {}
+            raw_serial = data.get("serial_no", row.get("serial_no"))
+            try:
+                serial_no = int(raw_serial) if raw_serial is not None else 10**9
+            except (TypeError, ValueError):
+                serial_no = 10**9
+            raw_link = data.get("link_id", row.get("link_id"))
+            try:
+                link_id = int(raw_link) if raw_link is not None else 10**9
+            except (TypeError, ValueError):
+                link_id = 10**9
+            return (serial_no, link_id, ident.casefold(), ident, name.casefold(), nid)
+        return (name.casefold(), name, ident.casefold(), nid)
+
+    reverse_within_kind = sort_mode in ("ascii_desc", "alpha_desc")
+    ordered: list = []
+    for kr in sorted(grouped.keys()):
+        bucket = sorted(
+            grouped[kr],
+            key=_entry_key,
+            reverse=reverse_within_kind,
+        )
+        ordered.extend(bucket)
+    return ordered
+
 
 def _text(value) -> str:
     return str(value or "").strip()

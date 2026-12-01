@@ -911,6 +911,99 @@ class QueryServiceTests(unittest.TestCase):
             finally:
                 svc.close()
 
+    def test_parse_export_code_list_and_export_by_code_list(self):
+        raw_pasted = (
+            "01.TEST.ROOT\t总装图\n"
+            "01.TEST.CHILD\n"
+            "01.TEST.MISSING, 01.test.child；01.TEST.NODOC\n"
+        )
+        codes = query_logic.parse_export_code_list(raw_pasted)
+        self.assertEqual(
+            codes,
+            ["01.TEST.ROOT", "01.TEST.CHILD", "01.TEST.MISSING", "01.TEST.NODOC"],
+        )
+
+        with _support.temp_dir("code_list_export_") as root:
+            snap = os.path.join(root, "snap")
+            out_dir = os.path.join(root, "out")
+            os.makedirs(out_dir, exist_ok=True)
+            os.makedirs(os.path.join(snap, "templates"), exist_ok=True)
+            files = {
+                "product-folders.jsonl": [
+                    {"object_id": 1, "name": "F", "path": "F"}
+                ],
+                "products.jsonl": [
+                    {"object_id": 10, "identity": "P", "name": "P", "folder_paths": ["F"]}
+                ],
+                "product-part-links.jsonl": [
+                    {"link_id": 1, "product_id": 10, "part_id": 100}
+                ],
+                "parts.jsonl": [
+                    {"object_id": 100, "identity": "01.TEST.ROOT", "name": "根"},
+                    {"object_id": 101, "identity": "01.TEST.CHILD", "name": "子"},
+                    {"object_id": 102, "identity": "01.TEST.NODOC", "name": "无图"},
+                ],
+                "part-part-links.jsonl": [],
+                "documents.jsonl": [
+                    {
+                        "object_id": 200,
+                        "part_id": 100,
+                        "class_id": 1002,
+                        "class_name": "Drawing",
+                        "name": "01.TEST.ROOT.pdf",
+                        "file_name": "01.TEST.ROOT.pdf",
+                        "file_type": "PDF",
+                        "file_state": "发布",
+                        "template_file": "templates/a.pdf",
+                    },
+                    {
+                        "object_id": 201,
+                        "part_id": 101,
+                        "class_id": 1002,
+                        "class_name": "Drawing",
+                        "name": "01.TEST.CHILD.pdf",
+                        "file_name": "01.TEST.CHILD.pdf",
+                        "file_type": "PDF",
+                        "file_state": "设计",
+                        "template_file": "templates/a.pdf",
+                    },
+                ],
+                "drawing-history.jsonl": [],
+                "workflows.jsonl": [],
+            }
+            for name, rows in files.items():
+                with open(os.path.join(snap, name), "w", encoding="utf-8") as fh:
+                    for row in rows:
+                        fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+            with open(os.path.join(snap, "manifest.json"), "w", encoding="utf-8") as fh:
+                json.dump({"schema_version": 1}, fh)
+            with open(os.path.join(snap, "templates", "a.pdf"), "wb") as fh:
+                fh.write(b"%PDF-1.4 list")
+
+            svc = CaxaQueryService(
+                bridge_factory=lambda: FixtureBridge(snap),
+                cache_root=os.path.join(root, "cache"),
+            )
+            svc.connect(fixture_settings())
+            try:
+                summary = svc.export_drawings_by_code_list(
+                    codes,
+                    out_dir,
+                    categories=("drawing", "process"),
+                    file_type_mode="pdf_only",
+                    state_filter="released_only",
+                    write_manifest=True,
+                    create_zip=True,
+                )
+                self.assertEqual(summary["exported_count"], 1)
+                self.assertEqual(summary["missing_codes"], ["01.TEST.MISSING"])
+                self.assertIn("01.TEST.CHILD", summary["no_doc_codes"])
+                self.assertIn("01.TEST.NODOC", summary["no_doc_codes"])
+                self.assertTrue(os.path.isfile(summary["manifest_path"]))
+                self.assertTrue(os.path.isfile(summary["zip_path"]))
+            finally:
+                svc.close()
+
 
 if __name__ == "__main__":
     unittest.main()

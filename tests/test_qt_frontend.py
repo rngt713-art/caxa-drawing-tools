@@ -26,6 +26,7 @@ if HAS_PYSIDE6:
     from caxa.bridge import CaxaError
     from caxa.fixture_bridge import FixtureBridge
     from qt_ui.query_dialogs import PartSearchChoiceDialog, QtExportDrawingsDialog
+    from qt_ui.query_dialogs import PartSearchChoiceDialog, QtExportDrawingsDialog
     from qt_ui.query_page import QtQueryPage
     from qt_ui.query_preview import QtPdfPreviewWidget
     from qt_ui.theme import apply_qt_theme
@@ -197,6 +198,7 @@ class QtFrontendTests(unittest.TestCase):
                 "question",
                 return_value=QMessageBox.StandardButton.Yes,
             ),
+            patch.object(QMessageBox, "exec", return_value=0),
         ]
         for p in self.patches:
             p.start()
@@ -920,9 +922,114 @@ class QtFrontendTests(unittest.TestCase):
                     for i in range(root_part.childCount())
                 )
                 self.assertEqual(restored_count, 100)
+
+                # Test sorting combo on child nodes (ASCII vs Alphabetical vs Descending)
+                mixed = [
+                    {
+                        "node_id": "part:sort:1",
+                        "kind": "part",
+                        "object_id": 3001,
+                        "identity": "01.a",
+                        "name": "小写a",
+                    },
+                    {
+                        "node_id": "part:sort:2",
+                        "kind": "part",
+                        "object_id": 3002,
+                        "identity": "01.B",
+                        "name": "大写B",
+                    },
+                ]
+                page._mount_design_children(root_part, mixed)
+                # Default ascii_asc: '01.B' < '01.a'
+                self.assertEqual(
+                    [
+                        (root_part.child(i).data(0, Qt.ItemDataRole.UserRole) or {}).get("identity")
+                        for i in range(2)
+                    ],
+                    ["01.B", "01.a"],
+                )
+                idx_alpha = page.design_sort_combo.findData("alpha_asc")
+                page.design_sort_combo.setCurrentIndex(idx_alpha)
+                self.assertEqual(
+                    [
+                        (root_part.child(i).data(0, Qt.ItemDataRole.UserRole) or {}).get("identity")
+                        for i in range(2)
+                    ],
+                    ["01.a", "01.B"],
+                )
+                idx_desc = page.design_sort_combo.findData("ascii_desc")
+                page.design_sort_combo.setCurrentIndex(idx_desc)
+                self.assertEqual(
+                    [
+                        (root_part.child(i).data(0, Qt.ItemDataRole.UserRole) or {}).get("identity")
+                        for i in range(2)
+                    ],
+                    ["01.a", "01.B"],
+                )
             finally:
                 page.shutdown()
                 page.deleteLater()
+
+    def test_main_window_diagnostics_button_and_export_dialog_code_list(self):
+        import zipfile
+
+        with _support.temp_dir("qt_diag_codelist_") as root:
+            snap = _create_mini_snapshot(root)
+            diag_zip = Path(root) / "diag_out.zip"
+            export_dir = Path(root) / "export_out"
+            export_dir.mkdir(parents=True, exist_ok=True)
+
+            win = qt_main.MainWindow()
+            try:
+                self.assertEqual(win.diagnostics_button.text(), "导出诊断包…")
+                with patch.dict(
+                    os.environ, {"LOCALAPPDATA": os.path.join(root, "local")}
+                ):
+                    win.export_diagnostics(str(diag_zip))
+                    ok = _wait_until(
+                        self.app,
+                        lambda: not win._diag_exporting and diag_zip.is_file(),
+                        timeout=8.0,
+                    )
+                self.assertTrue(ok)
+                with zipfile.ZipFile(diag_zip, "r") as zf:
+                    self.assertIn("environment.json", zf.namelist())
+                    self.assertIn("manifest.json", zf.namelist())
+            finally:
+                win.close()
+                win.deleteLater()
+
+            svc = CaxaQueryService(
+                bridge_factory=lambda: FixtureBridge(snap),
+                cache_root=os.path.join(root, "cache"),
+            )
+            try:
+                dlg = QtExportDrawingsDialog(
+                    None,
+                    service=svc,
+                    root_identity="01.QT.ROOT",
+                    settings={"server_ip": "offline-fixture", "server_port": 1, "user": "u", "password": ""},
+                )
+                try:
+                    self.assertTrue(dlg.code_list_panel.isHidden())
+                    dlg.paste_list_button.click()
+                    self.assertTrue(dlg._scope_radios["code_list"].isChecked())
+                    self.assertFalse(dlg.code_list_panel.isHidden())
+                    dlg.code_list_edit.setPlainText("01.QT.ROOT\n01.MISSING")
+                    self.assertEqual(dlg.code_list_count_label.text(), "已识别 2 个图号")
+                    dlg.output_dir_edit.setText(str(export_dir))
+                    dlg._start_export()
+                    done = _wait_until(
+                        self.app, lambda: not dlg._running, timeout=8.0
+                    )
+                    self.assertTrue(done)
+                    self.assertIn("成功 1 份", dlg.progress_label.text())
+                    self.assertIn("01.MISSING", dlg.result_log.toPlainText())
+                finally:
+                    dlg.deleteLater()
+            finally:
+                svc.close()
 
 
 if __name__ == "__main__":

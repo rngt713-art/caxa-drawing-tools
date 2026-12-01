@@ -346,6 +346,21 @@ class QtQueryPage(QWidget):
         design_title = QLabel("CAXA 设计树", design_page)
         design_title.setObjectName("SectionLabel")
         design_header.addWidget(design_title, 1)
+
+        self.design_sort_combo = QComboBox(design_page)
+        for sort_key, sort_label in design_tree.SORT_MODES:
+            self.design_sort_combo.addItem(sort_label, sort_key)
+        saved_sort = str(
+            self._config.get("design_tree_sort_mode") or "ascii_asc"
+        )
+        sort_idx = self.design_sort_combo.findData(saved_sort)
+        self.design_sort_combo.setCurrentIndex(sort_idx if sort_idx >= 0 else 0)
+        self.design_sort_combo.setToolTip("设计树节点排序方式")
+        self.design_sort_combo.currentIndexChanged.connect(
+            self._on_design_sort_changed
+        )
+        design_header.addWidget(self.design_sort_combo)
+
         self.design_refresh_button = self._mini_button(
             "刷新设计树", parent=design_page
         )
@@ -1149,6 +1164,114 @@ class QtQueryPage(QWidget):
         if filter_text:
             self._apply_design_filter(filter_text)
 
+    def _design_sort_mode(self) -> str:
+        combo = getattr(self, "design_sort_combo", None)
+        if combo is None:
+            return "ascii_asc"
+        data = combo.currentData()
+        return str(data or "ascii_asc")
+
+    def _on_design_sort_changed(self) -> None:
+        mode = self._design_sort_mode()
+        try:
+            cfg = config.load()
+            cfg["design_tree_sort_mode"] = mode
+            config.save(cfg)
+            self._config = cfg
+        except Exception:
+            pass
+        self._resort_design_tree()
+
+    def _sort_tree_children_recursive(
+        self,
+        parent: QTreeWidgetItem | None,
+        mode: str,
+    ) -> None:
+        count = (
+            self.design_tree.topLevelItemCount()
+            if parent is None
+            else parent.childCount()
+        )
+        if count <= 1:
+            if count == 1:
+                only = (
+                    self.design_tree.topLevelItem(0)
+                    if parent is None
+                    else parent.child(0)
+                )
+                self._sort_tree_children_recursive(only, mode)
+            return
+        real_items: list[tuple[dict[str, Any], QTreeWidgetItem, bool]] = []
+        sentinels: list[QTreeWidgetItem] = []
+        while (
+            self.design_tree.topLevelItemCount()
+            if parent is None
+            else parent.childCount()
+        ) > 0:
+            child = (
+                self.design_tree.takeTopLevelItem(0)
+                if parent is None
+                else parent.takeChild(0)
+            )
+            crow = child.data(0, Qt.ItemDataRole.UserRole)
+            if isinstance(crow, dict) and (
+                crow.get("placeholder") or crow.get("load_more")
+            ):
+                sentinels.append(child)
+            else:
+                real_items.append(
+                    (
+                        crow if isinstance(crow, dict) else {},
+                        child,
+                        child.isExpanded(),
+                    )
+                )
+        for _row, child, _exp in real_items:
+            self._sort_tree_children_recursive(child, mode)
+        by_id = {id(entry[0]): entry for entry in real_items}
+        for ordered_row in design_tree.sort_design_rows(
+            [entry[0] for entry in real_items], mode
+        ):
+            entry = by_id.pop(id(ordered_row), None)
+            if entry is None:
+                continue
+            _, child, was_expanded = entry
+            if parent is None:
+                self.design_tree.addTopLevelItem(child)
+            else:
+                parent.addChild(child)
+            child.setExpanded(was_expanded)
+        for _, child, was_expanded in by_id.values():
+            if parent is None:
+                self.design_tree.addTopLevelItem(child)
+            else:
+                parent.addChild(child)
+            child.setExpanded(was_expanded)
+        for s in sentinels:
+            if parent is None:
+                self.design_tree.addTopLevelItem(s)
+            else:
+                parent.addChild(s)
+
+    def _resort_design_tree(self) -> None:
+        mode = self._design_sort_mode()
+        selected_item = self.design_tree.currentItem()
+        self.design_tree.blockSignals(True)
+        self.design_tree.setUpdatesEnabled(False)
+        try:
+            self._sort_tree_children_recursive(None, mode)
+            if selected_item is not None:
+                try:
+                    self.design_tree.setCurrentItem(selected_item)
+                except RuntimeError:
+                    pass
+        finally:
+            self.design_tree.setUpdatesEnabled(True)
+            self.design_tree.blockSignals(False)
+        filter_text = self.design_filter_edit.text().strip()
+        if filter_text:
+            self._apply_design_filter(filter_text)
+
     def _mount_design_children(
         self,
         parent_item: QTreeWidgetItem,
@@ -1156,12 +1279,19 @@ class QtQueryPage(QWidget):
         *,
         clear_existing: bool = True,
     ) -> None:
+        ordered = design_tree.sort_design_rows(
+            children, self._design_sort_mode()
+        )
         self.design_tree.setUpdatesEnabled(False)
         try:
             if clear_existing:
                 self._clear_design_children(parent_item)
-            for child in children:
+            for child in ordered:
                 self._design_item_for_row(child, parent_item)
+            if not clear_existing:
+                self._sort_tree_children_recursive(
+                    parent_item, self._design_sort_mode()
+                )
         finally:
             self.design_tree.setUpdatesEnabled(True)
         filter_text = self.design_filter_edit.text().strip()
@@ -1713,6 +1843,9 @@ class QtQueryPage(QWidget):
                             if cid and cid in self._design_nodes:
                                 continue
                             self._design_item_for_row(cached_row, current)
+                        self._sort_tree_children_recursive(
+                            current, self._design_sort_mode()
+                        )
                     finally:
                         self.design_tree.setUpdatesEnabled(True)
                     filter_text = self.design_filter_edit.text().strip()
