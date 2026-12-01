@@ -254,6 +254,11 @@ app/
 - 查询页优先使用 `part_children_sql`：通过 CAXA 自带 `CxDalDatabaseMgr`
   读取固定只读 JOIN，数据库连接配置由 CAXA DLL 内部处理。SQL 失败时自动回退
   到 EAP `part_children_page`。
+- Part 搜索优先调用固定只读 `search_parts_sql`，同时匹配 `IdentityNo` 与
+  `name`；图号结果按精确、前缀、包含排序。纯中文查询不再调用全产品树递归
+  `find_part`。
+- 查询期间主按钮切换为“取消”；取消请求会终止当前 helper 进程、清除旧请求
+  标识并恢复输入，不再要求重启应用。
 - `part_children` 使用 `Part2PartLink(1037)` 的 EAP 高级查询，不再调用会枚举
   所有子对象完整属性的高层 `Part.Children()`。
 - 设计树节点保存 `kind/object_id/identity/name/reference/parent_id`，点击 Part

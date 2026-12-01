@@ -2700,6 +2700,79 @@ class CaxaHelper
         }
     }
 
+    static Dictionary<string, object> CmdSearchPartsSql(
+        Dictionary<string, object> a)
+    {
+        if (_svc == null || !_svc.HasLogin) return Err("not logged in");
+        string keyword = Convert.ToString(a["keyword"]).Trim();
+        if (keyword.Length == 0) return Err("keyword is required");
+        if (keyword.Length > 200) keyword = keyword.Substring(0, 200);
+        int limit = a.ContainsKey("limit")
+            ? Math.Max(1, Math.Min(500, Convert.ToInt32(a["limit"])))
+            : 100;
+        string literal = keyword.Replace("'", "''");
+        var engine = CAXA.A5.EAP.CommonLibrary.EAPLibEngine.Instance;
+        var session = engine != null ? engine.CurSession : null;
+        if (session == null) return Err("session unavailable");
+        string sql =
+            "SELECT TOP " + limit + " OBJ_ID AS object_id," +
+            "IdentityNo AS [identity],[name] AS [name] " +
+            "FROM T_Part WHERE Recycle_ID=0 " +
+            "AND (CHARINDEX(N'" + literal + "',IdentityNo)>0 " +
+            "OR CHARINDEX(N'" + literal + "',[name])>0) " +
+            "ORDER BY CASE " +
+            "WHEN IdentityNo=N'" + literal + "' THEN 0 " +
+            "WHEN LEFT(IdentityNo,LEN(N'" + literal + "'))=N'" +
+            literal + "' THEN 1 " +
+            "WHEN CHARINDEX(N'" + literal + "',IdentityNo)>0 THEN 2 " +
+            "WHEN [name]=N'" + literal + "' THEN 3 " +
+            "WHEN LEFT([name],LEN(N'" + literal + "'))=N'" +
+            literal + "' THEN 4 " +
+            "ELSE 5 END,LEN(IdentityNo),IdentityNo,[name]";
+        try
+        {
+            var database = GetDesignTreeDatabase(session);
+            try
+            {
+                database.initialize_sql(sql);
+                database.execute_sql();
+            }
+            catch
+            {
+                CloseDesignTreeDatabase();
+                database = GetDesignTreeDatabase(session);
+                database.initialize_sql(sql);
+                database.execute_sql();
+            }
+            var items = new List<object>();
+            while (!database.is_eof())
+            {
+                items.Add(new Dictionary<string, object>
+                {
+                    { "object_id",
+                        Convert.ToInt32(database.get_field("object_id")) },
+                    { "class_id", 1019 },
+                    { "identity",
+                        Convert.ToString(database.get_field("identity")) ?? "" },
+                    { "name",
+                        Convert.ToString(database.get_field("name")) ?? "" }
+                });
+                database.move_next();
+            }
+            return Ok(new Dictionary<string, object>
+            {
+                { "keyword", keyword },
+                { "items", items },
+                { "count", items.Count },
+                { "source", "caxa_dal_readonly" }
+            });
+        }
+        catch (Exception ex)
+        {
+            return Err("read-only part search failed: " + ex.Message);
+        }
+    }
+
     static Dictionary<string, object> CmdQueryProduct(Dictionary<string, object> a)
     {
         if (_svc == null || !_svc.HasLogin) return Err("not logged in");
@@ -6050,6 +6123,8 @@ class CaxaHelper
                                 case "find_part": resp = CmdFindPart(req); break;
                                 case "find_part_in_product": resp = CmdFindPartInProduct(req); break;
                                 case "query_parts": resp = CmdQueryParts(req); break;
+                                case "search_parts_sql":
+                                    resp = CmdSearchPartsSql(req); break;
                                 case "query_product": resp = CmdQueryProduct(req); break;
                                 case "find_product_by_part":
                                     resp = CmdFindProductByPart(req); break;

@@ -256,6 +256,29 @@ class FakeBridge:
 
     def call(self, command, timeout=0):
         self.calls.append((dict(command), timeout))
+        if command["cmd"] == "search_parts_sql":
+            keyword = str(command["keyword"]).casefold()
+            rows = [
+                {
+                    "object_id": 44308,
+                    "identity": "01.21.01.SFD2-17-01",
+                    "name": "防爆箱主体",
+                },
+                {
+                    "object_id": 44309,
+                    "identity": "01.21.01.SFD2-17-01-01",
+                    "name": "左侧板",
+                },
+            ]
+            return {
+                "ok": True,
+                "items": [
+                    row
+                    for row in rows
+                    if keyword in row["identity"].casefold()
+                    or keyword in row["name"].casefold()
+                ],
+            }
         if command["cmd"] == "query_parts":
             return {
                 "ok": True,
@@ -380,6 +403,31 @@ class QueryServiceTests(unittest.TestCase):
             ],
         )
 
+    def test_chinese_name_search_uses_readonly_substring_match(self):
+        with _support.temp_dir("query_name_search_") as cache_root:
+            bridge = FakeBridge()
+            service = CaxaQueryService(
+                bridge_factory=lambda: bridge,
+                cache_root=cache_root,
+            )
+            service.connect(
+                {
+                    "server_ip": "offline.invalid",
+                    "server_port": 8900,
+                    "user": "query-user",
+                    "password": "",
+                }
+            )
+            result = service.search_parts("防爆箱主体")
+            service.close()
+        self.assertEqual(result["query"]["name_query"], "防爆箱主体")
+        self.assertEqual(len(result["matches"]), 1)
+        self.assertEqual(
+            result["matches"][0]["identity"],
+            "01.21.01.SFD2-17-01",
+        )
+        self.assertEqual(bridge.calls[0][0]["cmd"], "search_parts_sql")
+
     def test_query_session_is_independent_and_download_uses_explicit_cache(self):
         with _support.temp_dir("query_") as cache_root:
             bridge = FakeBridge()
@@ -421,6 +469,26 @@ class QueryServiceTests(unittest.TestCase):
             )
             service.close()
             self.assertTrue(bridge.stopped)
+
+    def test_query_cancel_stops_in_flight_bridge(self):
+        with _support.temp_dir("query_cancel_") as cache_root:
+            bridge = FakeBridge()
+            service = CaxaQueryService(
+                bridge_factory=lambda: bridge,
+                cache_root=cache_root,
+            )
+            service.connect(
+                {
+                    "server_ip": "offline.invalid",
+                    "server_port": 8900,
+                    "user": "query-user",
+                    "password": "",
+                }
+            )
+            service.abort()
+            self.assertTrue(bridge.stopped)
+            with self.assertRaises(QueryServiceError):
+                service.search_parts("测试")
 
     @unittest.skipUnless(
         importlib.util.find_spec("pypdfium2") is not None,

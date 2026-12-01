@@ -214,7 +214,9 @@ class QtQueryPage(QWidget):
 
         self.search_button = QPushButton("查询", card)
         self.search_button.setObjectName("PrimaryButton")
-        self.search_button.clicked.connect(lambda _checked=False: self.search())
+        self.search_button.clicked.connect(
+            lambda _checked=False: self._search_or_cancel()
+        )
         row.addWidget(self.search_button)
 
         row.addSpacing(4)
@@ -1961,6 +1963,27 @@ class QtQueryPage(QWidget):
             pending_history_index=None,
         )
 
+    def _search_or_cancel(self) -> None:
+        if self._query_busy:
+            self._cancel_search()
+        else:
+            self.search()
+
+    def _cancel_search(self) -> None:
+        self._query_request += 1
+        self._nav_request += 1
+        self._lower_request += 1
+        self._preview_request = self._lower_request
+        service = self._service
+        if service is not None:
+            try:
+                service.abort()
+            except Exception:
+                pass
+        self._set_query_busy(False)
+        self.status_label.setText("查询已取消。")
+        self._show_placeholder("查询已取消，可修改名称或图号后重新搜索。")
+
     def _start_search(
         self,
         raw_text: str,
@@ -3480,7 +3503,11 @@ class QtQueryPage(QWidget):
     def _set_query_controls(self) -> None:
         enabled = not self._query_busy
         self.identity_combo.setEnabled(enabled)
-        self.search_button.setEnabled(enabled)
+        self.search_button.setEnabled(True)
+        self.search_button.setText("取消" if self._query_busy else "查询")
+        self.search_button.setToolTip(
+            "停止当前查询" if self._query_busy else ""
+        )
         self.clear_button.setEnabled(enabled)
 
         conn_enabled = (not self._query_busy) and (not self._fixture_mode)

@@ -349,6 +349,20 @@ class QtFrontendTests(unittest.TestCase):
                 self.assertEqual(page.preview_widget._page_count, 2)
                 self.assertEqual(page.preview_widget._page_index, 0)
 
+                page._navigation = None
+                page.identity_combo.setCurrentText("测试根件")
+                self.assertTrue(page.search())
+                name_search_ok = _wait_until(
+                    self.app,
+                    lambda: (
+                        not page._query_busy
+                        and page._navigation is not None
+                        and page._navigation["part"]["object_id"] == 100
+                    ),
+                    timeout=8.0,
+                )
+                self.assertTrue(name_search_ok, "name search did not complete")
+
                 # Rotate & switch page cleanly
                 page.preview_widget.rotate_right()
                 self.assertEqual(page.preview_widget._rotation, 90)

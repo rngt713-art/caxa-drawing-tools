@@ -162,6 +162,22 @@ class CaxaQueryService:
         with self._lock:
             self._close_locked()
 
+    def abort(self):
+        """Abort an in-flight read when the UI cancels a query."""
+        bridge = self._bridge
+        self._bridge = None
+        self._account_key = None
+        if bridge is None:
+            return
+        abort = getattr(bridge, "abort", None)
+        if callable(abort):
+            abort()
+        else:
+            try:
+                bridge.stop()
+            except Exception:
+                pass
+
     def _close_locked(self):
         bridge = self._bridge
         self._bridge = None
@@ -202,26 +218,37 @@ class CaxaQueryService:
         keyword = parsed["code"] or parsed["name_query"]
         if not keyword:
             raise QueryServiceError("请输入图号或图纸文件名")
-        if parsed["code"]:
+        try:
             response = self._call(
                 {
-                    "cmd": "query_parts",
-                    "keyword": parsed["code"],
+                    "cmd": "search_parts_sql",
+                    "keyword": keyword,
                     "limit": max(1, int(limit)),
                 },
-                timeout=120.0,
+                timeout=20.0,
             )
             raw_matches = response.get("items") or []
-        else:
-            response = self._call(
-                {
-                    "cmd": "find_part",
-                    "keyword": parsed["name_query"],
-                    "limit": max(1, int(limit)),
-                },
-                timeout=180.0,
-            )
-            raw_matches = response.get("found") or []
+        except Exception:
+            if parsed["code"]:
+                response = self._call(
+                    {
+                        "cmd": "query_parts",
+                        "keyword": parsed["code"],
+                        "limit": max(1, int(limit)),
+                    },
+                    timeout=30.0,
+                )
+                raw_matches = response.get("items") or []
+            else:
+                response = self._call(
+                    {
+                        "cmd": "find_part",
+                        "keyword": parsed["name_query"],
+                        "limit": max(1, int(limit)),
+                    },
+                    timeout=20.0,
+                )
+                raw_matches = response.get("found") or []
 
         matches = []
         seen = set()

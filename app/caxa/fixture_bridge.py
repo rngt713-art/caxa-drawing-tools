@@ -185,6 +185,34 @@ class FixtureBridge:
                 if keyword in str(row.get("identity") or "").casefold()
             ][:limit]
             return self._ok(items=rows, count=len(rows))
+        if name == "search_parts_sql":
+            keyword = str(cmd.get("keyword") or "").strip().casefold()
+            limit = max(1, int(cmd.get("limit") or 100))
+            rows = [
+                self._part_item(row)
+                for row in self.parts
+                if (
+                    keyword in str(row.get("identity") or "").casefold()
+                    or keyword in str(row.get("name") or "").casefold()
+                )
+            ]
+            rows.sort(
+                key=lambda row: (
+                    row["identity"].casefold() != keyword
+                    and row["name"].casefold() != keyword,
+                    row["identity"].casefold() != keyword,
+                    len(row["identity"]),
+                    row["identity"],
+                    row["name"].casefold(),
+                )
+            )
+            rows = rows[:limit]
+            return self._ok(
+                keyword=keyword,
+                items=rows,
+                count=len(rows),
+                source="fixture_readonly",
+            )
         if name == "find_part":
             keyword = str(cmd.get("keyword") or "").casefold()
             limit = int(cmd.get("limit") or 50)

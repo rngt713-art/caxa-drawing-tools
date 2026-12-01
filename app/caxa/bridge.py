@@ -58,6 +58,7 @@ READ_COMMANDS = frozenset(
         "query_links",
         "query_objects",
         "query_parts",
+        "search_parts_sql",
         "query_part_documents",
         "query_part_navigation",
         "query_product",
@@ -243,6 +244,15 @@ class CaxaBridge:
                 except Exception:
                     pass
                 self._close_proc(proc, graceful_wait=2.0)
+
+    def abort(self):
+        """Terminate an in-flight helper call without waiting for its lock."""
+        proc = self._proc
+        self._proc = None
+        self._logged_in = False
+        self._login_params = None
+        self._user = ""
+        self._close_proc(proc, graceful_wait=0.0)
 
     # ---------- login ----------
     def login(
