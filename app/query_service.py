@@ -388,6 +388,30 @@ class CaxaQueryService:
             if isinstance(value, dict)
         ]
 
+    def part_children_page(
+        self,
+        part_id: int,
+        *,
+        start: int = 0,
+        limit: int = 100,
+    ) -> dict:
+        response = self._call(
+            {
+                "cmd": "part_children_page",
+                "part_id": int(part_id),
+                "start": max(0, int(start)),
+                "limit": max(1, int(limit)),
+            },
+            timeout=180.0,
+        )
+        result = dict(response)
+        result["children"] = [
+            dict(value)
+            for value in response.get("children") or []
+            if isinstance(value, dict)
+        ]
+        return result
+
     def workflows(self, document: dict) -> list[dict]:
         response = self._call(
             {

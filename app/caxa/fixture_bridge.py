@@ -389,11 +389,29 @@ class FixtureBridge:
         if name == "part_children":
             part_id = int(cmd["part_id"])
             part = self.part_by_id[part_id]
+            children = self._part_children(part_id)
             return self._ok(
                 part_id=part_id,
                 identity=part.get("identity") or "",
-                children=self._part_children(part_id),
-                count=len(self._part_children(part_id)),
+                children=children,
+                count=len(children),
+            )
+        if name == "part_children_page":
+            part_id = int(cmd["part_id"])
+            start = max(0, int(cmd.get("start") or 0))
+            limit = max(1, int(cmd.get("limit") or 100))
+            part = self.part_by_id[part_id]
+            children = self._part_children(part_id)
+            page = children[start : start + limit]
+            next_offset = start + len(page)
+            return self._ok(
+                part_id=part_id,
+                identity=part.get("identity") or "",
+                children=page,
+                start=start,
+                next_offset=next_offset,
+                has_more=next_offset < len(children),
+                total_count=len(children),
             )
         if name == "related_objects":
             object_id = int(cmd["object_id"])

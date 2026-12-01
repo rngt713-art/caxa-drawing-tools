@@ -235,6 +235,14 @@ EAP SDK 中对应的只读能力：
 - `part_children(part_id)`：使用 `ObjectStore.NewQuery()` 查询
   `Part2PartLink (1037)` 的 RoleA/RoleB，再读取借用标记与数量。
   481 个子项从高层 `Part.Children()` 的约 `56s` 降到约 `7.5s`，结果数量一致。
+- `part_children_page(part_id, start, limit)`：helper 在进程内保存查询迭代游标，
+  每次只解析一页端对象。`01.10` 的 481 个子项按 40 项分页：
+  第一页约 `3.8s`，后续每页约 `0.32s`，总计约 `7.3s`。Qt 树在第一页返回后
+  立即显示，并持续追加后续页。
+
+原生客户端更快是因为它在一条 SQL 中直接 JOIN 出 Link 和子 Part 身份/名称；
+EAP 稳定接口仍需逐链接解析 RoleB 端对象，这是当前第一页约 3-4 秒的主要差异。
+生产工具继续使用 EAP SDK，不复制客户端 1433 直连和数据库凭据。
 
 生产实现不得依赖客户端 SQL Server 直连，也不得保存数据库账号。Qt 预览版使用
 上述 EAP 命令按节点后台加载，并持久化到本机只读设计树缓存。

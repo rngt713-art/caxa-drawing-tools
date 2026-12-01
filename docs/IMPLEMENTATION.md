@@ -249,6 +249,8 @@ app/
 - 首屏只同步 `product_folder_index`。展开目录调用
   `products_in_folder`，展开产品调用 `product_root_parts`，展开零件调用
   `part_children`；每次只读取一个直接层级。
+- 大量 Part 子项使用 `part_children_page`，默认每页 40 项。helper 保存当前查询
+  迭代游标，Qt 每收到一页立即追加节点并继续后台读取下一页。
 - `part_children` 使用 `Part2PartLink(1037)` 的 EAP 高级查询，不再调用会枚举
   所有子对象完整属性的高层 `Part.Children()`。
 - 设计树节点保存 `kind/object_id/identity/name/reference/parent_id`，点击 Part

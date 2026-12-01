@@ -127,5 +127,5 @@ Python 回归。CAXA SDK、COM、权限、弹窗、缓存刷新、真实写入�
 - 查询结果右键新增“定位到设计树位置”。
 - 新增 helper 命令 `products_in_folder` 和 `part_children`。
 - 现场性能：目录 76 项约 1.6s；目录产品约 0.1s；产品根 Part 约 1.3s；
-  481 个 Part 子项约 7.5s。
+  481 个 Part 子项约 7.5s；40 项一页后第一页约 3.8s，后续每页约 0.32s。
 - 当前全量单测 288 项通过；Qt 夹具 UI 5 项通过；helper x86 编译通过。

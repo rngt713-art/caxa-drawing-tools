@@ -125,6 +125,16 @@ class FixtureBridgeTests(unittest.TestCase):
             )
             self.assertEqual(navigation["part"]["object_id"], 100)
             self.assertEqual(navigation["children"][0]["child_id"], 101)
+            child_page = bridge.call(
+                {
+                    "cmd": "part_children_page",
+                    "part_id": 100,
+                    "start": 0,
+                    "limit": 20,
+                }
+            )
+            self.assertEqual(child_page["children"][0]["child_id"], 101)
+            self.assertFalse(child_page["has_more"])
             documents = bridge.call(
                 {"cmd": "query_part_documents", "part_id": 100}
             )

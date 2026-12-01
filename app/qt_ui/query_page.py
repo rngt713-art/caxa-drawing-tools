@@ -1058,6 +1058,16 @@ class QtQueryPage(QWidget):
             self.design_refresh_button.setEnabled(True)
             self.design_status_label.setText(str(exc))
             return
+        if kind == "part":
+            self._load_design_part_children_pages(
+                item,
+                row,
+                settings,
+                request_id,
+                node_id,
+                part_id,
+            )
+            return
 
         def _worker():
             service = self._service_instance()
@@ -1119,6 +1129,111 @@ class QtQueryPage(QWidget):
             parent=self,
             name="caxa-qt-design-tree-children",
         )
+
+    def _load_design_part_children_pages(
+        self,
+        item: QTreeWidgetItem,
+        row: dict[str, Any],
+        settings: dict[str, Any],
+        request_id: int,
+        node_id: str,
+        part_id: int,
+    ) -> None:
+        cache = self._design_cache
+        if cache is None:
+            return
+        page_size = 40
+
+        def load_page(start: int) -> None:
+            if self._closed or request_id != self._design_request:
+                return
+
+            def worker():
+                service = self._service_instance()
+                service.connect(settings)
+                return service.part_children_page(
+                    part_id,
+                    start=start,
+                    limit=page_size,
+                )
+
+            def done(page):
+                if self._closed or request_id != self._design_request:
+                    return
+                children = page.get("children") or []
+                if start == 0:
+                    cache.replace_part_children(node_id, children)
+                else:
+                    cache.append_part_children(node_id, children)
+                current = self._design_nodes.get(node_id)
+                if current is None:
+                    return
+                if start == 0:
+                    current.takeChildren()
+                for child in children:
+                    child_id = int(
+                        child.get("child_id")
+                        or child.get("object_id")
+                        or 0
+                    )
+                    child_node_id = design_tree.part_node_id(
+                        node_id,
+                        child_id,
+                    )
+                    if child_node_id in self._design_nodes:
+                        continue
+                    cached = cache.node(child_node_id)
+                    if cached is not None:
+                        self._design_item_for_row(cached, current)
+                total = int(page.get("total_count") or 0)
+                next_offset = int(
+                    page.get("next_offset") or (start + len(children))
+                )
+                self.design_status_label.setText(
+                    "正在加载 %s：%d / %d 个直接子项…"
+                    % (
+                        row.get("identity") or row.get("name") or "",
+                        next_offset,
+                        total,
+                    )
+                )
+                if page.get("has_more"):
+                    QTimer.singleShot(
+                        0,
+                        lambda offset=next_offset: load_page(offset),
+                    )
+                    return
+                self._design_loading = False
+                self.design_tree.unsetCursor()
+                self.design_refresh_button.setEnabled(True)
+                self.design_status_label.setText(
+                    "已加载 %s 的 %d 个直接子项。"
+                    % (
+                        row.get("identity") or row.get("name") or "",
+                        next_offset,
+                    )
+                )
+
+            def error(exc):
+                if self._closed or request_id != self._design_request:
+                    return
+                self._design_loading = False
+                self.design_tree.unsetCursor()
+                self.design_refresh_button.setEnabled(True)
+                self.design_status_label.setText(
+                    "读取设计树子项失败；已保留前 %d 项：%s"
+                    % (start, exc)
+                )
+
+            run_in_daemon(
+                worker,
+                on_result=done,
+                on_error=error,
+                parent=self,
+                name="caxa-qt-design-tree-part-page",
+            )
+
+        load_page(0)
 
     def _sync_design_tree(
         self,

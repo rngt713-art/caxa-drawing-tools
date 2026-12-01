@@ -67,6 +67,30 @@ class CaxaHelper
     static List<object> _productFolderPathErrors;
     static List<object> _productFolderIndexRows;
     static List<object> _productFolderIndexErrors;
+    static readonly Dictionary<int, PartChildrenCursor> _partChildrenCursors =
+        new Dictionary<int, PartChildrenCursor>();
+
+    class PartChildrenCursor
+    {
+        public object Query;
+        public object Result;
+        public System.Collections.IEnumerator Enumerator;
+        public object Pending;
+        public int NextOffset;
+        public int TotalCount;
+    }
+
+    static void ClearPartChildrenCursors()
+    {
+        foreach (var cursor in _partChildrenCursors.Values)
+        {
+            try { (cursor.Enumerator as IDisposable).Dispose(); } catch { }
+            cursor.Enumerator = null;
+            cursor.Result = null;
+            cursor.Query = null;
+        }
+        _partChildrenCursors.Clear();
+    }
 
     static Dictionary<string, object> Ok(object extra = null)
     {
@@ -622,6 +646,7 @@ class CaxaHelper
         string user = (string)a["user"];
         string pass = (string)a["password"];
         EnsureCaxaDependencyPath(FindPlmComApiDll());
+        ClearPartChildrenCursors();
         if (_svc == null) _svc = new EAPService();
         // 新进程/换账号都要重新登录；旧会话先结束，避免残留身份。
         try
@@ -689,6 +714,7 @@ class CaxaHelper
         _productFolderPathErrors = null;
         _productFolderIndexRows = null;
         _productFolderIndexErrors = null;
+        ClearPartChildrenCursors();
         return Ok();
     }
 
@@ -2225,12 +2251,9 @@ class CaxaHelper
             {
                 var link = raw as
                     CAXA.A5.EAP.CommonLibrary.Session.ObjectStore.ICaxLinkObject;
-                if (link == null || link.RoleAObject == null ||
-                    link.RoleBObject == null)
+                if (link == null || link.RoleBObject == null)
                     continue;
-                var roleA = link.RoleAObject;
                 var child = link.RoleBObject;
-                if (roleA.ObjectId != partId) continue;
                 bool reference = false;
                 string quantityText = "";
                 try
@@ -2266,6 +2289,159 @@ class CaxaHelper
         catch (Exception ex)
         {
             return Err("part children query error: " + ex.Message);
+        }
+    }
+
+    static Dictionary<string, object> BuildPartChildRow(int partId, object raw)
+    {
+        var link = raw as
+            CAXA.A5.EAP.CommonLibrary.Session.ObjectStore.ICaxLinkObject;
+        if (link == null || link.RoleBObject == null)
+            return null;
+        var child = link.RoleBObject;
+        bool reference = false;
+        string quantityText = "";
+        try
+        {
+            string referenceText = link.GetValueAsString("reference");
+            if (string.IsNullOrEmpty(referenceText))
+                referenceText = link.GetValueAsString("Reference");
+            if (!string.IsNullOrEmpty(referenceText))
+                bool.TryParse(referenceText, out reference);
+        }
+        catch { }
+        try { quantityText = link.GetValueAsString("AssemblyQuantity"); }
+        catch { }
+        return new Dictionary<string, object>
+        {
+            { "child_id", child.ObjectId },
+            { "child_identity", child.GetValueAsString("IdentityNo") ?? "" },
+            { "child_name", child.GetValueAsString("name") ?? "" },
+            { "reference", reference },
+            { "quantity", quantityText },
+            { "link_id", link.ObjectId },
+            { "link_class_id", 1037 }
+        };
+    }
+
+    static Dictionary<string, object> CmdPartChildrenPage(
+        Dictionary<string, object> a)
+    {
+        if (_svc == null || !_svc.HasLogin) return Err("not logged in");
+        int partId = Convert.ToInt32(a["part_id"]);
+        int start = a.ContainsKey("start") ? Math.Max(0, Convert.ToInt32(a["start"])) : 0;
+        int limit = a.ContainsKey("limit")
+            ? Math.Max(1, Math.Min(500, Convert.ToInt32(a["limit"])))
+            : 100;
+        IEAPPartEntity parent = _svc.GetPart(partId);
+        if (parent == null) return Err("part not found: " + partId);
+        var engine = CAXA.A5.EAP.CommonLibrary.EAPLibEngine.Instance;
+        var session = engine != null ? engine.CurSession : null;
+        if (session == null) return Err("session unavailable");
+        var totalTimer = Stopwatch.StartNew();
+        bool reused = false;
+        long queryMilliseconds = 0;
+        try
+        {
+            PartChildrenCursor cursor = null;
+            bool hasCursor = _partChildrenCursors.TryGetValue(
+                partId, out cursor);
+            bool reset = start == 0 || !hasCursor ||
+                cursor.NextOffset != start;
+            if (reset)
+            {
+                if (cursor != null)
+                {
+                    try { (cursor.Enumerator as IDisposable).Dispose(); }
+                    catch { }
+                }
+                var store = session.ObjectStore;
+                var query = store.NewQuery();
+                var condition = query.QueryCondition;
+                condition.QueriedClassID = 1037;
+                var where = store.NewQueryWhere();
+                where.QueryRoleType =
+                    CAXA.A5.EAP.CommonLibrary.Session.ObjectStore.EnumQueryRoleTypes.QueryRoleA;
+                where.ClassName = "Part";
+                where.PropertyName = "IdentityNo";
+                where.OperatorType =
+                    CAXA.A5.EAP.CommonLibrary.Session.ObjectStore.EnumWhereOperatorTypes.OP_Equal;
+                where.OperatorValue = parent.IdentityNo ?? "";
+                var rawProperty = where.GetType().GetProperty("RawQueryWhere");
+                var rawWhere = rawProperty != null
+                    ? rawProperty.GetValue(where, null) as
+                        Interop.EAPLib.CxDalWhereClause
+                    : null;
+                if (rawWhere == null)
+                    return Err("query where conversion failed");
+                rawWhere.queried_class_role_name = "SubAssemblyPart";
+                rawWhere.class_name = "Part";
+                rawWhere.role_name = "ParentAssemblyPart";
+                rawWhere.property_name = "IdentityNo";
+                condition.AddWhere(where);
+                var queryTimer = Stopwatch.StartNew();
+                if (!query.Run())
+                    return Err("part children query returned false");
+                queryTimer.Stop();
+                queryMilliseconds = queryTimer.ElapsedMilliseconds;
+                var result = query.QueryResult;
+                var values = result != null
+                    ? result.GetAllObjectBases() as System.Collections.IEnumerable
+                    : null;
+                if (values == null)
+                    return Err("part children result unavailable");
+                cursor = new PartChildrenCursor
+                {
+                    Query = query,
+                    Result = result,
+                    Enumerator = values.GetEnumerator(),
+                    NextOffset = 0,
+                    TotalCount = result.Count
+                };
+                _partChildrenCursors[partId] = cursor;
+                while (cursor.NextOffset < start && cursor.Enumerator.MoveNext())
+                    cursor.NextOffset++;
+            }
+            else
+            {
+                reused = true;
+            }
+
+            var rows = new List<object>();
+            while (rows.Count < limit)
+            {
+                object raw = cursor.Pending;
+                cursor.Pending = null;
+                if (raw == null)
+                {
+                    if (!cursor.Enumerator.MoveNext()) break;
+                    raw = cursor.Enumerator.Current;
+                }
+                cursor.NextOffset++;
+                var row = BuildPartChildRow(partId, raw);
+                if (row != null) rows.Add(row);
+            }
+            if (cursor.Pending == null && cursor.Enumerator.MoveNext())
+                cursor.Pending = cursor.Enumerator.Current;
+            bool hasMore = cursor.Pending != null;
+            totalTimer.Stop();
+            return Ok(new Dictionary<string, object>
+            {
+                { "part_id", partId },
+                { "identity", parent.IdentityNo ?? "" },
+                { "children", rows },
+                { "start", start },
+                { "next_offset", cursor.NextOffset },
+                { "has_more", hasMore },
+                { "total_count", cursor.TotalCount },
+                { "cursor_reused", reused },
+                { "query_ms", queryMilliseconds },
+                { "elapsed_ms", totalTimer.ElapsedMilliseconds }
+            });
+        }
+        catch (Exception ex)
+        {
+            return Err("part children page error: " + ex.Message);
         }
     }
 
@@ -5768,6 +5944,8 @@ class CaxaHelper
                                     resp = CmdClassAttributes(req); break;
                                 case "part_info": resp = CmdPartInfo(req); break;
                                 case "part_children": resp = CmdPartChildren(req); break;
+                                case "part_children_page":
+                                    resp = CmdPartChildrenPage(req); break;
                                 case "create_part": resp = CmdCreatePart(req); break;
                                 case "ensure_part_material_code":
                                     resp = CmdEnsurePartMaterialCode(req); break;

@@ -647,3 +647,67 @@ class DesignTreeCache:
                 connection.rollback()
                 raise
         return {"children": len(child_rows)}
+
+    def append_part_children(
+        self,
+        parent_node_id: str,
+        children: Iterable[dict],
+    ) -> dict:
+        now = int(time.time())
+        child_rows = [
+            dict(value) for value in children if isinstance(value, dict)
+        ]
+        with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                for value in child_rows:
+                    child_id = int(
+                        value.get("child_id")
+                        or value.get("sub_id")
+                        or value.get("object_id")
+                        or 0
+                    )
+                    if child_id <= 0:
+                        continue
+                    node_id = part_node_id(parent_node_id, child_id)
+                    reference = bool(value.get("reference"))
+                    identity = _text(
+                        value.get("child_identity")
+                        or value.get("identity")
+                    )
+                    name = _text(
+                        value.get("child_name") or value.get("name")
+                    )
+                    data = dict(value)
+                    data.update(
+                        {
+                            "kind": "part",
+                            "object_id": child_id,
+                            "identity": identity,
+                            "name": name,
+                            "reference": reference,
+                        }
+                    )
+                    connection.execute(
+                        "INSERT OR REPLACE INTO nodes("
+                        "node_id,parent_id,kind,object_id,identity,name,"
+                        "reference,sort_key,data_json,updated_at"
+                        ") VALUES(?,?,?,?,?,?,?,?,?,?)",
+                        (
+                            node_id,
+                            parent_node_id,
+                            "part",
+                            child_id,
+                            identity,
+                            name,
+                            1 if reference else 0,
+                            identity.casefold() + "|" + name.casefold(),
+                            json.dumps(data, ensure_ascii=False),
+                            now,
+                        ),
+                    )
+                connection.commit()
+            except Exception:
+                connection.rollback()
+                raise
+        return {"children": len(child_rows)}
