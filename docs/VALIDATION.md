@@ -37,6 +37,19 @@
 | `app/caxa/caxa_helper/caxa_helper.exe` | `d44ebd62a02152ebcdc38e93d74e8bf1c11dc10357711d5872da82a0333edf69` | 基于 CAXA 2011r3 引用编通的 x86 helper |
 | `dist/CAXA-Drawing-Uploader-Qt6-Preview.exe` | `fd3646c97242edeace6656013c3f5de6552b37cae1a22ef1f6b3a17a4f3f0713` | `-EN` 工艺文档与人工整机覆盖修复后的本地预览 EXE |
 
+### 1.2 最新远端审计基线（2026-12-02）
+
+- 分支：`feat/qt6-frontend`
+- 远端/本地 HEAD：
+  `2565702 chore(release): harden v1.4.0 from full audit and prepare pre-release`
+- 源码版本：`VERSION` 与 `app/version.py` 均为 `1.4.0`。
+- helper 源码 SHA-256：
+  `20759128b187235865ec0a91896751fdba08956821308821a9e5701fdaef1807`
+- helper EXE SHA-256：
+  `bdba92c8e4daab7d572a019ec8802449772836ee71a10ae92e92026cb743befb`
+- 本地预览 `v1.4.0-qt6-preview.5` SHA-256：
+  `b3124f46a2372b634f916fcf012acdf6de6e74bee12a348230b0741e093f2d3e`
+
 ---
 
 ## 2. 当前离线全量验证（2026-11-30）
@@ -228,6 +241,31 @@
 - 人工覆盖与当前推导值/确认值绑定，图号或整机号更新后旧授权失效。
 - 新增 bundle 校验和 Qt 编辑框回归后，全量单元测试 `297` 项通过；
   `compileall` 通过。
+
+### 2.9 2026-12-02 v1.4.0 远端审计验证
+
+- `914afd2`：设计树 SQL、缓存完整性、取消、helper 进程清理和 Qt6 UX 加固。
+- `3f9721a`：新增脱敏诊断包、ERP/Excel 图号清单导出、设计树排序。
+- `2565702`：更新器 HTTPS 重定向与缓存完整性加固、构建版本一致性、窗口关闭
+  防护和上传编辑关系同步。
+- 当前 HEAD 验证：
+  - 单元测试 `325` 项通过；
+  - 边界/C# 源码验收 `9` 项通过；
+  - 真实 Tk UI `49` 项、工艺 Tk UI `2` 项通过；
+  - `python -m compileall -q app tests` 通过。
+- 尚未在拉取后重新构建和冒烟当前 `1.4.0` 预览 EXE。
+
+### 2.10 2026-12-02 OF 系列产品排序修复
+
+- 现象：`OFT114` 出现在 `OFT110` 之前，随后才是 `OFT110–113、115`。
+- 缓存证据：`OFT114` 的 `identity=03.OF.015-06012`，而相邻产品
+  `identity` 为空或 `OFT111`；界面显示的是产品 `name`。
+- 根因：产品节点使用隐藏 `identity` 作为排序键，导致有 `03.*` 代号的产品被
+  排到名称形产品之前。
+- 修复：`design_tree.sort_design_rows()` 对产品使用 `name` 排序；零件继续使用
+  `identity`，目录继续使用名称。
+- 回归：新增 `OFT110/OFT111/OFT114/OFT115` 混合 identity 测试；全量 325 项
+  单元测试及 `compileall` 通过；helper x86、预览 EXE 重建和启动冒烟通过。
 
 ## 3. 真机验证状态矩阵
 

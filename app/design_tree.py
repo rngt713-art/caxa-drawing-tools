@@ -49,11 +49,11 @@ def sort_design_rows(rows: Iterable[dict], mode: str = "ascii_asc") -> list[dict
         name = _text(row.get("name"))
         nid = _text(row.get("node_id"))
         if sort_mode in ("ascii_asc", "ascii_desc"):
-            if kind == "folder":
+            if kind in ("folder", "product"):
                 return (name, ident, nid)
             return (ident, name, nid)
         if sort_mode in ("alpha_asc", "alpha_desc"):
-            if kind == "folder":
+            if kind in ("folder", "product"):
                 return (name.casefold(), name, ident.casefold(), nid)
             return (ident.casefold(), ident, name.casefold(), name, nid)
         # caxa_order

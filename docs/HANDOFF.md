@@ -1,6 +1,6 @@
 # 项目交接记录（HANDOFF）
 
-**状态**：正式版本为 **`v1.3.3`**，GitHub Release 已发布。Release 目标远端
+**状态**：正式 GitHub Release 仍为 **`v1.3.3`**。Release 目标远端
 提交为 `7bcb90ba7b3d4f0fe0c011f772c83b331ee3eea6`，内容树与本地代码提交
 `7fc1b3f` 一致；后续文档提交继续推进 `main`。
 
@@ -19,17 +19,19 @@
 
 > 继续改代码、重构或处理外部评审前，请先读 [`BUSINESS_REQUIREMENTS.md`](BUSINESS_REQUIREMENTS.md)、[`IMPLEMENTATION.md`](IMPLEMENTATION.md)，涉及 helper/CAXA 接口时加读 [`CAXA_INTERNALS.md`](CAXA_INTERNALS.md)。
 
-## 当前 Qt6 预览分支（2026-12-01）
+## 当前 Qt6 预览分支（2026-12-02）
 
 - 分支：`feat/qt6-frontend`
 - 最新已推送提交：
-  `52dbc1a fix(upload): validate parents and process document suffixes`
-- 本地与 `origin/feat/qt6-frontend` 均指向 `52dbc1a`。
-- 状态：功能完成，待业务现场小批验收；尚未提升版本或发布正式 Release。
-- `VERSION` 与 `app/version.py` 仍为 `1.3.3`。本地验收包以
-  `outputs/release-v1.4.0-qt6-preview.4/` 标识，不能视为正式 `v1.4.0`。
+  `2565702 chore(release): harden v1.4.0 from full audit and prepare pre-release`
+- 本地与 `origin/feat/qt6-frontend` 均指向 `2565702`。
+- 状态：`1.4.0` 预发布审计完成，待工作机现场小批验收和正式 Release。
+- `VERSION` 与 `app/version.py` 均为 `1.4.0`。
+- 本地新增产品排序修复（尚未推送）：产品节点按界面显示名称排序，不再按可能
+  是 `03.*` 或空值的隐藏 `identity` 排序；零件仍按图号排序。
 - 关键能力：PySide6 上传/查询页、逐级设计树、账号隔离 SQLite 缓存、查询结果
-  反向定位、图号/名称混合查询和查询取消。
+  反向定位、图号/名称混合查询、查询取消、脱敏诊断包、ERP/Excel 图号清单导出
+  和设计树排序。
 - Part 直接子项优先复用 CAXA `CxDalDatabaseMgr` 固定只读 JOIN，`01.10`
   的 481 子项约 `0.03s`；SQL 失败回退 EAP 分页。
 - Part 搜索通过 `search_parts_sql` 同时匹配 `IdentityNo` 与 `name`，排序为
@@ -46,11 +48,13 @@
   `BUSINESS_REQUIREMENTS.md` 已写明，不得扩展为通用 SQL 接口。
 - 当前预览工件：
   - helper 源码 SHA-256
-    `4f99727e97c0b1b0bdddb54c1557be06f7eb8e4ee2c2423dff154a94e2daee9c`
+    `20759128b187235865ec0a91896751fdba08956821308821a9e5701fdaef1807`
   - helper EXE SHA-256
-    `d44ebd62a02152ebcdc38e93d74e8bf1c11dc10357711d5872da82a0333edf69`
+    `bdba92c8e4daab7d572a019ec8802449772836ee71a10ae92e92026cb743befb`
+  - 当前本地预览 EXE：
+    `outputs/release-v1.4.0-qt6-preview.5/CAXA-Drawing-Uploader-v1.4.0-qt6-preview.5.exe`
   - 预览 EXE SHA-256
-    `fd3646c97242edeace6656013c3f5de6552b37cae1a22ef1f6b3a17a4f3f0713`
+    `b3124f46a2372b634f916fcf012acdf6de6e74bee12a348230b0741e093f2d3e`
 - 下一步按 [`BUILD_AND_TEST.md`](BUILD_AND_TEST.md) §4.3 完成现场小批验收；
   详细证据见 [`VALIDATION.md`](VALIDATION.md) §1.1、§2.5、§2.6。
 
@@ -68,6 +72,20 @@
   体积、启动速度、稳定性和部署复杂度为目标重新选型。
 - 迁移前继续维护当前 Qt6 主线，不拆出 Rust 通信层，也不把关系分类、上传
   状态机和恢复规则迁出 Python。
+
+### 正式版分发策略：签名 + onedir
+
+- 当前 Qt6 预览阶段继续使用 PyInstaller onefile，不专门修复退出时偶发的
+  `Failed to remove temporary directory: ...\_MEI...` 警告。
+- 该警告来自引导器清理临时解压目录时仍有子进程或文件句柄占用，已记录为
+  已知退出清理竞争，不影响已验证的 CAXA 上传结果。
+- 正式版计划先进行数周现场测试并收敛缺陷，再切换为 **Authenticode 签名 +
+  onedir 分发**。
+- 正式构建应同时签名主程序、helper 及需要签名的随包可执行文件，并使用安装包
+  或压缩目录交付，保留桌面/开始菜单快捷方式。
+- onedir 目标是消除每次启动解压、降低杀毒扫描和启动延迟，并从根本上避免
+  `_MEI` 临时目录清理警告；版本升级改用安装目录受控更新。
+- 在正式切换前，继续使用 onefile 预览包收集现场问题，不改变当前分发方式。
 
 ---
 
@@ -180,8 +198,10 @@ Python 回归。CAXA SDK、COM、权限、弹窗、缓存刷新、真实写入�
 - 现场性能：目录 76 项约 1.6s；目录产品约 0.1s；产品根 Part 约 1.3s；
   `01.10` 的 481 个直接子项通过 CAXA 只读数据库约 0.03s。
 - EAP 40 项分页保留为回退：第一页约 3.8s，后续每页约 0.32s。
-- 当前全量单测 297 项通过；Qt 夹具 UI 6 项、真实 Tk UI 49 项、工艺 Tk UI
-  2 项通过；helper x86 编译和预览 EXE 启动冒烟通过。
+- 当前全量单测 325 项通过；真实 Tk UI 49 项、工艺 Tk UI 2 项通过；
+  边界验收 9 项和 `compileall` 通过。最新 HEAD 尚未重新构建预览 EXE。
+- 产品排序修复后在 `2565702` 基础上再次通过 325 项单测和 `compileall`；
+  helper x86、预览 EXE 重建和 12 秒启动冒烟通过。
 - 名称查询改为 `search_parts_sql` 固定只读查询，图号/名称同时子串匹配；
   纯中文正常路径不再递归扫描全产品树。SQL 不可用时才回退 EAP。
 - 查询期间按钮切换为“取消”，会终止在途 helper 并恢复输入；下一次查询重新登录。

@@ -175,6 +175,10 @@ Qt6 预览版在 T7 基础上追加以下检查：
 
 **仅在工作机真机小批验收全部通过后**执行以下步骤：
 
+> 正式版分发基线：现场测试数周并完成缺陷收敛后，由 onefile 切换为
+> **Authenticode 签名 + onedir 安装包**。当前预览阶段继续使用 onefile；
+> `_MEI` 临时目录清理警告暂作为已知退出时序问题，不在预览阶段单独修复。
+
 1. 同步更新仓库根目录 [`VERSION`](../VERSION) 与 [`app/version.py`](../app/version.py) 为目标语义化版本号 `X.Y.Z`。
 2. 在纯净工作树提交改动，确认未夹带 `vendor/`、本地配置或测试缓存，打 annotated tag `vX.Y.Z`。
 3. 在具备有效 `vendor/caxa-2011r3/`（或真机 CAXA 引用）的环境下执行 `.\build_all.ps1 -All -Force` 生成最终 `图纸上传助手.exe`，记录其 SHA-256。

@@ -338,6 +338,51 @@ class DesignTreeCacheTests(unittest.TestCase):
         )
         self.assertEqual([r["node_id"] for r in sorted_rows], ["p1"])
 
+        product_rows = [
+            {
+                "node_id": "p114",
+                "kind": "product",
+                "identity": "03.OF.015-06012",
+                "name": "OFT114",
+            },
+            {
+                "node_id": "p110",
+                "kind": "product",
+                "identity": "",
+                "name": "OFT110",
+            },
+            {
+                "node_id": "p111",
+                "kind": "product",
+                "identity": "OFT111",
+                "name": "OFT111",
+            },
+            {
+                "node_id": "p115",
+                "kind": "product",
+                "identity": "03.OF.005-06012",
+                "name": "OFT115",
+            },
+        ]
+        self.assertEqual(
+            [
+                row["name"]
+                for row in design_tree.sort_design_rows(
+                    product_rows, "ascii_asc"
+                )
+            ],
+            ["OFT110", "OFT111", "OFT114", "OFT115"],
+        )
+        self.assertEqual(
+            [
+                row["name"]
+                for row in design_tree.sort_design_rows(
+                    product_rows, "alpha_asc"
+                )
+            ],
+            ["OFT110", "OFT111", "OFT114", "OFT115"],
+        )
+
         with _support.temp_dir("design_tree_root_prod_") as root:
             cache = design_tree.DesignTreeCache(
                 os.path.join(root, "tree.sqlite3"),
