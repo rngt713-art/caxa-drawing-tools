@@ -19,16 +19,16 @@
 
 > 继续改代码、重构或处理外部评审前，请先读 [`BUSINESS_REQUIREMENTS.md`](BUSINESS_REQUIREMENTS.md)、[`IMPLEMENTATION.md`](IMPLEMENTATION.md)，涉及 helper/CAXA 接口时加读 [`CAXA_INTERNALS.md`](CAXA_INTERNALS.md)。
 
-## 当前 Qt6 预览分支（2026-12-02）
+## 当前 Qt6 预览分支（2026-12-03）
 
 - 分支：`feat/qt6-frontend`
-- 最新已推送提交：
-  `2565702 chore(release): harden v1.4.0 from full audit and prepare pre-release`
-- 本地与 `origin/feat/qt6-frontend` 均指向 `2565702`。
+- 当前已推送基线：
+  `f27ac2c fix(qt): sort design products by display name`
 - 状态：`1.4.0` 预发布审计完成，待工作机现场小批验收和正式 Release。
 - `VERSION` 与 `app/version.py` 均为 `1.4.0`。
-- 本地新增产品排序修复（尚未推送）：产品节点按界面显示名称排序，不再按可能
-  是 `03.*` 或空值的隐藏 `identity` 排序；零件仍按图号排序。
+- `f27ac2c` 已将产品节点改为按显示名称排序；零件仍按图号排序。
+- 本轮待提交修复：查询属性表支持鼠标拖选和显式复制菜单；复用上传页配置
+  发起查询时保存上传页当前连接设置，并合并最新配置文件，避免覆盖查询页设置。
 - 关键能力：PySide6 上传/查询页、逐级设计树、账号隔离 SQLite 缓存、查询结果
   反向定位、图号/名称混合查询、查询取消、脱敏诊断包、ERP/Excel 图号清单导出
   和设计树排序。
@@ -52,9 +52,9 @@
   - helper EXE SHA-256
     `bdba92c8e4daab7d572a019ec8802449772836ee71a10ae92e92026cb743befb`
   - 当前本地预览 EXE：
-    `outputs/release-v1.4.0-qt6-preview.5/CAXA-Drawing-Uploader-v1.4.0-qt6-preview.5.exe`
+    `outputs/release-v1.4.0-qt6-preview.8/CAXA-Drawing-Uploader-v1.4.0-qt6-preview.8.exe`
   - 预览 EXE SHA-256
-    `b3124f46a2372b634f916fcf012acdf6de6e74bee12a348230b0741e093f2d3e`
+    `9a087d30feec53d3e37fab860ea04514a5fcbdb6feb3a3408d1bab11b0fb5929`
 - 下一步按 [`BUILD_AND_TEST.md`](BUILD_AND_TEST.md) §4.3 完成现场小批验收；
   详细证据见 [`VALIDATION.md`](VALIDATION.md) §1.1、§2.5、§2.6。
 
@@ -198,10 +198,10 @@ Python 回归。CAXA SDK、COM、权限、弹窗、缓存刷新、真实写入�
 - 现场性能：目录 76 项约 1.6s；目录产品约 0.1s；产品根 Part 约 1.3s；
   `01.10` 的 481 个直接子项通过 CAXA 只读数据库约 0.03s。
 - EAP 40 项分页保留为回退：第一页约 3.8s，后续每页约 0.32s。
-- 当前全量单测 325 项通过；真实 Tk UI 49 项、工艺 Tk UI 2 项通过；
+- 当前全量单测 328 项通过；真实 Tk UI 49 项、工艺 Tk UI 2 项通过；
   边界验收 9 项和 `compileall` 通过。最新 HEAD 尚未重新构建预览 EXE。
-- 产品排序修复后在 `2565702` 基础上再次通过 325 项单测和 `compileall`；
-  helper x86、预览 EXE 重建和 12 秒启动冒烟通过。
+- 产品排序修复后在 `2565702` 基础上再次通过 328 项单测和 `compileall`；
+  属性复制与配置持久化后再通过 328 项；预览 EXE 重建和 12 秒启动冒烟通过。
 - 名称查询改为 `search_parts_sql` 固定只读查询，图号/名称同时子串匹配；
   纯中文正常路径不再递归扫描全产品树。SQL 不可用时才回退 EAP。
 - 查询期间按钮切换为“取消”，会终止在途 helper 并恢复输入；下一次查询重新登录。

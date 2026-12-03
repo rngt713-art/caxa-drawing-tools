@@ -92,6 +92,7 @@ class QtQueryPage(QWidget):
         self._lower_request = 0
         self._preview_request = 0
         self._doc_generation = 0
+        self._saved_reuse_connection_signature = None
 
         self._navigation: dict[str, Any] | None = None
         self._root_navigation: dict[str, Any] | None = None
@@ -684,12 +685,12 @@ class QtQueryPage(QWidget):
         table.setHorizontalHeaderLabels(["属性", "值"])
         table.setAlternatingRowColors(True)
         table.setSelectionBehavior(
-            QAbstractItemView.SelectionBehavior.SelectRows
+            QAbstractItemView.SelectionBehavior.SelectItems
         )
         table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         table.verticalHeader().setVisible(False)
-        table.setSortingEnabled(True)
+        table.setSortingEnabled(False)
         table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
 
         header = table.horizontalHeader()
@@ -2578,12 +2579,31 @@ class QtQueryPage(QWidget):
             raise QueryServiceError("CAXA 端口必须是数字") from exc
         if not server_ip or port <= 0 or not user:
             raise QueryServiceError("请填写完整的 CAXA 服务器、端口和用户名")
-        return {
+        settings = {
             "server_ip": server_ip,
             "server_port": port,
             "user": user,
             "password": password,
         }
+        if self.reuse_check.isChecked():
+            signature = (
+                settings["server_ip"],
+                settings["server_port"],
+                settings["user"],
+                settings["password"],
+            )
+            if signature != self._saved_reuse_connection_signature:
+                saver = getattr(
+                    self._upload_page, "save_current_settings", None
+                )
+                if callable(saver):
+                    result = saver()
+                    if result is False:
+                        raise QueryServiceError(
+                            "无法保存上传页连接配置，已停止连接 CAXA"
+                        )
+                self._saved_reuse_connection_signature = signature
+        return settings
 
     def _save_independent_config(self) -> None:
         try:
@@ -3875,12 +3895,66 @@ class QtQueryPage(QWidget):
             row = table.rowCount()
             table.insertRow(row)
             val_text = str(value) if value not in (None, "") else "-"
-            name_item = _SortableTableItem(str(name), str(name).casefold())
-            val_item = _SortableTableItem(val_text, val_text.casefold())
+            name_item = QTableWidgetItem("")
+            name_item.setData(Qt.ItemDataRole.UserRole, str(name))
+            val_item = QTableWidgetItem("")
+            val_item.setData(Qt.ItemDataRole.UserRole, val_text)
             table.setItem(row, 0, name_item)
             table.setItem(row, 1, val_item)
-        table.setSortingEnabled(True)
+            for column, text in ((0, str(name)), (1, val_text)):
+                editor = QLineEdit(text, table)
+                editor.setReadOnly(True)
+                editor.setFrame(False)
+                editor.setCursorPosition(0)
+                editor.setToolTip(text)
+                editor.setContextMenuPolicy(
+                    Qt.ContextMenuPolicy.CustomContextMenu
+                )
+                editor.customContextMenuRequested.connect(
+                    lambda pos, target=editor, target_row=row: (
+                        self._show_prop_editor_menu(
+                            target, target_row, pos
+                        )
+                    )
+                )
+                editor.setStyleSheet(
+                    "QLineEdit { border: 0; background: transparent; "
+                    "padding: 0 4px; selection-background-color: #7cc4df; "
+                    "selection-color: #102331; }"
+                )
+                copy_sc = QShortcut(
+                    QKeySequence.StandardKey.Copy,
+                    editor,
+                    context=Qt.ShortcutContext.WidgetShortcut,
+                )
+                copy_sc.activated.connect(editor.copy)
+                table.setCellWidget(row, column, editor)
         self.lower_stack.setCurrentWidget(table)
+
+    def _show_prop_editor_menu(
+        self, editor: QLineEdit, row: int, pos
+    ) -> None:
+        menu = QMenu(editor)
+        selected = editor.selectedText()
+        copy_selected = menu.addAction(
+            "复制选中文字"
+            if selected
+            else "复制当前文字"
+        )
+        copy_value = menu.addAction("复制属性值")
+        copy_pair = menu.addAction("复制属性与值")
+        select_all = menu.addAction("全选")
+        chosen = menu.exec(editor.mapToGlobal(pos))
+        if chosen is copy_selected:
+            self._copy_text_to_clipboard(selected or editor.text())
+        elif chosen is copy_value:
+            self.props_table.setCurrentCell(row, 1)
+            self._copy_prop_row("value")
+        elif chosen is copy_pair:
+            self.props_table.setCurrentCell(row, 1)
+            self._copy_prop_row("pair")
+        elif chosen is select_all:
+            editor.selectAll()
 
     def _show_props_menu(self, pos) -> None:
         item = self.props_table.itemAt(pos)
@@ -3892,15 +3966,25 @@ class QtQueryPage(QWidget):
     def _copy_prop_row(self, mode: str) -> None:
         row = self.props_table.currentRow()
         if row < 0:
+            selected = self.props_table.selectedIndexes()
+            if selected:
+                row = selected[0].row()
+        if row < 0:
             return
         k_item = self.props_table.item(row, 0)
         v_item = self.props_table.item(row, 1)
         if k_item is None or v_item is None:
             return
+        value_text = str(
+            v_item.data(Qt.ItemDataRole.UserRole) or ""
+        )
+        name_text = str(
+            k_item.data(Qt.ItemDataRole.UserRole) or ""
+        )
         text = (
-            v_item.text()
+            value_text
             if mode == "value"
-            else "%s: %s" % (k_item.text(), v_item.text())
+            else "%s: %s" % (name_text, value_text)
         )
         self._copy_text_to_clipboard(text)
         self.status_label.setText("已复制：%s" % text)

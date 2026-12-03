@@ -20,7 +20,8 @@ HAS_PYPDFIUM2 = importlib.util.find_spec("pypdfium2") is not None
 if HAS_PYSIDE6:
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     import shiboken6
-    from PySide6.QtCore import Qt
+    from PySide6.QtCore import QPoint, Qt
+    from PySide6.QtTest import QTest
     from PySide6.QtWidgets import QApplication, QDialog, QMessageBox, QTreeWidgetItem, QWidget
 
     import qt_main
@@ -247,6 +248,110 @@ class QtFrontendTests(unittest.TestCase):
         finally:
             win.close()
             win.deleteLater()
+
+    def test_property_cells_allow_text_selection_and_copy(self):
+        page = QtQueryPage()
+        try:
+            page.resize(900, 420)
+            page.show()
+            page._show_property_table(
+                "属性测试",
+                [("描述", "abcdef"),
+                 ("物料编码", "03.SFD.2NN-01")],
+            )
+            _pump_events(self.app)
+            editor = page.props_table.cellWidget(0, 1)
+            self.assertTrue(editor.isReadOnly())
+            self.assertEqual(page.props_table.item(0, 0).text(), "")
+            self.assertEqual(page.props_table.item(0, 1).text(), "")
+            y = max(1, editor.height() // 2)
+            QTest.mousePress(
+                editor,
+                Qt.MouseButton.LeftButton,
+                Qt.KeyboardModifier.NoModifier,
+                QPoint(6, y),
+            )
+            QTest.mouseMove(editor, QPoint(180, y), 30)
+            QTest.mouseRelease(
+                editor,
+                Qt.MouseButton.LeftButton,
+                Qt.KeyboardModifier.NoModifier,
+                QPoint(180, y),
+            )
+            selected = editor.selectedText()
+            self.assertTrue(selected)
+            QTest.keyClick(
+                editor,
+                Qt.Key.Key_C,
+                Qt.KeyboardModifier.ControlModifier,
+            )
+            self.assertEqual(QApplication.clipboard().text(), selected)
+            editor.setSelection(2, 3)
+            editor.copy()
+            self.assertEqual(QApplication.clipboard().text(), "cde")
+        finally:
+            page.shutdown()
+            page.deleteLater()
+
+    def test_reused_upload_config_is_saved_once_per_signature(self):
+        class UploadStub:
+            def __init__(self):
+                self.values = {
+                    "server_ip": "10.0.0.8",
+                    "server_port": "8900",
+                    "user": "tester",
+                    "password": "",
+                }
+                self.save_calls = 0
+
+            def current_connection_settings(self):
+                return dict(self.values)
+
+            def save_current_settings(self):
+                self.save_calls += 1
+                return True
+
+        upload = UploadStub()
+        page = QtQueryPage(upload_page=upload)
+        try:
+            page.reuse_check.setChecked(True)
+            first = page._settings()
+            second = page._settings()
+            self.assertEqual(first, second)
+            self.assertEqual(upload.save_calls, 1)
+            upload.values["user"] = "another-user"
+            changed = page._settings()
+            self.assertEqual(changed["user"], "another-user")
+            self.assertEqual(upload.save_calls, 2)
+        finally:
+            page.shutdown()
+            page.deleteLater()
+
+    def test_saving_upload_config_preserves_latest_unrelated_settings(self):
+        latest = {
+            "query_reuse_upload_config": True,
+            "design_tree_sort_mode": "alpha_asc",
+        }
+        with (
+            patch("config.load", return_value=dict(latest)),
+            patch("config.save") as save,
+            patch("config._protect", return_value="protected"),
+        ):
+            page = QtUploadPage()
+            try:
+                page.ip_edit.setText("10.0.0.9")
+                page.user_edit.setText("saver")
+                self.assertTrue(page.save_current_settings())
+                saved = save.call_args.args[0]
+                self.assertTrue(saved["query_reuse_upload_config"])
+                self.assertEqual(
+                    saved["design_tree_sort_mode"], "alpha_asc"
+                )
+                self.assertEqual(saved["caxa_server_ip"], "10.0.0.9")
+                self.assertEqual(saved["caxa_user"], "saver")
+            finally:
+                page.shutdown()
+                page.deleteLater()
 
     def test_edit_process_machine_override_requires_confirmation(self):
         item = {

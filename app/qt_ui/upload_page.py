@@ -1595,22 +1595,30 @@ class QtUploadPage(QWidget):
     def _save_settings(self) -> bool:
         try:
             password = self.password_edit.text()
-            self.cfg["caxa_server_ip"] = self.ip_edit.text().strip()
-            self.cfg["caxa_server_port"] = self.port_edit.text().strip()
-            self.cfg["caxa_user"] = self.user_edit.text().strip()
-            self.cfg["start_workflow_after_upload"] = self.workflow_check.isChecked()
-            self.cfg["workflow_performer"] = self.performer_edit.text().strip()
-            self.cfg["duplicate_policy"] = ui_logic.duplicate_policy_value(
+            latest = config.load()
+            latest["caxa_server_ip"] = self.ip_edit.text().strip()
+            latest["caxa_server_port"] = self.port_edit.text().strip()
+            latest["caxa_user"] = self.user_edit.text().strip()
+            latest["start_workflow_after_upload"] = (
+                self.workflow_check.isChecked()
+            )
+            latest["workflow_performer"] = self.performer_edit.text().strip()
+            latest["duplicate_policy"] = ui_logic.duplicate_policy_value(
                 self.duplicate_combo.currentText()
             )
-            self.cfg["caxa_password_enc"] = config._protect(password)
-            config.save(self.cfg)
+            latest["caxa_password_enc"] = config._protect(password)
+            config.save(latest)
+            self.cfg = latest
             return True
         except Exception as exc:
             QMessageBox.critical(
                 self, "配置保存失败", "无法保存 CAXA 配置：%s" % exc
             )
             return False
+
+    def save_current_settings(self) -> bool:
+        """Persist the current upload-page configuration for query reuse."""
+        return self._save_settings()
 
     def _note_identity(self, settings: dict) -> None:
         key = ui_logic.identity_key(settings)
