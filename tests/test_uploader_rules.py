@@ -2199,6 +2199,130 @@ class MachineAndClassTests(unittest.TestCase):
         self.assertTrue(result["class_verified"])
         self.assertEqual(result["class_id"], 1002)
 
+    def test_brand_new_upload_disallows_duplicate_append_auto_confirm(self):
+        class AutoConfirmBridge(RuleBridge):
+            def __init__(self):
+                super().__init__()
+                self.auto_confirm_details = []
+
+            def set_auto_confirm(
+                self,
+                enabled,
+                mode="",
+                request_id="",
+                target_name="",
+                allow_duplicate_append=True,
+            ):
+                self.auto_confirm_details.append(
+                    {
+                        "enabled": enabled,
+                        "mode": mode,
+                        "request_id": request_id,
+                        "target_name": target_name,
+                        "allow_duplicate_append": bool(allow_duplicate_append),
+                    }
+                )
+                return {"ok": True, "enabled": enabled}
+
+        bridge = AutoConfirmBridge()
+        uploader = RuleUploader(bridge, parts={"01.02": 12})
+        uploader.auto_confirm = "append_iteration"
+        uploader.on_duplicate = "append_iteration"
+        item = component(
+            code="01.02-01",
+            file_path=self.make_file("01.02-01 零件.pdf"),
+        )
+        uploader.upload_item(
+            item,
+            {"01.02-01"},
+            None,
+            explicit_parent="01.02",
+            relation_type="own",
+        )
+        enable_call = bridge.auto_confirm_details[0]
+        self.assertTrue(enable_call["enabled"])
+        self.assertFalse(enable_call["allow_duplicate_append"])
+
+    def test_existing_drawing_upgrade_allows_duplicate_append_auto_confirm(self):
+        class UpgradeAutoConfirmBridge(RuleBridge):
+            def __init__(self):
+                super().__init__(
+                    upload_result={
+                        "ok": True,
+                        "attached": True,
+                        "new_version": True,
+                        "object_id": 801,
+                        "class_name": "Drawing",
+                        "class_id": 1002,
+                        "iterator_no": "a.2",
+                        "method": "append_iteration",
+                    }
+                )
+                self.auto_confirm_details = []
+                self.drawings_calls = 0
+
+            def set_auto_confirm(
+                self,
+                enabled,
+                mode="",
+                request_id="",
+                target_name="",
+                allow_duplicate_append=True,
+            ):
+                self.auto_confirm_details.append(
+                    {
+                        "enabled": enabled,
+                        "mode": mode,
+                        "request_id": request_id,
+                        "target_name": target_name,
+                        "allow_duplicate_append": bool(allow_duplicate_append),
+                    }
+                )
+                return {"ok": True, "enabled": enabled}
+
+            def call(self, cmd, timeout=240.0, idempotent=None):
+                if cmd.get("cmd") == "part_drawings":
+                    self.calls.append(cmd)
+                    self.drawings_calls += 1
+                    itr = "a.1" if self.drawings_calls == 1 else "a.2"
+                    cnt = 1 if self.drawings_calls == 1 else 2
+                    return {
+                        "ok": True,
+                        "drawings": [
+                            {
+                                "object_id": 801,
+                                "name": "01.02-01 零件.pdf",
+                                "file_name": "01.02-01 零件.pdf",
+                                "draw_no": "01.02-01",
+                                "class_id": 1002,
+                                "class_name": "Drawing",
+                                "iterator_no": itr,
+                                "history_count": cnt,
+                                "state": "设计",
+                            }
+                        ],
+                    }
+                return super().call(cmd, timeout=timeout, idempotent=idempotent)
+
+        bridge = UpgradeAutoConfirmBridge()
+        uploader = RuleUploader(bridge, parts={"01.02": 12, "01.02-01": 99})
+        uploader.auto_confirm = "append_iteration"
+        uploader.on_duplicate = "append_iteration"
+        item = component(
+            code="01.02-01",
+            file_path=self.make_file("01.02-01 零件.pdf"),
+        )
+        uploader.upload_item(
+            item,
+            {"01.02-01"},
+            None,
+            explicit_parent="01.02",
+            relation_type="own",
+        )
+        enable_call = bridge.auto_confirm_details[0]
+        self.assertTrue(enable_call["enabled"])
+        self.assertTrue(enable_call["allow_duplicate_append"])
+
 
 if __name__ == "__main__":
     unittest.main()

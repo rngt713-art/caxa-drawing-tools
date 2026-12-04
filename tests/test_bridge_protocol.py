@@ -53,6 +53,7 @@ class BridgeProtocolTests(unittest.TestCase):
 
     def test_lost_reply_replays_auto_confirm_through_wrapper(self):
         bridge = self.bridge_with_replies(None, '{"ok":true,"enabled":true}')
+        bridge._allow_helper_foreground = Mock()
 
         self.assertTrue(bridge.set_auto_confirm(True, mode="append_iteration")["enabled"])
 
@@ -62,9 +63,35 @@ class BridgeProtocolTests(unittest.TestCase):
             "mode": "append_iteration",
             "request_id": "",
             "target_name": "",
+            "allow_duplicate_append": True,
         }
         self.assertEqual(bridge._send_raw.call_args_list, [call(command)] * 2)
         bridge._drop_process.assert_called_once_with()
+        bridge._allow_helper_foreground.assert_called_once_with()
+
+    def test_set_auto_confirm_can_disallow_duplicate_append(self):
+        bridge = self.bridge_with_replies('{"ok":true,"enabled":true,"allow_duplicate_append":false}')
+        bridge._allow_helper_foreground = Mock()
+
+        resp = bridge.set_auto_confirm(
+            True,
+            mode="append_iteration",
+            request_id="req-1",
+            target_name="P03.TEST.pdf",
+            allow_duplicate_append=False,
+        )
+
+        self.assertFalse(resp["allow_duplicate_append"])
+        bridge._send_raw.assert_called_once_with(
+            {
+                "cmd": "set_auto_confirm",
+                "enabled": True,
+                "mode": "append_iteration",
+                "request_id": "req-1",
+                "target_name": "P03.TEST.pdf",
+                "allow_duplicate_append": False,
+            }
+        )
 
     def test_product_folder_index_is_idempotent_read_command(self):
         self.assertIn("product_folder_index", bridge_module.READ_COMMANDS)

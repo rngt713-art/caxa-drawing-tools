@@ -16,6 +16,7 @@ Rules encoded here:
 from __future__ import annotations
 
 import collections
+import ctypes
 import json
 import os
 import queue
@@ -639,6 +640,20 @@ class CaxaBridge:
             )
         return line if line not in ("", None) else None
 
+    def _allow_helper_foreground(self) -> None:
+        """Grant the background helper process permission to raise CAXA dialogs."""
+        if os.name != "nt":
+            return
+        with self._state_lock:
+            proc = self._proc
+        pid = int(getattr(proc, "pid", 0) or 0) if proc is not None else 0
+        if pid <= 0:
+            return
+        try:
+            ctypes.windll.user32.AllowSetForegroundWindow(pid)
+        except Exception:
+            pass
+
     # ---------- convenience wrappers ----------
     def set_auto_confirm(
         self,
@@ -646,19 +661,24 @@ class CaxaBridge:
         mode: str = "",
         request_id: str = "",
         target_name: str = "",
+        allow_duplicate_append: bool = True,
     ) -> dict:
         # This setting only affects the helper process that receives it.
-        return self.call(
+        resp = self.call(
             {
                 "cmd": "set_auto_confirm",
                 "enabled": bool(enabled),
                 "mode": mode or "",
                 "request_id": request_id or "",
                 "target_name": target_name or "",
+                "allow_duplicate_append": bool(allow_duplicate_append),
             },
             timeout=30.0,
             idempotent=True,
         )
+        if enabled:
+            self._allow_helper_foreground()
+        return resp
 
     def dump_tree(self, max_depth: int = 6) -> dict:
         return self.call({"cmd": "dump_tree", "max_depth": max_depth})

@@ -75,6 +75,34 @@ class HelperConfirmationGuardTests(unittest.TestCase):
         self.assertNotIn('classList.Add("Drawing")', low_import)
         self.assertNotIn('classList.Add("CappDocument")', low_import)
 
+    def test_2d_upload_reads_back_instead_of_blind_multi_path_fallback(self):
+        source = Path(
+            _support.APP_DIR, "caxa", "caxa_helper", "caxa_helper.cs"
+        ).read_text(encoding="utf-8")
+        start = source.index("bool skipLowImport = false;")
+        end = source.index("CAXA.A5.EAP.CommonLibrary.Session.ObjectStore.ICaxObjectBase lowMaster", start)
+        section = source[start:end]
+        self.assertIn("skip_low_on_existing_duplicate", section)
+        self.assertIn("attach_readback", section)
+        self.assertNotIn("AttachFileAsChild", section)
+        self.assertNotIn("DrawingType.Document", section)
+
+    def test_find_dup_dialog_checks_visibility_case_and_skip_logging(self):
+        source = Path(
+            _support.APP_DIR, "caxa", "caxa_helper", "caxa_helper.cs"
+        ).read_text(encoding="utf-8")
+        start = source.index("static bool MatchesAutoTargetName(")
+        end = source.index("static IntPtr FindSameUserLoginDialog(", start)
+        section = source[start:end]
+        self.assertIn("StringComparison.OrdinalIgnoreCase", section)
+        self.assertIn("IsWindowVisible", section)
+        self.assertIn("IsWindowEnabled", section)
+        self.assertIn("IsDuplicateAppendAllowed", section)
+        self.assertIn("skipReason", section)
+        conf_start = source.index("int uploadSequence =")
+        conf_end = source.index("// 2)", conf_start)
+        self.assertNotIn('SetCheckBoxChecked(dup, "应用到所有")', source[conf_start:conf_end])
+
     def test_helper_unlink_enforces_require_reference_and_link_returns_class_id(self):
         source = Path(
             _support.APP_DIR, "caxa", "caxa_helper", "caxa_helper.cs"
@@ -106,19 +134,16 @@ class Harness {
     static void ConfirmLog(string message) { }
     static string SafeWindowTitle(IntPtr window) { return "duplicate"; }
     static string ActivateAutoDialog(IntPtr window) { return "activated"; }
-    static bool IsAutoTargetAllowed(uint pid) { return _autoEnabled && pid == 1; }
-    static IntPtr FindDupDialog(out string text, out uint pid) {
+    static bool IsDuplicateAppendAllowed(uint pid) { return _autoEnabled && pid == 1; }
+    static IntPtr FindDupDialog(out string text, out uint pid, out string skipReason) {
         text = "dup";
         pid = 1;
+        skipReason = "";
         return new IntPtr(77);
     }
     static bool SelectOptionAndVerify(IntPtr window, string label) {
         selectionChecks++;
         return nextSelection;
-    }
-    static bool SetCheckBoxChecked(IntPtr window, string label) {
-        checkboxes++;
-        return true;
     }
     static bool ClickButton(IntPtr window, string label) {
         clicks++;
@@ -128,14 +153,18 @@ class Harness {
     static int CheckDialog() {
         int lastUploadSequence = -1;
         var lastDup = IntPtr.Zero;
-        bool dupCheckboxHandled = false;
+        var dupOkClickedHwnd = IntPtr.Zero;
+        int dupOkClickedSeq = -1;
+        int dupClickFailCount = 0;
+        var dupNextRetryAt = DateTime.MinValue;
+        string lastDupSkip = "";
         bool beat = false;
-        for (int ticks = 0; ticks < 5; ticks++) {
-            nextSelection = ticks >= 2 && ticks != 3;
+        for (int ticks = 0; ticks < 7; ticks++) {
+            nextSelection = ticks >= 2;
             if (ticks == 4) _uploadSequence++;
             __CONFIRMATION__
         }
-        return selectionChecks == 5 && clicks == 2 && checkboxes == 2 ? 0 : 1;
+        return selectionChecks == 4 && clicks == 2 ? 0 : 1;
     }
 
     class Link {

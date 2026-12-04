@@ -1692,27 +1692,40 @@ class CaxaUploader:
                 before_history_count=baseline.get("before_history_count"),
             )
 
-        # Auto-confirm is enabled for exactly this upload command only, and the
-        # helper further restricts it to windows owned by its own process while
-        # the upload call is active.
+        # Auto-confirm is enabled for this upload command only, and duplicate
+        # append confirmation is restricted to existing-drawing upgrades so a
+        # brand-new upload can never silently stack extra iterations.
         auto_enabled = False
+        allow_dup_append = (
+            existing_dr is not None and effective_dup == "append_iteration"
+        )
         if (
             self.auto_confirm == "append_iteration"
             and effective_dup == "append_iteration"
             and hasattr(self.bridge, "set_auto_confirm")
         ):
             try:
-                self.bridge.set_auto_confirm(
-                    True,
-                    mode="append_iteration",
-                    request_id=getattr(self.staging, "task_id", "") or "",
-                    target_name=name,
-                )
+                try:
+                    self.bridge.set_auto_confirm(
+                        True,
+                        mode="append_iteration",
+                        request_id=getattr(self.staging, "task_id", "") or "",
+                        target_name=name,
+                        allow_duplicate_append=allow_dup_append,
+                    )
+                except TypeError:
+                    self.bridge.set_auto_confirm(
+                        True,
+                        mode="append_iteration",
+                        request_id=getattr(self.staging, "task_id", "") or "",
+                        target_name=name,
+                    )
                 auto_enabled = True
                 self._trace_upload(
                     "auto_confirm_enabled",
                     mode="append_iteration",
                     target_name=name,
+                    allow_duplicate_append=allow_dup_append,
                 )
             except Exception as ex:
                 self.log("未能启用重复对话框自动确认（改为人工确认）：%s" % ex)
