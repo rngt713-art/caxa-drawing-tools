@@ -119,6 +119,8 @@ class UploadTreeWidget(QTreeWidget):
     normalizeRequested = Signal()
     deleteDrawingsRequested = Signal(list)
     locateInQueryRequested = Signal(str)
+    viewUploadedVersionRequested = Signal(object)
+    viewPendingEvidenceRequested = Signal(object)
     removeExternalNodeRequested = Signal(str)
     warningRequested = Signal(str, str)
 
@@ -1043,6 +1045,21 @@ class UploadTreeWidget(QTreeWidget):
                 lambda it=item_dict: self.editItemRequested.emit(it, ""),
             )
 
+        if item_dict is not None:
+            item_status = str(item_dict.get("status") or "").strip()
+            if item_status == ui_logic.ITEM_DONE:
+                menu.addAction(
+                    "查看本次上传",
+                    lambda it=item_dict: self.viewUploadedVersionRequested.emit(it),
+                )
+            elif item_status == "待核实":
+                menu.addAction(
+                    "查看现网证据…",
+                    lambda it=item_dict, c=code: self.viewPendingEvidenceRequested.emit(
+                        {"kind": "upload", "item": it, "code": c}
+                    ),
+                )
+
         if code:
             menu.addAction(
                 "借用已有零件…",
@@ -1069,6 +1086,20 @@ class UploadTreeWidget(QTreeWidget):
 
         if relation is not None:
             menu.addSeparator()
+            if str(relation.get("link_status") or "").strip() == "待核实":
+                p_code = drawing_bundle.normalize_code(relation.get("parent_code"))
+                c_code = drawing_bundle.normalize_code(relation.get("child_code"))
+                menu.addAction(
+                    "查看现网证据…",
+                    lambda r=relation, pc=p_code, cc=c_code: self.viewPendingEvidenceRequested.emit(
+                        {
+                            "kind": "relation",
+                            "relation": r,
+                            "parent_code": pc,
+                            "child_code": cc,
+                        }
+                    ),
+                )
             menu.addAction(
                 "切换 归属子件 / 借用",
                 lambda r=relation: self.toggleRelationTypeRequested.emit(r),

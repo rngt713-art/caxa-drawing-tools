@@ -1812,6 +1812,7 @@ class QtQueryPage(QWidget):
             target_machine=inferred_machine or str(ctx.get("machine_code") or "").strip(),
             series_product_name=str(ctx.get("product_name") or "").strip(),
             series_product_folder=str(ctx.get("folder_path") or "").strip(),
+            target_part_id=int(row.get("object_id") or 0) or None,
         )
 
     def locate_and_view_code(self, code: str) -> None:
@@ -1850,6 +1851,326 @@ class QtQueryPage(QWidget):
                         return
         self._pending_auto_locate_code = norm_code
         self._start_search(norm_code, push_history=True)
+
+    @staticmethod
+    def _match_uploaded_document(
+        documents: list[dict[str, Any]],
+        payload: dict[str, Any],
+    ) -> dict[str, Any] | None:
+        try:
+            drawing_id = int(payload.get("drawing_id") or 0)
+        except (TypeError, ValueError):
+            drawing_id = 0
+        try:
+            class_id = (
+                int(payload.get("class_id"))
+                if payload.get("class_id") not in (None, "")
+                else 0
+            )
+        except (TypeError, ValueError):
+            class_id = 0
+        class_name = str(payload.get("class_name") or "").strip().casefold()
+        target_name = os.path.basename(str(payload.get("target") or "")).strip().casefold()
+        code = drawing_bundle.normalize_code(payload.get("code"))
+
+        if drawing_id > 0:
+            exact_class = [
+                doc
+                for doc in documents
+                if int(doc.get("object_id") or 0) == drawing_id
+                and (not class_id or int(doc.get("class_id") or 0) == class_id)
+            ]
+            if exact_class:
+                return dict(exact_class[0])
+            by_id = [
+                doc
+                for doc in documents
+                if int(doc.get("object_id") or 0) == drawing_id
+            ]
+            if by_id:
+                return dict(by_id[0])
+
+        if target_name or code:
+            for doc in documents:
+                doc_class = int(doc.get("class_id") or 0)
+                if class_id and doc_class and doc_class != class_id:
+                    continue
+                doc_file = os.path.basename(
+                    str(doc.get("file_name") or doc.get("name") or "")
+                ).strip().casefold()
+                doc_code = drawing_bundle.normalize_code(
+                    doc.get("draw_no") or doc.get("name") or doc.get("file_name")
+                )
+                if target_name and doc_file == target_name:
+                    return dict(doc)
+                if code and doc_code == code:
+                    return dict(doc)
+
+        if drawing_id > 0:
+            inferred_cls = class_id
+            if not inferred_cls:
+                if class_name == "cappdocument" or (
+                    code and drawing_bundle.infer_kind(code)[0] == "process_doc"
+                ):
+                    inferred_cls = 1003
+                else:
+                    inferred_cls = 1002
+            inferred_cname = (
+                str(payload.get("class_name") or "").strip()
+                or ("CappDocument" if inferred_cls == 1003 else "Drawing")
+            )
+            fallback_name = (
+                os.path.basename(str(payload.get("target") or ""))
+                or str(payload.get("name") or "")
+                or code
+                or ("文档 %s" % drawing_id)
+            )
+            ext = os.path.splitext(fallback_name)[1].lstrip(".").lower() or "pdf"
+            return {
+                "object_id": drawing_id,
+                "class_id": inferred_cls,
+                "class_name": inferred_cname,
+                "name": fallback_name,
+                "file_name": fallback_name,
+                "draw_no": code,
+                "file_type": ext,
+            }
+        return None
+
+    def open_uploaded_version(self, payload: dict[str, Any]) -> None:
+        """Open the exact iteration confirmed for a batch upload, or fall back to version history."""
+        info = dict(payload or {})
+        try:
+            settings = self._settings()
+        except QueryServiceError as exc:
+            self.status_label.setText(str(exc))
+            QMessageBox.warning(self, "查看本次上传", str(exc))
+            return
+
+        self._query_request += 1
+        self._nav_request += 1
+        self._lower_request += 1
+        self._preview_request = self._lower_request
+        query_req_id = self._query_request
+        nav_req_id = self._nav_request
+        lower_req_id = self._lower_request
+
+        code = drawing_bundle.normalize_code(info.get("code"))
+        part_code = drawing_bundle.normalize_code(info.get("part_code")) or (
+            code[1:]
+            if (drawing_bundle.infer_kind(code)[0] == "process_doc" and len(code) > 1)
+            else code
+        )
+        target_iterator = str(info.get("iterator_no") or "").strip()
+
+        self._set_query_busy(True)
+        self._set_lower_busy(True)
+        self.status_label.setText(
+            "正在定位本次上传版本：%s%s…"
+            % (code or info.get("drawing_id") or "", (" [%s]" % target_iterator) if target_iterator else "")
+        )
+        self._show_placeholder("正在读取该文档的版本历史并定位本次上传版次…")
+
+        def _worker():
+            service = self._connected_service(settings)
+            navigation = None
+            documents: list[dict[str, Any]] = []
+            part_id = 0
+            if part_code:
+                try:
+                    navigation = service.navigate(part_code)
+                    part_id = int(((navigation or {}).get("part") or {}).get("object_id") or 0)
+                    if part_id > 0:
+                        documents = service.documents(part_id)
+                except Exception:
+                    navigation = None
+                    documents = []
+                    part_id = 0
+
+            doc = self._match_uploaded_document(documents, info)
+            if doc is None:
+                raise QueryServiceError(
+                    "未能在 CAXA 中定位文档 %s（ID：%s）"
+                    % (code or "-", info.get("drawing_id") or "未知")
+                )
+
+            history_info = service.drawing_history_info(part_id, doc)
+            history = list(history_info.get("history") or [])
+
+            matched_rows = []
+            if target_iterator:
+                norm_itr = target_iterator.casefold()
+                matched_rows = [
+                    vrow
+                    for vrow in history
+                    if str(vrow.get("iterator_no") or "").strip().casefold() == norm_itr
+                    and int(vrow.get("object_id") or 0) > 0
+                ]
+            unique_vids = {int(vrow.get("object_id") or 0) for vrow in matched_rows}
+            if target_iterator and len(unique_vids) == 1:
+                matched_row = matched_rows[0]
+                matched_vid = int(matched_row["object_id"])
+                matched_itr = str(matched_row.get("iterator_no") or target_iterator).strip()
+                if query_logic.is_pdf_document(doc):
+                    pdf_path = service.download_version(
+                        doc, version_object_id=matched_vid
+                    )
+                    preview_path, actual_index, total_pages = service.render_pdf_page(
+                        pdf_path, page_index=0
+                    )
+                    return {
+                        "mode": "preview_version",
+                        "navigation": navigation,
+                        "documents": documents,
+                        "document": doc,
+                        "iterator_no": matched_itr,
+                        "version_object_id": matched_vid,
+                        "pdf_path": pdf_path,
+                        "preview_path": preview_path,
+                        "page_index": actual_index,
+                        "page_count": total_pages,
+                    }
+                return {
+                    "mode": "non_pdf_version",
+                    "navigation": navigation,
+                    "documents": documents,
+                    "document": doc,
+                    "iterator_no": matched_itr,
+                    "version_object_id": matched_vid,
+                }
+
+            versions = history
+            errors: list[str] = []
+            try:
+                fetched_versions, fetched_errors = service.work_versions(part_id, doc)
+                if fetched_versions or not versions:
+                    versions = fetched_versions
+                errors = fetched_errors
+            except Exception as exc:
+                if not versions:
+                    raise
+                errors = [str(exc)]
+            return {
+                "mode": "versions_fallback",
+                "navigation": navigation,
+                "documents": documents,
+                "document": doc,
+                "target_iterator": target_iterator,
+                "versions": versions,
+                "errors": errors,
+            }
+
+        run_in_daemon(
+            _worker,
+            on_result=lambda res, qrid=query_req_id, nrid=nav_req_id, lrid=lower_req_id: self._on_open_uploaded_version_done(
+                qrid, nrid, lrid, res
+            ),
+            on_error=lambda exc, qrid=query_req_id, nrid=nav_req_id, lrid=lower_req_id: self._on_open_uploaded_version_error(
+                qrid, nrid, lrid, exc
+            ),
+            parent=self,
+            name="caxa-qt-open-uploaded-version",
+        )
+
+    def _on_open_uploaded_version_done(
+        self,
+        query_req_id: int,
+        nav_req_id: int,
+        lower_req_id: int,
+        payload: dict[str, Any],
+    ) -> None:
+        if (
+            self._closed
+            or query_req_id != self._query_request
+            or nav_req_id != self._nav_request
+            or lower_req_id != self._lower_request
+        ):
+            return
+        self._set_query_busy(False)
+        self._set_lower_busy(False)
+
+        navigation = payload.get("navigation")
+        documents = list(payload.get("documents") or [])
+        doc = dict(payload.get("document") or {})
+        if isinstance(navigation, dict) and navigation.get("part"):
+            self._nav_cache.clear()
+            self._cache_part_result(navigation, documents)
+            self._root_navigation = navigation
+            self._navigation = navigation
+            self._documents = documents
+            self._fill_navigation(navigation)
+            self._fill_documents(documents)
+            self._set_initial_pane_split()
+            self._select_document_in_table(doc)
+        self._current_document = doc
+        self._update_doc_action_buttons()
+
+        mode = str(payload.get("mode") or "")
+        if mode == "preview_version":
+            matched_itr = str(payload.get("iterator_no") or "").strip()
+            suffix = " [本次上传 %s]" % matched_itr
+            self._on_preview_done(
+                lower_req_id,
+                doc,
+                str(payload.get("pdf_path") or ""),
+                str(payload.get("preview_path") or ""),
+                suffix,
+                int(payload.get("page_index") or 0),
+                int(payload.get("page_count") or 1),
+                False,
+            )
+            self.status_label.setText(
+                "已定位本次上传版本：%s（版次 %s）"
+                % (doc.get("name") or doc.get("draw_no") or "", matched_itr)
+            )
+            return
+
+        if mode == "non_pdf_version":
+            matched_itr = str(payload.get("iterator_no") or "").strip()
+            self._set_active_lower_mode("preview")
+            self.lower_title_label.setText(
+                "本次上传 · %s [%s]" % (doc.get("name") or "", matched_itr)
+            )
+            self._show_placeholder(
+                "已精确定位到本次上传版本（版次 %s），但当前文件不是 PDF（%s），无法嵌入预览。"
+                % (matched_itr, doc.get("file_type") or "未知类型")
+            )
+            self.status_label.setText(
+                "已定位本次上传版本：%s（版次 %s，非 PDF）"
+                % (doc.get("name") or "", matched_itr)
+            )
+            return
+
+        versions = list(payload.get("versions") or [])
+        errors = list(payload.get("errors") or [])
+        self._on_versions_done(lower_req_id, doc, versions, errors)
+        self.lower_title_label.setText(
+            "工作版本 · %s（本次版次未能精确定位）" % (doc.get("name") or "")
+        )
+        self.status_label.setText(
+            "本次版次未能精确定位：已打开该文档的版本历史（共 %d 个版本），请对照确认。"
+            % len(versions)
+        )
+
+    def _on_open_uploaded_version_error(
+        self,
+        query_req_id: int,
+        nav_req_id: int,
+        lower_req_id: int,
+        exc: Exception,
+    ) -> None:
+        if (
+            self._closed
+            or query_req_id != self._query_request
+            or nav_req_id != self._nav_request
+            or lower_req_id != self._lower_request
+        ):
+            return
+        self._set_query_busy(False)
+        self._set_lower_busy(False)
+        self._show_placeholder("定位本次上传版本失败：%s" % exc)
+        self.status_label.setText("定位本次上传版本失败：%s" % exc)
+        QMessageBox.warning(self, "查看本次上传", str(exc))
 
     def sync_after_caxa_write(self, payload: dict[str, Any] | None = None) -> None:
         """Invalidate/refresh cached design tree nodes & current docs after CAXA writes."""
@@ -1962,6 +2283,8 @@ class QtQueryPage(QWidget):
         target_filename: str = "",
         series_product_name: str = "",
         series_product_folder: str = "",
+        current_document: dict[str, Any] | None = None,
+        target_part_id: int | None = None,
     ) -> None:
         if self._upload_page is None:
             return
@@ -1987,6 +2310,10 @@ class QtQueryPage(QWidget):
         )
         if not local_pdf:
             return
+        try:
+            query_settings = self._settings()
+        except QueryServiceError:
+            query_settings = None
         dlg = QtUpgradeDrawingDialog(
             self,
             target_code=target_code,
@@ -1998,6 +2325,10 @@ class QtQueryPage(QWidget):
             series_product_folder=series_product_folder,
             local_pdf_path=local_pdf,
             upload_settings=settings,
+            service_provider=self._service_instance,
+            query_settings=query_settings,
+            current_document=current_document,
+            target_part_id=target_part_id,
         )
         if dlg.exec() != QDialog.DialogCode.Accepted:
             return
@@ -4368,6 +4699,8 @@ class QtQueryPage(QWidget):
                 ),
                 series_product_name=str(p0.get("product_name") or "").strip(),
                 series_product_folder=str(paths[0] if paths else "").strip(),
+                current_document=doc,
+                target_part_id=int(part.get("object_id") or 0) or None,
             )
             return
         self._current_document = doc

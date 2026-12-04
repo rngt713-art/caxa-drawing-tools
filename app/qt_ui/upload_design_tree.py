@@ -1,0 +1,1933 @@
+"""Collapsible read-only design tree panel docked on the right side of QtUploadPage."""
+
+from __future__ import annotations
+
+import threading
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+import design_tree
+import drawing_bundle
+from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtGui import QBrush, QColor, QFont
+from PySide6.QtWidgets import (
+    QAbstractItemView,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QMenu,
+    QPushButton,
+    QTreeWidget,
+    QTreeWidgetItem,
+    QVBoxLayout,
+    QWidget,
+)
+from qt_ui import PALETTE
+from qt_ui.workers import run_in_daemon
+from query_service import CaxaQueryService, QueryCancelledError, QueryServiceError
+
+
+def planned_node_id(code: str) -> str:
+    return "planned:" + (drawing_bundle.normalize_code(code) or str(code or "").strip())
+
+
+def _item_has_existing_original(
+    code: str,
+    item: dict[str, Any] | None,
+    external_nodes: dict[str, dict] | None,
+    precheck_info: dict[str, Any] | None,
+) -> tuple[bool, int]:
+    """Return (has_existing_original, known_part_id) from confirmed metadata only."""
+    norm = drawing_bundle.normalize_code(code)
+    if not norm:
+        return False, 0
+    ext = (external_nodes or {}).get(norm)
+    if isinstance(ext, dict):
+        return True, int(ext.get("part_id") or ext.get("object_id") or 0)
+    if isinstance(item, dict):
+        if item.get("source") == "caxa_existing" or bool(item.get("existing_original")):
+            return True, int(item.get("existing_original_part_id") or 0)
+        if bool(item.get("series_product_exists")) and bool(
+            item.get("series_product_part_exists")
+        ):
+            return True, int(item.get("existing_original_part_id") or 0)
+
+    info = precheck_info if isinstance(precheck_info, dict) else {}
+    tree_cache = info.get("tree_cache")
+    if isinstance(tree_cache, dict):
+        cached_part = tree_cache.get(norm)
+        if isinstance(cached_part, dict) and int(cached_part.get("object_id") or 0) > 0:
+            return True, int(cached_part.get("object_id") or 0)
+
+    for row in info.get("existing_original_items") or ():
+        if drawing_bundle.normalize_code((row or {}).get("code")) == norm:
+            return True, int((row or {}).get("part_id") or 0)
+
+    for row in info.get("process_parents") or ():
+        row_machine = drawing_bundle.normalize_code(row.get("machine"))
+        if row_machine == norm and int(row.get("part_id") or 0) > 0 and not row.get("blocked_reason"):
+            return True, int(row.get("part_id") or 0)
+
+    for row in info.get("machine_products") or ():
+        if (
+            drawing_bundle.normalize_code(row.get("code")) == norm
+            and bool(row.get("exists"))
+            and bool(row.get("part_exists"))
+        ):
+            return True, int(row.get("part_id") or 0)
+    return False, 0
+
+
+def collect_planned_tree_nodes(
+    items: list[dict],
+    relations: list[dict],
+    external_nodes: dict[str, dict] | None = None,
+    precheck_info: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Compute planned ``[预计新增]`` nodes anchored only at precheck-confirmed locations."""
+    info = precheck_info if isinstance(precheck_info, dict) else {}
+    by_code: dict[str, dict] = {}
+    for item in items or ():
+        code = drawing_bundle.normalize_code(item.get("code"))
+        if code:
+            by_code[code] = item
+
+    # Process parent map & machine product map from precheck_info and items.
+    process_parent_map: dict[str, dict] = {}
+    for row in info.get("process_parents") or ():
+        machine = drawing_bundle.normalize_code(row.get("machine"))
+        if machine:
+            process_parent_map[machine] = dict(row)
+
+    machine_product_map: dict[str, dict] = {}
+    for row in info.get("machine_products") or ():
+        mcode = drawing_bundle.normalize_code(row.get("code"))
+        if mcode:
+            machine_product_map[mcode] = dict(row)
+
+    own_parent_of: dict[str, str] = {}
+    for rel in relations or ():
+        if str(rel.get("link_type") or "borrow") != "own":
+            continue
+        p = drawing_bundle.normalize_code(rel.get("parent_code"))
+        c = drawing_bundle.normalize_code(rel.get("child_code"))
+        if p and c and c not in own_parent_of:
+            own_parent_of[c] = p
+
+    def _is_prechecked(code: str, item: dict | None) -> bool:
+        if isinstance(item, dict) and bool(item.get("prechecked")):
+            return True
+        if code in machine_product_map:
+            return True
+        if code in process_parent_map:
+            return True
+        return False
+
+    def _existing_anchor(code: str) -> tuple[str, int]:
+        ok, pid = _item_has_existing_original(
+            code, by_code.get(code), external_nodes, precheck_info
+        )
+        return ("part", pid) if ok else ("", 0)
+
+    # First identify confirmed placement for each non-existing prechecked item.
+    placements: dict[str, dict[str, Any]] = {}
+    resolving: set[str] = set()
+
+    def _resolve_placement(code: str) -> dict[str, Any] | None:
+        if code in placements:
+            return placements[code]
+        if code in resolving:
+            return None
+        item = by_code.get(code)
+        if item is None:
+            return None
+        has_orig, _orig_id = _item_has_existing_original(
+            code, item, external_nodes, precheck_info
+        )
+        if has_orig:
+            return None
+        if not _is_prechecked(code, item):
+            return None
+
+        resolving.add(code)
+        try:
+            kind = str(item.get("kind") or "")
+            if kind == "process_doc":
+                machine = drawing_bundle.normalize_code(item.get("machine"))
+                if not machine:
+                    return None
+                m_exists, m_pid = _item_has_existing_original(
+                    machine, by_code.get(machine), external_nodes, precheck_info
+                )
+                if m_exists:
+                    placements[code] = {
+                        "code": code,
+                        "name": str(item.get("name") or "").strip(),
+                        "anchor_kind": "part",
+                        "anchor_code": machine,
+                        "anchor_part_id": m_pid,
+                        "parent_kind": "part",
+                        "parent_key": machine,
+                        "is_process_doc": True,
+                    }
+                    return placements[code]
+                m_place = _resolve_placement(machine)
+                if m_place is not None:
+                    placements[code] = {
+                        "code": code,
+                        "name": str(item.get("name") or "").strip(),
+                        "anchor_kind": m_place["anchor_kind"],
+                        "anchor_code": m_place["anchor_code"],
+                        "anchor_part_id": m_place["anchor_part_id"],
+                        "anchor_folder": m_place.get("anchor_folder", ""),
+                        "parent_kind": "planned_part",
+                        "parent_key": machine,
+                        "is_process_doc": True,
+                    }
+                    return placements[code]
+                return None
+
+            parent_code = own_parent_of.get(code, "")
+            if parent_code:
+                p_kind, p_pid = _existing_anchor(parent_code)
+                if p_kind:
+                    placements[code] = {
+                        "code": code,
+                        "name": str(item.get("name") or "").strip(),
+                        "anchor_kind": "part",
+                        "anchor_code": parent_code,
+                        "anchor_part_id": p_pid,
+                        "parent_kind": "part",
+                        "parent_key": parent_code,
+                    }
+                    return placements[code]
+                p_place = _resolve_placement(parent_code)
+                if p_place is not None:
+                    placements[code] = {
+                        "code": code,
+                        "name": str(item.get("name") or "").strip(),
+                        "anchor_kind": p_place["anchor_kind"],
+                        "anchor_code": p_place["anchor_code"],
+                        "anchor_part_id": p_place["anchor_part_id"],
+                        "anchor_folder": p_place.get("anchor_folder", ""),
+                        "parent_kind": "planned_part",
+                        "parent_key": parent_code,
+                    }
+                    return placements[code]
+
+            if code.startswith("02."):
+                prow = process_parent_map.get(code)
+                if (
+                    isinstance(prow, dict)
+                    and not prow.get("blocked_reason")
+                    and bool(prow.get("can_create_part"))
+                ):
+                    p_code = drawing_bundle.normalize_code(prow.get("parent_code"))
+                    p_id = int(prow.get("parent_id") or 0)
+                    if p_code and p_id > 0:
+                        placements[code] = {
+                            "code": code,
+                            "name": str(item.get("name") or "").strip(),
+                            "anchor_kind": "part",
+                            "anchor_code": p_code,
+                            "anchor_part_id": p_id,
+                            "parent_kind": "part",
+                            "parent_key": p_code,
+                        }
+                        return placements[code]
+
+            if code.startswith("03.") and kind == "machine_drawing":
+                mrow = machine_product_map.get(code)
+                if isinstance(mrow, dict):
+                    prod_exists = bool(mrow.get("exists"))
+                    part_exists = bool(mrow.get("part_exists"))
+                    folder_path = str(mrow.get("folder") or "").strip()
+                    folder_exists = bool(mrow.get("folder_exists", False))
+                    if prod_exists and not part_exists:
+                        placements[code] = {
+                            "code": code,
+                            "name": str(item.get("name") or "").strip(),
+                            "anchor_kind": "product",
+                            "anchor_code": code,
+                            "anchor_part_id": int(mrow.get("product_id") or 0),
+                            "anchor_folder": folder_path,
+                            "parent_kind": "product",
+                            "parent_key": code,
+                        }
+                        return placements[code]
+                    if (not prod_exists) and folder_exists and folder_path:
+                        placements[code] = {
+                            "code": code,
+                            "name": str(item.get("name") or "").strip(),
+                            "anchor_kind": "folder",
+                            "anchor_code": "",
+                            "anchor_part_id": 0,
+                            "anchor_folder": folder_path,
+                            "parent_kind": "folder",
+                            "parent_key": folder_path,
+                            "creates_product": True,
+                            "product_name": str(
+                                mrow.get("requested_name")
+                                or item.get("series_product_name")
+                                or ""
+                            ).strip(),
+                        }
+                        return placements[code]
+                else:
+                    folder_path = str(item.get("series_product_folder") or "").strip()
+                    prod_exists = bool(item.get("series_product_exists"))
+                    part_exists = bool(item.get("series_product_part_exists"))
+                    folder_exists = bool(item.get("series_product_folder_exists"))
+                    if prod_exists and not part_exists:
+                        placements[code] = {
+                            "code": code,
+                            "name": str(item.get("name") or "").strip(),
+                            "anchor_kind": "product",
+                            "anchor_code": code,
+                            "anchor_part_id": 0,
+                            "anchor_folder": folder_path,
+                            "parent_kind": "product",
+                            "parent_key": code,
+                        }
+                        return placements[code]
+                    if (not prod_exists) and folder_exists and folder_path:
+                        placements[code] = {
+                            "code": code,
+                            "name": str(item.get("name") or "").strip(),
+                            "anchor_kind": "folder",
+                            "anchor_code": "",
+                            "anchor_part_id": 0,
+                            "anchor_folder": folder_path,
+                            "parent_kind": "folder",
+                            "parent_key": folder_path,
+                            "creates_product": True,
+                            "product_name": str(item.get("series_product_name") or "").strip(),
+                        }
+                        return placements[code]
+            return None
+        finally:
+            resolving.discard(code)
+
+    for code in by_code:
+        _resolve_placement(code)
+
+    children_by_parent_kind: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    for code, place in placements.items():
+        if place.get("is_process_doc"):
+            # Process documents are not separate part tree children, but keep them in
+            # placements so selecting one locates its host part/planned part.
+            continue
+        p_kind = str(place["parent_kind"])
+        p_key = str(place["parent_key"])
+        bucket_key = (
+            p_kind,
+            p_key.casefold() if p_kind == "folder" else p_key,
+        )
+        node_kind = "product" if place.get("creates_product") else "part"
+        row_data = {
+            "node_id": planned_node_id(code),
+            "kind": node_kind,
+            "identity": code,
+            "name": (
+                place.get("product_name") or place.get("name") or ""
+                if place.get("creates_product")
+                else place.get("name") or ""
+            ),
+            "reference": False,
+            "planned": True,
+            "planned_label": "预计新增",
+            "creates_product": bool(place.get("creates_product")),
+            "children_state": "complete",
+            "children_total": 0,
+            "data": {"planned": True, "code": code},
+        }
+        children_by_parent_kind.setdefault(bucket_key, []).append(row_data)
+
+    return {
+        "placements": placements,
+        "children_by_parent": children_by_parent_kind,
+    }
+
+
+def resolve_upload_tree_target(
+    selected_code: str,
+    items: list[dict],
+    relations: list[dict],
+    external_nodes: dict[str, dict] | None = None,
+    precheck_info: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Classify the selected upload row into existing_original, planned_new, or pending_precheck."""
+    code = drawing_bundle.normalize_code(selected_code)
+    if not code:
+        return {"mode": "idle", "code": ""}
+
+    by_code: dict[str, dict] = {}
+    for item in items or ():
+        c = drawing_bundle.normalize_code(item.get("code"))
+        if c:
+            by_code[c] = item
+    item = by_code.get(code)
+    kind = str((item or {}).get("kind") or drawing_bundle.infer_kind(code)[0] or "")
+
+    borrow_targets: list[str] = []
+    for rel in relations or ():
+        if (
+            drawing_bundle.normalize_code(rel.get("child_code")) == code
+            and str(rel.get("link_type") or "borrow") == "borrow"
+        ):
+            p = drawing_bundle.normalize_code(rel.get("parent_code"))
+            if p and p not in borrow_targets:
+                borrow_targets.append(p)
+
+    # Check if the item itself (or host part for process_doc) already exists in CAXA.
+    lookup_code = code
+    lookup_item = item
+    if kind == "process_doc":
+        machine = drawing_bundle.normalize_code((item or {}).get("machine")) or (
+            code[1:] if len(code) > 1 else ""
+        )
+        if machine:
+            lookup_code = machine
+            lookup_item = by_code.get(machine) or item
+
+    has_orig, part_id = _item_has_existing_original(
+        lookup_code, lookup_item, external_nodes, precheck_info
+    )
+    if has_orig:
+        return {
+            "mode": "existing_original",
+            "code": code,
+            "locate_kind": "part",
+            "locate_code": lookup_code,
+            "locate_part_id": part_id,
+            "borrow_targets": borrow_targets,
+        }
+
+    planned = collect_planned_tree_nodes(
+        items, relations, external_nodes, precheck_info
+    )
+    place = planned["placements"].get(code)
+    if place is not None:
+        return {
+            "mode": "planned_new",
+            "code": code,
+            "planned_node_id": (
+                planned_node_id(place["parent_key"])
+                if place.get("is_process_doc")
+                else planned_node_id(code)
+            ),
+            "anchor_kind": str(place["anchor_kind"]),
+            "anchor_code": str(place.get("anchor_code") or ""),
+            "anchor_part_id": int(place.get("anchor_part_id") or 0),
+            "anchor_folder": str(place.get("anchor_folder") or ""),
+            "parent_key": str(place.get("parent_key") or ""),
+            "borrow_targets": borrow_targets,
+        }
+
+    return {
+        "mode": "pending_precheck",
+        "code": code,
+        "borrow_targets": borrow_targets,
+    }
+
+
+class UploadDesignTreePanel(QFrame):
+    """Collapsible right-hand read-only CAXA design tree docked inside QtUploadPage."""
+
+    collapseRequested = Signal()
+    addExternalNodesRequested = Signal(list)
+
+    def __init__(
+        self,
+        parent: QWidget | None = None,
+        *,
+        settings_provider: Callable[[], dict[str, Any]] | None = None,
+        service_factory: Callable[[], CaxaQueryService] = CaxaQueryService,
+    ):
+        super().__init__(parent)
+        self.setObjectName("CardPanel")
+        self.setMinimumWidth(280)
+
+        self._settings_provider = settings_provider
+        self._service_factory = service_factory
+        self._service: CaxaQueryService | None = None
+        self._closed = False
+
+        self._cache: design_tree.DesignTreeCache | None = None
+        self._cache_path: Path | None = None
+        self._nodes: dict[str, QTreeWidgetItem] = {}
+        self._planned_items_by_id: dict[str, QTreeWidgetItem] = {}
+        self._design_brushes: dict[str, QBrush] = {}
+        self._design_fonts: dict[str, QFont] = {}
+        self._syncing = False
+        self._loading = False
+        self._locating = False
+        self._sync_request = 0
+        self._child_request = 0
+        self._locate_request = 0
+        self._sort_mode = "ascii_asc"
+
+        self._plan_items: list[dict] = []
+        self._plan_relations: list[dict] = []
+        self._plan_external: dict[str, dict] = {}
+        self._plan_precheck_info: dict[str, Any] | None = None
+        self._planned_model: dict[str, Any] = {
+            "placements": {},
+            "children_by_parent": {},
+        }
+        self._borrow_buttons: list[QPushButton] = []
+
+        self._build_ui()
+
+    def _build_ui(self) -> None:
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(10, 10, 10, 10)
+        layout.setSpacing(6)
+
+        header_row = QHBoxLayout()
+        header_row.setSpacing(6)
+        self.title_label = QLabel("CAXA 设计树", self)
+        self.title_label.setObjectName("SectionLabel")
+        header_row.addWidget(self.title_label)
+        header_row.addStretch(1)
+
+        self.refresh_button = QPushButton("刷新目录", self)
+        self.refresh_button.setProperty("mini", "true")
+        self.refresh_button.setToolTip("从 CAXA 刷新设计树产品目录（只读）")
+        self.refresh_button.clicked.connect(
+            lambda _checked=False: self.refresh_tree(force=True)
+        )
+        header_row.addWidget(self.refresh_button)
+
+        self.collapse_button = QPushButton("收起", self)
+        self.collapse_button.setProperty("mini", "true")
+        self.collapse_button.setToolTip("收起右侧设计树")
+        self.collapse_button.clicked.connect(
+            lambda _checked=False: self.collapseRequested.emit()
+        )
+        header_row.addWidget(self.collapse_button)
+        layout.addLayout(header_row)
+
+        self.locate_bar = QFrame(self)
+        self.locate_bar.setObjectName("CardPanel")
+        locate_layout = QVBoxLayout(self.locate_bar)
+        locate_layout.setContentsMargins(8, 6, 8, 6)
+        locate_layout.setSpacing(4)
+
+        self.locate_status_label = QLabel("点击左侧上传清单对象以同步定位", self.locate_bar)
+        self.locate_status_label.setObjectName("MutedLabel")
+        self.locate_status_label.setWordWrap(True)
+        locate_layout.addWidget(self.locate_status_label)
+
+        self.borrow_links_widget = QWidget(self.locate_bar)
+        self.borrow_links_layout = QHBoxLayout(self.borrow_links_widget)
+        self.borrow_links_layout.setContentsMargins(0, 0, 0, 0)
+        self.borrow_links_layout.setSpacing(6)
+        self.borrow_links_layout.addStretch(1)
+        self.borrow_links_widget.hide()
+        locate_layout.addWidget(self.borrow_links_widget)
+        layout.addWidget(self.locate_bar)
+
+        filter_row = QHBoxLayout()
+        filter_row.setSpacing(6)
+        self.filter_edit = QLineEdit(self)
+        self.filter_edit.setPlaceholderText("筛选已加载节点（代号或名称）…")
+        self.filter_edit.textChanged.connect(self._apply_filter)
+        filter_row.addWidget(self.filter_edit, 1)
+        layout.addLayout(filter_row)
+
+        self.design_tree = QTreeWidget(self)
+        self.design_tree.setColumnCount(2)
+        self.design_tree.setHeaderLabels(["对象", "类型"])
+        self.design_tree.setAlternatingRowColors(True)
+        self.design_tree.setUniformRowHeights(True)
+        self.design_tree.setContextMenuPolicy(
+            Qt.ContextMenuPolicy.CustomContextMenu
+        )
+        self.design_tree.header().setStretchLastSection(False)
+        self.design_tree.setColumnWidth(0, 230)
+        self.design_tree.setColumnWidth(1, 90)
+        self.design_tree.itemExpanded.connect(self._on_item_expanded)
+        self.design_tree.itemClicked.connect(self._on_item_clicked)
+        self.design_tree.customContextMenuRequested.connect(self._show_context_menu)
+        layout.addWidget(self.design_tree, 1)
+
+        self.status_label = QLabel("只读设计树已就绪", self)
+        self.status_label.setObjectName("MutedLabel")
+        self.status_label.setWordWrap(True)
+        layout.addWidget(self.status_label)
+
+    # ------------------------------------------------------------------
+    # Service & Cache Management
+    # ------------------------------------------------------------------
+
+    def _service_instance(self) -> CaxaQueryService:
+        if self._service is None:
+            self._service = self._service_factory()
+        return self._service
+
+    def _query_settings(self) -> dict[str, Any]:
+        if not callable(self._settings_provider):
+            raise QueryServiceError("未提供 CAXA 连接配置")
+        raw = self._settings_provider() or {}
+        ip = str(raw.get("server_ip") or raw.get("ip") or "").strip()
+        port_raw = str(raw.get("server_port") or raw.get("port") or "").strip()
+        user = str(raw.get("user") or "").strip()
+        password = str(raw.get("password") or "")
+        if not ip:
+            raise QueryServiceError("请先在上传页填写 CAXA 服务器地址")
+        if not port_raw or not port_raw.isdigit() or int(port_raw) <= 0:
+            raise QueryServiceError("CAXA 端口无效")
+        if ip != "offline-fixture" and not user:
+            raise QueryServiceError("请先填写 CAXA 登录用户名")
+        return {
+            "server_ip": ip,
+            "server_port": int(port_raw),
+            "user": user,
+            "password": password,
+            **({"fixture_root": raw["fixture_root"]} if raw.get("fixture_root") else {}),
+        }
+
+    def ensure_initialized(self, *, sync_if_stale: bool = False) -> bool:
+        try:
+            settings = self._query_settings()
+        except QueryServiceError as exc:
+            self.status_label.setText(str(exc))
+            return False
+        self._ensure_cache(settings)
+        if sync_if_stale and self._cache is not None and self._cache.is_stale():
+            self.refresh_tree(force=True)
+        return True
+
+    def _ensure_cache(self, settings: dict[str, Any]) -> None:
+        target = design_tree.account_cache_path(settings)
+        if self._cache is not None and self._cache_path == target:
+            return
+        account_key = "%s:%s|%s" % (
+            settings.get("server_ip") or "",
+            settings.get("server_port") or "",
+            settings.get("user") or "",
+        )
+        self._cache = design_tree.DesignTreeCache(target, account_key=account_key)
+        self._cache_path = target
+        self._render_tree(preserve_expanded=False)
+
+    # ------------------------------------------------------------------
+    # Styling & Tree Item Construction
+    # ------------------------------------------------------------------
+
+    def _ensure_brushes_and_fonts(self) -> None:
+        if not self._design_brushes:
+            self._design_brushes = {
+                "folder": QBrush(QColor(PALETTE["tree_folder"])),
+                "product": QBrush(QColor(PALETTE["tree_product"])),
+                "part": QBrush(QColor(PALETTE["tree_part"])),
+                "borrow": QBrush(QColor(PALETTE["tree_borrow"])),
+                "cycle": QBrush(QColor(PALETTE["tree_cycle"])),
+                "muted": QBrush(QColor(PALETTE["tree_muted"])),
+                "planned_fg": QBrush(QColor(PALETTE["planned_node_fg"])),
+                "planned_bg": QBrush(QColor(PALETTE["planned_node_bg"])),
+            }
+        if not self._design_fonts:
+            base = self.design_tree.font()
+            bold = QFont(base)
+            bold.setBold(True)
+            self._design_fonts = {"regular": base, "bold": bold}
+
+    @staticmethod
+    def _row_label(row: dict[str, Any]) -> str:
+        kind = str(row.get("kind") or "")
+        name = str(row.get("name") or "").strip()
+        ident = str(row.get("identity") or "").strip()
+        if row.get("planned"):
+            base = ("%s %s" % (ident, name)).strip() if ident else (name or "未知对象")
+            return "[预计新增] %s" % base
+        if kind == "root":
+            return name or design_tree.ROOT_NODE_LABEL
+        if kind == "folder":
+            return name or ident
+        return ("%s %s" % (ident, name)).strip() if ident else name
+
+    @staticmethod
+    def _type_label(row: dict[str, Any], *, cycle: bool = False) -> str:
+        if row.get("planned"):
+            return "预计新增（产品）" if row.get("creates_product") else "预计新增"
+        kind = str(row.get("kind") or "")
+        if cycle:
+            return "循环引用"
+        if kind == "root":
+            return ""
+        if kind == "folder":
+            return "目录"
+        if kind == "product":
+            return "产品"
+        return "借用" if row.get("reference") else "归属"
+
+    def _style_item(
+        self, item: QTreeWidgetItem, row: dict[str, Any], *, cycle: bool = False
+    ) -> None:
+        self._ensure_brushes_and_fonts()
+        if row.get("planned"):
+            fg = self._design_brushes["planned_fg"]
+            bg = self._design_brushes["planned_bg"]
+            font = self._design_fonts["bold"]
+            item.setForeground(0, fg)
+            item.setForeground(1, fg)
+            item.setBackground(0, bg)
+            item.setBackground(1, bg)
+            item.setFont(0, font)
+            item.setFont(1, font)
+            return
+
+        kind = str(row.get("kind") or "")
+        if cycle:
+            brush_key = "cycle"
+        elif kind == "part" and row.get("reference"):
+            brush_key = "borrow"
+        else:
+            brush_key = kind
+        brush = self._design_brushes.get(brush_key)
+        if brush is not None:
+            item.setForeground(0, brush)
+            item.setForeground(1, brush)
+        item.setBackground(0, QBrush())
+        item.setBackground(1, QBrush())
+        font = (
+            self._design_fonts["bold"]
+            if kind == "product"
+            else self._design_fonts["regular"]
+        )
+        item.setFont(0, font)
+        item.setFont(1, font)
+
+    @staticmethod
+    def _has_ancestor_part_id(
+        parent: QTreeWidgetItem | None, part_id: int
+    ) -> bool:
+        if parent is None or part_id <= 0:
+            return False
+        cur = parent
+        while cur is not None:
+            prow = cur.data(0, Qt.ItemDataRole.UserRole)
+            if (
+                isinstance(prow, dict)
+                and not prow.get("planned")
+                and prow.get("kind") == "part"
+                and int(prow.get("object_id") or 0) == part_id
+            ):
+                return True
+            cur = cur.parent()
+        return False
+
+    def _clear_children(self, item: QTreeWidgetItem) -> None:
+        def _drop(node: QTreeWidgetItem) -> None:
+            for idx in range(node.childCount()):
+                child = node.child(idx)
+                crow = child.data(0, Qt.ItemDataRole.UserRole)
+                if isinstance(crow, dict):
+                    nid = str(crow.get("node_id") or "")
+                    if crow.get("planned"):
+                        if nid and self._planned_items_by_id.get(nid) is child:
+                            self._planned_items_by_id.pop(nid, None)
+                    elif nid and self._nodes.get(nid) is child:
+                        self._nodes.pop(nid, None)
+                _drop(child)
+
+        _drop(item)
+        item.takeChildren()
+
+    def _add_placeholder(self, parent: QTreeWidgetItem, text: str = "展开以读取…") -> None:
+        self._ensure_brushes_and_fonts()
+        ph = QTreeWidgetItem(parent, [text, ""])
+        ph.setData(0, Qt.ItemDataRole.UserRole, {"placeholder": True})
+        ph.setForeground(0, self._design_brushes["muted"])
+
+    def _add_load_more(
+        self,
+        parent: QTreeWidgetItem,
+        *,
+        node_id: str,
+        part_id: int,
+        next_offset: int,
+        total_count: int,
+        row: dict[str, Any],
+    ) -> None:
+        self._ensure_brushes_and_fonts()
+        label = (
+            "加载更多子项…（已加载 %d / %d，点击继续）" % (next_offset, total_count)
+            if total_count > 0
+            else "加载更多子项…（已加载 %d 项，点击继续）" % next_offset
+        )
+        sentinel = QTreeWidgetItem(parent, [label, "更多"])
+        sentinel.setData(
+            0,
+            Qt.ItemDataRole.UserRole,
+            {
+                "load_more": True,
+                "node_id": node_id,
+                "part_id": part_id,
+                "next_offset": next_offset,
+                "row": row,
+            },
+        )
+        sentinel.setForeground(0, self._design_brushes["product"])
+        sentinel.setForeground(1, self._design_brushes["muted"])
+
+    def _remove_load_more(self, item: QTreeWidgetItem) -> None:
+        for idx in range(item.childCount() - 1, -1, -1):
+            child = item.child(idx)
+            crow = child.data(0, Qt.ItemDataRole.UserRole)
+            if isinstance(crow, dict) and crow.get("load_more"):
+                item.takeChild(idx)
+
+    def _item_for_row(
+        self,
+        row: dict[str, Any],
+        parent: QTreeWidgetItem | None,
+    ) -> QTreeWidgetItem:
+        kind = str(row.get("kind") or "")
+        part_id = int(row.get("object_id") or 0)
+        is_cycle = (
+            not row.get("planned")
+            and kind == "part"
+            and part_id > 0
+            and self._has_ancestor_part_id(parent, part_id)
+        )
+        stored = dict(row)
+        if is_cycle:
+            stored["cycle"] = True
+        nid = str(stored.get("node_id") or "")
+        item = (
+            QTreeWidgetItem(parent)
+            if parent is not None
+            else QTreeWidgetItem(self.design_tree)
+        )
+        item.setText(0, self._row_label(stored))
+        item.setText(1, self._type_label(stored, cycle=is_cycle))
+        item.setData(0, Qt.ItemDataRole.UserRole, stored)
+        self._style_item(item, stored, cycle=is_cycle)
+
+        if stored.get("planned"):
+            if nid:
+                self._planned_items_by_id[nid] = item
+            return item
+
+        if nid:
+            self._nodes[nid] = item
+        if is_cycle or kind == "root":
+            return item
+
+        children_state = str(stored.get("children_state") or "unknown")
+        children_total = int(stored.get("children_total") or 0)
+        should_hint = (
+            children_total > 0
+            if children_state == "complete"
+            else kind in ("folder", "product", "part")
+        )
+        if should_hint:
+            self._add_placeholder(item)
+        return item
+
+    def _mount_children(
+        self, parent_item: QTreeWidgetItem, children: list[dict[str, Any]]
+    ) -> None:
+        ordered = design_tree.sort_design_rows(children, self._sort_mode)
+        self.design_tree.setUpdatesEnabled(False)
+        try:
+            self._clear_children(parent_item)
+            for child in ordered:
+                self._item_for_row(child, parent_item)
+            self._attach_planned_children_to_parent(parent_item)
+        finally:
+            self.design_tree.setUpdatesEnabled(True)
+        filter_text = self.filter_edit.text().strip()
+        if filter_text:
+            self._apply_filter(filter_text)
+
+    def _load_cached_children(
+        self, item: QTreeWidgetItem, *, allow_partial: bool = False
+    ) -> bool:
+        cache = self._cache
+        if cache is None:
+            return False
+        row = item.data(0, Qt.ItemDataRole.UserRole)
+        if not isinstance(row, dict) or row.get("cycle") or row.get("planned"):
+            return False
+        node_id = str(row.get("node_id") or "")
+        kind = str(row.get("kind") or "")
+        children_state = str(row.get("children_state") or "unknown")
+        if kind in ("product", "part") and children_state == "partial" and not allow_partial:
+            return False
+        with cache.batch():
+            children = cache.children(node_id)
+        if not children and children_state != "complete":
+            return False
+        self._mount_children(item, children)
+        if kind == "part" and children_state == "partial":
+            self._add_load_more(
+                item,
+                node_id=node_id,
+                part_id=int(row.get("object_id") or 0),
+                next_offset=len(children),
+                total_count=int(row.get("children_total") or 0),
+                row=row,
+            )
+        return True
+
+    def _collect_expanded_ids(self) -> list[str]:
+        expanded = []
+        for nid, item in list(self._nodes.items()):
+            try:
+                if item.isExpanded():
+                    expanded.append(nid)
+            except RuntimeError:
+                continue
+        return expanded
+
+    def _render_tree(self, *, preserve_expanded: bool = False) -> None:
+        cache = self._cache
+        expanded_ids = self._collect_expanded_ids() if preserve_expanded else []
+        self.design_tree.blockSignals(True)
+        self.design_tree.setUpdatesEnabled(False)
+        try:
+            self.design_tree.clear()
+            self._nodes.clear()
+            self._planned_items_by_id.clear()
+            if cache is None:
+                return
+            with cache.batch():
+                rows = cache.children(None)
+                if not rows:
+                    rows = [
+                        {
+                            "node_id": design_tree.ROOT_NODE_ID,
+                            "parent_id": None,
+                            "kind": "root",
+                            "name": design_tree.ROOT_NODE_LABEL,
+                            "identity": "",
+                            "reference": False,
+                            "children_state": "unknown",
+                            "children_total": 0,
+                            "data": {"kind": "root"},
+                        }
+                    ]
+                for row in rows:
+                    item = self._item_for_row(row, None)
+                    if row.get("kind") == "root":
+                        item.setExpanded(True)
+                        self._load_cached_children(item)
+                for nid in expanded_ids:
+                    if nid == design_tree.ROOT_NODE_ID:
+                        continue
+                    node_item = self._nodes.get(nid)
+                    if node_item is not None and self._load_cached_children(
+                        node_item, allow_partial=True
+                    ):
+                        node_item.setExpanded(True)
+        finally:
+            self.design_tree.setUpdatesEnabled(True)
+            self.design_tree.blockSignals(False)
+        self._apply_planned_overlay()
+        filter_text = self.filter_edit.text().strip()
+        if filter_text:
+            self._apply_filter(filter_text)
+
+    # ------------------------------------------------------------------
+    # Planned Nodes Overlay ([预计新增])
+    # ------------------------------------------------------------------
+
+    def sync_planned_nodes(
+        self,
+        items: list[dict],
+        relations: list[dict],
+        external_nodes: dict[str, dict] | None = None,
+        precheck_info: dict[str, Any] | None = None,
+    ) -> None:
+        """Refresh synthetic ``[预计新增]`` nodes without collapsing expanded branches."""
+        self._plan_items = list(items or ())
+        self._plan_relations = list(relations or ())
+        self._plan_external = dict(external_nodes or {})
+        self._plan_precheck_info = (
+            dict(precheck_info) if isinstance(precheck_info, dict) else None
+        )
+        self._planned_model = collect_planned_tree_nodes(
+            self._plan_items,
+            self._plan_relations,
+            self._plan_external,
+            self._plan_precheck_info,
+        )
+        self._apply_planned_overlay()
+
+    def _remove_all_planned_items(self) -> None:
+        for item in list(self._planned_items_by_id.values()):
+            try:
+                parent = item.parent()
+                if parent is not None:
+                    parent.removeChild(item)
+                    if parent.childCount() == 0:
+                        prow = parent.data(0, Qt.ItemDataRole.UserRole)
+                        if (
+                            isinstance(prow, dict)
+                            and prow.get("kind") in ("folder", "product", "part")
+                            and str(prow.get("children_state") or "unknown") != "complete"
+                        ):
+                            self._add_placeholder(parent)
+                else:
+                    idx = self.design_tree.indexOfTopLevelItem(item)
+                    if idx >= 0:
+                        self.design_tree.takeTopLevelItem(idx)
+            except RuntimeError:
+                continue
+        self._planned_items_by_id.clear()
+
+    def _attach_planned_subtree(
+        self,
+        planned_row: dict[str, Any],
+        parent_item: QTreeWidgetItem,
+    ) -> None:
+        # Replace lazy placeholder when parent is populated with a planned node.
+        if parent_item.childCount() == 1:
+            only = parent_item.child(0)
+            orow = only.data(0, Qt.ItemDataRole.UserRole)
+            if isinstance(orow, dict) and orow.get("placeholder"):
+                parent_item.takeChild(0)
+
+        p_item = self._item_for_row(planned_row, parent_item)
+        child_code = drawing_bundle.normalize_code(planned_row.get("identity"))
+        if child_code:
+            nested = self._planned_model.get("children_by_parent", {}).get(
+                ("planned_part", child_code), []
+            )
+            for nrow in nested:
+                self._attach_planned_subtree(nrow, p_item)
+            if nested:
+                p_item.setExpanded(True)
+
+    def _attach_planned_children_to_parent(self, parent_item: QTreeWidgetItem) -> None:
+        prow = parent_item.data(0, Qt.ItemDataRole.UserRole)
+        if not isinstance(prow, dict) or prow.get("planned") or prow.get("cycle"):
+            return
+        kind = str(prow.get("kind") or "")
+        children_by_parent = self._planned_model.get("children_by_parent") or {}
+        key: tuple[str, str] | None = None
+        if kind == "folder":
+            data = prow.get("data") or {}
+            folder_path = design_tree._normalize_folder_path(
+                data.get("path") or prow.get("name") or ""
+            )
+            if folder_path:
+                key = ("folder", folder_path.casefold())
+        elif kind == "product":
+            ident = drawing_bundle.normalize_code(prow.get("identity"))
+            if ident:
+                key = ("product", ident)
+        elif kind == "part":
+            ident = drawing_bundle.normalize_code(prow.get("identity"))
+            if ident:
+                key = ("part", ident)
+        if key is None:
+            return
+        planned_children = children_by_parent.get(key) or []
+        for planned_row in planned_children:
+            self._attach_planned_subtree(planned_row, parent_item)
+
+    def _apply_planned_overlay(self) -> None:
+        self.design_tree.setUpdatesEnabled(False)
+        try:
+            self._remove_all_planned_items()
+            for node_item in list(self._nodes.values()):
+                try:
+                    self._attach_planned_children_to_parent(node_item)
+                except RuntimeError:
+                    continue
+        finally:
+            self.design_tree.setUpdatesEnabled(True)
+
+    # ------------------------------------------------------------------
+    # Lazy Network Expansion & Sync Locate
+    # ------------------------------------------------------------------
+
+    def _on_item_expanded(self, item: QTreeWidgetItem) -> None:
+        row = item.data(0, Qt.ItemDataRole.UserRole)
+        if (
+            not isinstance(row, dict)
+            or row.get("placeholder")
+            or row.get("load_more")
+            or row.get("cycle")
+            or row.get("planned")
+        ):
+            return
+        kind = str(row.get("kind") or "")
+        if kind == "folder":
+            self._load_cached_children(item, allow_partial=True)
+            nid = str(row.get("node_id") or "")
+            if self._cache is not None and not self._cache.meta(
+                "folder_products_loaded:" + nid
+            ):
+                self._load_network_children(item)
+            return
+        if self._load_cached_children(item):
+            return
+        if kind not in ("product", "part"):
+            return
+        if item.childCount() == 1:
+            crow = item.child(0).data(0, Qt.ItemDataRole.UserRole)
+            if not isinstance(crow, dict) or not crow.get("placeholder"):
+                return
+        self._load_network_children(item)
+
+    def _on_item_clicked(self, item: QTreeWidgetItem, _column: int = 0) -> None:
+        if item is None:
+            return
+        row = item.data(0, Qt.ItemDataRole.UserRole)
+        if not isinstance(row, dict) or not row.get("load_more"):
+            return
+        if self._loading:
+            return
+        parent = item.parent()
+        if parent is None:
+            return
+        parent_row = row.get("row") or parent.data(0, Qt.ItemDataRole.UserRole)
+        if not isinstance(parent_row, dict):
+            return
+        try:
+            settings = self._query_settings()
+        except QueryServiceError as exc:
+            self.status_label.setText(str(exc))
+            return
+        self._child_request += 1
+        req_id = self._child_request
+        self._loading = True
+        self._remove_load_more(parent)
+        self._load_part_children_pages(
+            parent,
+            parent_row,
+            settings,
+            req_id,
+            str(row.get("node_id") or ""),
+            int(row.get("part_id") or 0),
+            start_offset=int(row.get("next_offset") or 0),
+        )
+
+    def _load_network_children(self, item: QTreeWidgetItem) -> None:
+        row = item.data(0, Qt.ItemDataRole.UserRole)
+        if not isinstance(row, dict) or row.get("cycle") or row.get("planned"):
+            return
+        cache = self._cache
+        if cache is None:
+            return
+        try:
+            settings = self._query_settings()
+        except QueryServiceError as exc:
+            self.status_label.setText(str(exc))
+            return
+
+        node_id = str(row.get("node_id") or "")
+        kind = str(row.get("kind") or "")
+        part_id = int(row.get("object_id") or 0)
+        self._child_request += 1
+        request_id = self._child_request
+        self._loading = True
+        self.status_label.setText(
+            "正在读取 %s 的子项…" % (row.get("identity") or row.get("name") or node_id)
+        )
+        if kind == "part":
+            self._load_part_children_sql(item, row, settings, request_id, node_id, part_id)
+            return
+
+        def _worker():
+            service = self._service_instance()
+            service.connect(settings)
+            if kind == "folder":
+                data = row.get("data") or {}
+                children = service.products_in_folder(
+                    str(data.get("path") or row.get("name") or "")
+                )
+                with cache.batch():
+                    cache.replace_folder_products(node_id, children)
+                    updated_row = cache.node(node_id)
+                    cached_children = cache.children(node_id)
+                return len(children), cached_children, updated_row
+            children = service.product_root_parts(part_id)
+            with cache.batch():
+                cache.replace_product_roots([node_id], children)
+                updated_row = cache.node(node_id)
+                cached_children = cache.children(node_id)
+            return len(children), cached_children, updated_row
+
+        def _done(payload):
+            if self._closed or request_id != self._child_request:
+                return
+            fetched_count, cached_children, updated_row = payload
+            current = self._nodes.get(node_id)
+            if current is not None:
+                if updated_row is not None:
+                    current.setData(0, Qt.ItemDataRole.UserRole, updated_row)
+                self._mount_children(current, cached_children)
+                current.setExpanded(True)
+            self._loading = False
+            self.status_label.setText("已缓存 %d 个子项。" % fetched_count)
+
+        def _error(exc):
+            if self._closed or request_id != self._child_request:
+                return
+            self._loading = False
+            self.status_label.setText("读取设计树子项失败：%s" % exc)
+
+        run_in_daemon(
+            _worker,
+            on_result=_done,
+            on_error=_error,
+            parent=self,
+            name="caxa-upload-tree-children",
+        )
+
+    def _load_part_children_sql(
+        self,
+        item: QTreeWidgetItem,
+        row: dict[str, Any],
+        settings: dict[str, Any],
+        request_id: int,
+        node_id: str,
+        part_id: int,
+    ) -> None:
+        cache = self._cache
+        if cache is None:
+            self._loading = False
+            return
+
+        def worker():
+            service = self._service_instance()
+            service.connect(settings)
+            children = service.part_children_sql(part_id)
+            with cache.batch():
+                cache.replace_part_children(
+                    node_id, children, complete=True, total_count=len(children)
+                )
+                updated_row = cache.node(node_id)
+                cached_children = cache.children(node_id)
+            return len(children), cached_children, updated_row
+
+        def done(payload):
+            if self._closed or request_id != self._child_request:
+                return
+            fetched_count, cached_children, updated_row = payload
+            current = self._nodes.get(node_id)
+            if current is not None:
+                if updated_row is not None:
+                    current.setData(0, Qt.ItemDataRole.UserRole, updated_row)
+                self._mount_children(current, cached_children)
+                current.setExpanded(True)
+            self._loading = False
+            self.status_label.setText("已加载 %d 个直接子项。" % fetched_count)
+
+        def error(exc):
+            if self._closed or request_id != self._child_request:
+                return
+            if isinstance(exc, (QueryCancelledError, QueryServiceError)) or getattr(
+                exc, "cancelled", False
+            ):
+                self._loading = False
+                self.status_label.setText(str(exc))
+                return
+            self._load_part_children_pages(
+                item, row, settings, request_id, node_id, part_id, start_offset=0
+            )
+
+        run_in_daemon(
+            worker,
+            on_result=done,
+            on_error=error,
+            parent=self,
+            name="caxa-upload-tree-part-sql",
+        )
+
+    def _load_part_children_pages(
+        self,
+        item: QTreeWidgetItem,
+        row: dict[str, Any],
+        settings: dict[str, Any],
+        request_id: int,
+        node_id: str,
+        part_id: int,
+        *,
+        start_offset: int = 0,
+    ) -> None:
+        cache = self._cache
+        if cache is None:
+            self._loading = False
+            return
+        page_size = 40
+        pages_per_batch = 2
+
+        def load_page(start: int, remaining_budget: int) -> None:
+            if self._closed or request_id != self._child_request:
+                return
+
+            def worker():
+                service = self._service_instance()
+                service.connect(settings)
+                page = service.part_children_page(part_id, start=start, limit=page_size)
+                children = page.get("children") or []
+                is_more = bool(page.get("has_more"))
+                total = int(page.get("total_count") or 0)
+                next_offset = int(page.get("next_offset") or (start + len(children)))
+                can_continue = is_more and len(children) > 0 and next_offset > start
+                with cache.batch():
+                    if start == 0:
+                        cache.replace_part_children(
+                            node_id,
+                            children,
+                            complete=not can_continue,
+                            total_count=total or len(children),
+                        )
+                    else:
+                        cache.append_part_children(
+                            node_id,
+                            children,
+                            complete=not can_continue,
+                            total_count=total or next_offset,
+                        )
+                    updated_row = cache.node(node_id)
+                    all_cached = cache.children(node_id)
+                return {
+                    "all_cached": all_cached,
+                    "updated_row": updated_row,
+                    "total": total,
+                    "next_offset": next_offset,
+                    "can_continue": can_continue,
+                }
+
+            def done(result: dict[str, Any]):
+                if self._closed or request_id != self._child_request:
+                    return
+                current = self._nodes.get(node_id)
+                if current is None:
+                    self._loading = False
+                    return
+                updated_row = result["updated_row"]
+                if updated_row is not None:
+                    current.setData(0, Qt.ItemDataRole.UserRole, updated_row)
+                self._remove_load_more(current)
+                all_cached = result["all_cached"]
+                self._mount_children(current, all_cached)
+                current.setExpanded(True)
+                total = int(result["total"] or 0)
+                next_offset = int(result["next_offset"] or 0)
+                can_continue = bool(result["can_continue"])
+                if can_continue and remaining_budget > 1:
+                    QTimer.singleShot(
+                        0,
+                        lambda off=next_offset, rem=remaining_budget - 1: load_page(off, rem),
+                    )
+                    return
+                if can_continue:
+                    self._add_load_more(
+                        current,
+                        node_id=node_id,
+                        part_id=part_id,
+                        next_offset=next_offset,
+                        total_count=total,
+                        row=updated_row or row,
+                    )
+                self._loading = False
+                self.status_label.setText("已加载 %d 个直接子项。" % len(all_cached))
+
+            def error(exc):
+                if self._closed or request_id != self._child_request:
+                    return
+                self._loading = False
+                self.status_label.setText("读取设计树子项失败：%s" % exc)
+
+            run_in_daemon(
+                worker,
+                on_result=done,
+                on_error=error,
+                parent=self,
+                name="caxa-upload-tree-part-page",
+            )
+
+        load_page(start_offset, pages_per_batch)
+
+    def refresh_tree(self, *, force: bool = True) -> None:
+        if self._syncing:
+            return
+        try:
+            settings = self._query_settings()
+        except QueryServiceError as exc:
+            self.status_label.setText(str(exc))
+            return
+        self._ensure_cache(settings)
+        cache = self._cache
+        cache_path = self._cache_path
+        if cache is None:
+            return
+        if not force and not cache.is_stale():
+            return
+        self._sync_request += 1
+        req_id = self._sync_request
+        self._syncing = True
+        self.refresh_button.setEnabled(False)
+        self.status_label.setText("正在后台刷新 CAXA 产品目录…")
+
+        def _worker():
+            service = self._service_instance()
+            service.connect(settings)
+            folders = service.product_folders()
+            with cache.batch():
+                cache.replace_skeleton(folders, [], error="", preserve_products=True)
+            return len(folders)
+
+        def _done(folder_count: int):
+            if self._closed or req_id != self._sync_request or cache_path != self._cache_path:
+                return
+            self._syncing = False
+            self.refresh_button.setEnabled(True)
+            self._render_tree(preserve_expanded=True)
+            self.status_label.setText("目录缓存完成：%d 个目录。" % folder_count)
+
+        def _error(exc):
+            if self._closed or req_id != self._sync_request or cache_path != self._cache_path:
+                return
+            self._syncing = False
+            self.refresh_button.setEnabled(True)
+            self.status_label.setText("刷新目录失败，保留本地缓存：%s" % exc)
+
+        run_in_daemon(
+            _worker,
+            on_result=_done,
+            on_error=_error,
+            parent=self,
+            name="caxa-upload-tree-sync",
+        )
+
+    # ------------------------------------------------------------------
+    # Path Expansion (Preserving Other Expanded Branches) & Sync Locate
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _has_real_children(item: QTreeWidgetItem) -> bool:
+        count = item.childCount()
+        if count <= 0:
+            return False
+        if count == 1:
+            crow = item.child(0).data(0, Qt.ItemDataRole.UserRole)
+            if isinstance(crow, dict) and crow.get("placeholder"):
+                return False
+        return True
+
+    def _expand_node_preserving_others(
+        self,
+        node_id: str,
+        *,
+        select_planned_id: str = "",
+    ) -> QTreeWidgetItem | None:
+        """Expand ONLY the ancestors along ``node_id`` without collapsing other branches."""
+        cache = self._cache
+        if cache is None:
+            return None
+        with cache.batch():
+            path = cache.ancestor_path(node_id)
+        if not path:
+            return None
+        if self.filter_edit.text().strip():
+            self.filter_edit.clear()
+
+        self.design_tree.blockSignals(True)
+        try:
+            with cache.batch():
+                parent_item = None
+                for row in path:
+                    cid = str(row.get("node_id") or "")
+                    item = self._nodes.get(cid)
+                    if item is None and parent_item is not None:
+                        self._load_cached_children(parent_item, allow_partial=True)
+                        item = self._nodes.get(cid)
+                    if item is None:
+                        self._render_tree(preserve_expanded=True)
+                        item = self._nodes.get(cid)
+                    if item is None:
+                        return None
+                    if not self._has_real_children(item):
+                        self._load_cached_children(item, allow_partial=True)
+                    else:
+                        self._attach_planned_children_to_parent(item)
+                    if cid != node_id or select_planned_id or self._has_real_children(item):
+                        item.setExpanded(True)
+                    parent_item = item
+                target_item = (
+                    self._planned_items_by_id.get(select_planned_id)
+                    if select_planned_id
+                    else self._nodes.get(node_id)
+                )
+                if target_item is None and select_planned_id:
+                    # Expand intermediate planned parents along the tree if nested.
+                    self._apply_planned_overlay()
+                    target_item = self._planned_items_by_id.get(select_planned_id)
+                if target_item is not None:
+                    cur = target_item.parent()
+                    while cur is not None:
+                        cur.setExpanded(True)
+                        cur = cur.parent()
+        finally:
+            self.design_tree.blockSignals(False)
+
+        if target_item is not None:
+            self.design_tree.setCurrentItem(target_item)
+            self.design_tree.scrollToItem(
+                target_item, QAbstractItemView.ScrollHint.PositionAtCenter
+            )
+        return target_item
+
+    def _find_cached_node_id(
+        self,
+        *,
+        kind: str,
+        code: str = "",
+        part_id: int = 0,
+        folder_path: str = "",
+    ) -> str:
+        cache = self._cache
+        if cache is None:
+            return ""
+        with cache.batch():
+            if kind == "folder" and folder_path:
+                nid = design_tree.folder_node_id(folder_path)
+                return nid if cache.node(nid) is not None else ""
+            if kind == "product":
+                if part_id > 0 and folder_path:
+                    nid = design_tree.product_node_id(part_id, folder_path)
+                    if cache.node(nid) is not None:
+                        return nid
+                if code:
+                    prod = cache.find_cached_product_for_machine(code)
+                    if prod and prod.get("node_id"):
+                        return str(prod["node_id"])
+            if kind == "part":
+                if part_id > 0:
+                    for cand in cache.find_part_nodes(part_id):
+                        ancestors = cache.ancestor_path(cand["node_id"])
+                        if ancestors and ancestors[0].get("node_id") == design_tree.ROOT_NODE_ID:
+                            return str(cand["node_id"])
+                if code:
+                    for cand in cache.find_parts_by_identity(code):
+                        ancestors = cache.ancestor_path(cand["node_id"])
+                        if ancestors and ancestors[0].get("node_id") == design_tree.ROOT_NODE_ID:
+                            return str(cand["node_id"])
+        return ""
+
+    def _set_borrow_jump_targets(self, parent_codes: list[str]) -> None:
+        while self.borrow_links_layout.count() > 0:
+            item = self.borrow_links_layout.takeAt(0)
+            widget = item.widget()
+            if widget is not None:
+                widget.deleteLater()
+        self._borrow_buttons.clear()
+
+        clean = [
+            drawing_bundle.normalize_code(c)
+            for c in parent_codes or ()
+            if drawing_bundle.normalize_code(c)
+        ]
+        if not clean:
+            self.borrow_links_widget.hide()
+            return
+
+        prefix = QLabel("本批同时借用到：", self.borrow_links_widget)
+        prefix.setObjectName("MutedLabel")
+        self.borrow_links_layout.addWidget(prefix)
+        for pcode in clean:
+            btn = QPushButton("计划借用到 %s" % pcode, self.borrow_links_widget)
+            btn.setProperty("mini", "true")
+            btn.setToolTip("在右侧设计树中跳转到计划借用目标父级 %s" % pcode)
+            btn.clicked.connect(
+                lambda _checked=False, target=pcode: self.jump_to_code(target)
+            )
+            self.borrow_links_layout.addWidget(btn)
+            self._borrow_buttons.append(btn)
+        self.borrow_links_layout.addStretch(1)
+        self.borrow_links_widget.show()
+
+    def jump_to_code(self, code: str) -> None:
+        """Jump to a target code (live node or planned node) preserving expanded branches."""
+        norm = drawing_bundle.normalize_code(code)
+        if not norm:
+            return
+        self._locate_and_select(
+            kind="part",
+            code=norm,
+            part_id=0,
+            folder_path="",
+            select_planned_id="",
+            status_prefix="已跳转到借用目标父级：%s" % norm,
+        )
+
+    def locate_upload_target(
+        self,
+        selected_code: str,
+        items: list[dict] | None = None,
+        relations: list[dict] | None = None,
+        external_nodes: dict[str, dict] | None = None,
+        precheck_info: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Synchronize the right-hand design tree selection with the upload list selection."""
+        if items is not None and relations is not None:
+            self.sync_planned_nodes(
+                items,
+                relations,
+                external_nodes if external_nodes is not None else self._plan_external,
+                precheck_info if precheck_info is not None else self._plan_precheck_info,
+            )
+        target = resolve_upload_tree_target(
+            selected_code,
+            self._plan_items,
+            self._plan_relations,
+            self._plan_external,
+            self._plan_precheck_info,
+        )
+        mode = target["mode"]
+        if mode == "idle":
+            self._set_borrow_jump_targets([])
+            self.locate_status_label.setText("点击左侧上传清单对象以同步定位")
+            return target
+
+        self._set_borrow_jump_targets(target.get("borrow_targets") or [])
+        if mode == "pending_precheck":
+            self._locate_request += 1
+            self.locate_status_label.setText(
+                "待预检定位：%s 尚未在 CAXA 确定位置，请先点击「规范并预检」"
+                % target["code"]
+            )
+            return target
+
+        if mode == "existing_original":
+            self._locate_and_select(
+                kind="part",
+                code=target["locate_code"],
+                part_id=int(target.get("locate_part_id") or 0),
+                folder_path="",
+                select_planned_id="",
+                status_prefix="已定位现网原件：%s" % target["locate_code"],
+            )
+            return target
+
+        # mode == "planned_new"
+        anchor_kind = target["anchor_kind"]
+        anchor_label = target.get("anchor_code") or target.get("anchor_folder") or ""
+        self._locate_and_select(
+            kind=anchor_kind,
+            code=str(target.get("anchor_code") or ""),
+            part_id=int(target.get("anchor_part_id") or 0),
+            folder_path=str(target.get("anchor_folder") or ""),
+            select_planned_id=str(target.get("planned_node_id") or ""),
+            status_prefix="预计新增：%s（挂接于 %s）" % (target["code"], anchor_label),
+        )
+        return target
+
+    def _locate_and_select(
+        self,
+        *,
+        kind: str,
+        code: str,
+        part_id: int,
+        folder_path: str,
+        select_planned_id: str,
+        status_prefix: str,
+    ) -> None:
+        try:
+            settings = self._query_settings()
+        except QueryServiceError as exc:
+            self.locate_status_label.setText(str(exc))
+            return
+        self._ensure_cache(settings)
+        cache = self._cache
+        cache_path = self._cache_path
+        if cache is None:
+            return
+
+        # Note: if an anchor is a product folder not yet in SQLite cache, try locating remotely too.
+        cached_nid = self._find_cached_node_id(
+            kind=kind, code=code, part_id=part_id, folder_path=folder_path
+        )
+        if cached_nid:
+            selected_item = self._expand_node_preserving_others(
+                cached_nid, select_planned_id=select_planned_id
+            )
+            if selected_item is not None:
+                self.locate_status_label.setText(status_prefix)
+                return
+
+        self._locate_request += 1
+        req_id = self._locate_request
+        self._locating = True
+        self.locate_status_label.setText("正在后台读取 CAXA 路径以定位：%s…" % (code or folder_path))
+
+        def _worker():
+            service = self._service_instance()
+            service.connect(settings)
+            if cache.count() <= 1:
+                folders = service.product_folders()
+                with cache.batch():
+                    cache.replace_skeleton(folders, [], preserve_products=True)
+
+            if kind == "folder" and folder_path:
+                f_node = design_tree.folder_node_id(folder_path)
+                products = service.products_in_folder(folder_path)
+                with cache.batch():
+                    cache.replace_folder_products(f_node, products)
+                return f_node
+
+            if not code and part_id <= 0:
+                raise QueryServiceError("缺少图号或对象 ID，无法定位")
+
+            nav = service.navigate(code)
+            target_part = nav.get("part") or {}
+            resolved_id = int(target_part.get("object_id") or part_id or 0)
+            resolved_ident = str(target_part.get("identity") or code or "").strip()
+            product_contexts = list(nav.get("products") or [])
+            if kind == "product":
+                for prod in product_contexts:
+                    pid = int(prod.get("product_id") or 0)
+                    paths = prod.get("folder_paths") or []
+                    for p in paths:
+                        p_str = str(p or "").strip()
+                        if not p_str:
+                            continue
+                        products = service.products_in_folder(p_str)
+                        cache.replace_folder_products(
+                            design_tree.folder_node_id(p_str), products
+                        )
+                        return design_tree.product_node_id(pid, p_str)
+                if folder_path:
+                    products = service.products_in_folder(folder_path)
+                    cache.replace_folder_products(
+                        design_tree.folder_node_id(folder_path), products
+                    )
+                    for p in products:
+                        if drawing_bundle.normalize_code(p.get("identity")) == drawing_bundle.normalize_code(code):
+                            return design_tree.product_node_id(
+                                int(p.get("object_id") or 0), folder_path
+                            )
+                raise QueryServiceError("未能定位产品节点：%s" % code)
+
+            chain = [(resolved_id, resolved_ident)]
+            cur_ident = resolved_ident
+            while cur_ident:
+                cur_nav = nav if cur_ident == resolved_ident else service.navigate(cur_ident)
+                parents = cur_nav.get("own_parents") or cur_nav.get("borrow_parents") or []
+                if not parents:
+                    break
+                parent = parents[0]
+                parent_id = int(parent.get("parent_id") or 0)
+                parent_ident = str(parent.get("parent_identity") or "").strip()
+                if (
+                    parent_id <= 0
+                    or not parent_ident
+                    or parent_id in {entry[0] for entry in chain}
+                ):
+                    break
+                chain.append((parent_id, parent_ident))
+                cur_ident = parent_ident
+            chain.reverse()
+
+            def _part_children(pid: int) -> list[dict]:
+                try:
+                    return service.part_children_sql(pid)
+                except Exception:
+                    return service.part_children(pid)
+
+            for prod in product_contexts:
+                pid = int(prod.get("product_id") or 0)
+                if pid <= 0:
+                    continue
+                paths = prod.get("folder_paths") or []
+                p_str = str(paths[0]) if paths else ""
+                if p_str:
+                    cache.replace_folder_products(
+                        design_tree.folder_node_id(p_str),
+                        service.products_in_folder(p_str),
+                    )
+                prod_node = design_tree.product_node_id(pid, p_str)
+                roots = service.product_root_parts(pid)
+                cache.replace_product_roots([prod_node], roots)
+                root_ids = {
+                    int(r.get("object_id") or r.get("part_id") or 0) for r in roots
+                }
+                if chain[0][0] not in root_ids:
+                    continue
+                parent_node = prod_node
+                for idx, (cid, _cident) in enumerate(chain):
+                    cur_node = design_tree.part_node_id(parent_node, cid)
+                    if cid == resolved_id:
+                        return cur_node
+                    children = _part_children(cid)
+                    cache.replace_part_children(
+                        cur_node, children, complete=True, total_count=len(children)
+                    )
+                    next_id = chain[idx + 1][0]
+                    child_ids = {
+                        int(
+                            c.get("child_id") or c.get("sub_id") or c.get("object_id") or 0
+                        )
+                        for c in children
+                    }
+                    if next_id not in child_ids:
+                        parent_node = ""
+                        break
+                    parent_node = cur_node
+            raise QueryServiceError("未在 CAXA 设计树找到 %s" % code)
+
+        def _done(resolved_node_id: str) -> None:
+            if (
+                self._closed
+                or req_id != self._locate_request
+                or cache_path != self._cache_path
+            ):
+                return
+            self._locating = False
+            selected = self._expand_node_preserving_others(
+                resolved_node_id, select_planned_id=select_planned_id
+            )
+            if selected is not None:
+                self.locate_status_label.setText(status_prefix)
+            else:
+                self.locate_status_label.setText(
+                    "已读取 CAXA 路径，但未能在树视图挂载节点：%s" % (code or folder_path)
+                )
+
+        def _error(exc: Exception) -> None:
+            if self._closed or req_id != self._locate_request:
+                return
+            self._locating = False
+            self.locate_status_label.setText("定位失败：%s" % exc)
+
+        run_in_daemon(
+            _worker,
+            on_result=_done,
+            on_error=_error,
+            parent=self,
+            name="caxa-upload-tree-locate",
+        )
+
+    # ------------------------------------------------------------------
+    # Filter & Strict 1-Action Context Menu
+    # ------------------------------------------------------------------
+
+    def _apply_filter(self, raw_text: str) -> None:
+        query = str(raw_text or "").strip().casefold()
+
+        def _walk(item: QTreeWidgetItem) -> bool:
+            row = item.data(0, Qt.ItemDataRole.UserRole)
+            if not isinstance(row, dict):
+                return False
+            if row.get("placeholder") or row.get("load_more"):
+                item.setHidden(bool(query))
+                return False
+            label = (
+                "%s %s %s"
+                % (row.get("identity") or "", row.get("name") or "", item.text(0))
+            ).casefold()
+            self_match = (not query) or (query in label)
+            child_match = False
+            for idx in range(item.childCount()):
+                if _walk(item.child(idx)):
+                    child_match = True
+            visible = self_match or child_match or row.get("kind") == "root"
+            item.setHidden(not visible)
+            if query and child_match:
+                item.setExpanded(True)
+            return visible
+
+        for idx in range(self.design_tree.topLevelItemCount()):
+            _walk(self.design_tree.topLevelItem(idx))
+
+    @staticmethod
+    def is_addable_live_node(row: dict[str, Any] | None) -> bool:
+        """True only for non-planned, addable live CAXA part/product nodes with a valid code."""
+        if not isinstance(row, dict):
+            return False
+        if row.get("planned") or row.get("placeholder") or row.get("load_more"):
+            return False
+        kind = str(row.get("kind") or "")
+        if kind not in ("part", "product"):
+            return False
+        code = drawing_bundle.normalize_code(row.get("identity"))
+        return drawing_bundle.is_valid_code(code)
+
+    def build_context_menu(self, tree_item: QTreeWidgetItem | None) -> QMenu | None:
+        """Build context menu containing ONLY '添加到上传页' for live nodes, none for planned nodes."""
+        if tree_item is None:
+            return None
+        row = tree_item.data(0, Qt.ItemDataRole.UserRole)
+        if not isinstance(row, dict):
+            return None
+        if row.get("planned") or row.get("placeholder") or row.get("load_more"):
+            return None
+
+        menu = QMenu(self)
+        action = menu.addAction("添加到上传页")
+        addable = self.is_addable_live_node(row)
+        action.setEnabled(addable)
+        if addable:
+            code = drawing_bundle.normalize_code(row.get("identity"))
+            obj_id = int(row.get("object_id") or 0)
+            payload = {
+                "code": code,
+                "name": str(row.get("name") or "").strip(),
+                "object_id": obj_id,
+                "part_id": obj_id,
+                "kind": str(row.get("kind") or "part"),
+            }
+            action.triggered.connect(
+                lambda _checked=False, node=payload: self.addExternalNodesRequested.emit([node])
+            )
+        return menu
+
+    def _show_context_menu(self, pos) -> None:
+        item = self.design_tree.itemAt(pos)
+        if item is not None:
+            self.design_tree.setCurrentItem(item)
+        menu = self.build_context_menu(item)
+        if menu is not None:
+            menu.exec(self.design_tree.viewport().mapToGlobal(pos))
+
+    # ------------------------------------------------------------------
+    # Theme & Shutdown
+    # ------------------------------------------------------------------
+
+    def apply_theme(self) -> None:
+        self._design_brushes = {}
+        self._design_fonts = {}
+        self._ensure_brushes_and_fonts()
+
+        def _restyle(tree_item: QTreeWidgetItem) -> None:
+            row = tree_item.data(0, Qt.ItemDataRole.UserRole)
+            if isinstance(row, dict):
+                if row.get("placeholder") or row.get("load_more"):
+                    tree_item.setForeground(0, self._design_brushes["muted"])
+                    tree_item.setForeground(1, self._design_brushes["muted"])
+                else:
+                    self._style_item(tree_item, row, cycle=bool(row.get("cycle")))
+            for idx in range(tree_item.childCount()):
+                _restyle(tree_item.child(idx))
+
+        for idx in range(self.design_tree.topLevelItemCount()):
+            _restyle(self.design_tree.topLevelItem(idx))
+
+    def shutdown(self) -> None:
+        self._closed = True
+        self._sync_request += 1
+        self._child_request += 1
+        self._locate_request += 1
+        service = self._service
+        self._service = None
+        if service is not None:
+            closer = threading.Thread(
+                target=service.close,
+                name="caxa-upload-tree-shutdown",
+                daemon=True,
+            )
+            closer.start()
+            closer.join(timeout=0.2)

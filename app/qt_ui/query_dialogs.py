@@ -1237,6 +1237,10 @@ class QtUpgradeDrawingDialog(QDialog):
         series_product_folder: str = "",
         local_pdf_path: str,
         upload_settings: dict[str, Any],
+        service_provider: Callable[[], CaxaQueryService] | None = None,
+        query_settings: dict[str, Any] | None = None,
+        current_document: dict[str, Any] | None = None,
+        target_part_id: int | None = None,
     ):
         super().__init__(parent)
         self._target_code = drawing_bundle.normalize_code(target_code)
@@ -1257,9 +1261,22 @@ class QtUpgradeDrawingDialog(QDialog):
         self._series_product_folder = str(series_product_folder or "").strip()
         self._local_pdf_path = str(local_pdf_path or "")
         self._upload_settings = dict(upload_settings or {})
+        self._service_provider = service_provider
+        self._query_settings = dict(query_settings) if isinstance(query_settings, dict) else None
+        self._current_document = (
+            dict(current_document) if isinstance(current_document, dict) else None
+        )
+        self._target_part_id = int(target_part_id or 0) or None
 
         self._temp_dir = tempfile.mkdtemp(prefix="caxa_upgrade_preview_")
         self._render_request = 0
+        self._caxa_request_id = 0
+        self._target_token = self._compute_target_token()
+        self._caxa_loaded_token: tuple[str, int, int] | None = None
+        self._caxa_doc: dict[str, Any] | None = None
+        self._caxa_pdf_path: str = ""
+        self._caxa_iterator_no: str = ""
+        self._caxa_doc_type_text: str = ""
         self._closed = False
         self._result_item: dict[str, Any] | None = None
 
@@ -1269,7 +1286,13 @@ class QtUpgradeDrawingDialog(QDialog):
 
         self._build_ui()
         self._refresh_target_summary()
+        self._update_caxa_meta_label()
         self._load_local_pdf(self._local_pdf_path)
+
+    def _compute_target_token(self) -> tuple[str, int, int]:
+        doc_id = int((self._current_document or {}).get("object_id") or 0)
+        part_id = int(self._target_part_id or 0)
+        return (self._target_code, part_id, doc_id)
 
     def _build_ui(self) -> None:
         outer = QVBoxLayout(self)
@@ -1393,21 +1416,77 @@ class QtUpgradeDrawingDialog(QDialog):
         btn_row.addWidget(self.cancel_button)
         left_layout.addLayout(btn_row)
 
-        # Right pane: PDF preview
+        # Right pane: local PDF preview + collapsible side-by-side CAXA current version
         right_widget = QFrame(splitter)
         right_widget.setObjectName("CardPanel")
         right_layout = QVBoxLayout(right_widget)
         right_layout.setContentsMargins(10, 10, 10, 10)
         right_layout.setSpacing(6)
 
+        preview_bar = QHBoxLayout()
+        preview_bar.setSpacing(8)
         preview_title = QLabel("待上传本地图纸预览", right_widget)
         preview_title.setObjectName("SectionLabel")
-        right_layout.addWidget(preview_title)
+        preview_bar.addWidget(preview_title)
+        preview_bar.addStretch(1)
 
-        self.preview_widget = QtPdfPreviewWidget(right_widget)
+        self.compare_toggle_button = QPushButton("对照 CAXA 当前版", right_widget)
+        self.compare_toggle_button.setProperty("mini", "true")
+        self.compare_toggle_button.setCheckable(True)
+        self.compare_toggle_button.setChecked(False)
+        self.compare_toggle_button.setToolTip(
+            "只读读取 CAXA 现网当前版，与左侧本地待上传 PDF 并排对照"
+        )
+        self.compare_toggle_button.toggled.connect(self._on_compare_toggled)
+        preview_bar.addWidget(self.compare_toggle_button)
+        right_layout.addLayout(preview_bar)
+
+        self.preview_splitter = QSplitter(Qt.Orientation.Horizontal, right_widget)
+
+        self.local_preview_panel = QFrame(self.preview_splitter)
+        local_layout = QVBoxLayout(self.local_preview_panel)
+        local_layout.setContentsMargins(0, 0, 0, 0)
+        local_layout.setSpacing(4)
+        self.local_source_label = QLabel("来源：本地待上传 PDF", self.local_preview_panel)
+        self.local_source_label.setObjectName("BadgeInfo")
+        self.local_source_label.setWordWrap(True)
+        local_layout.addWidget(self.local_source_label)
+
+        self.preview_widget = QtPdfPreviewWidget(self.local_preview_panel)
         self.preview_widget.pageRequested.connect(self._render_pdf_page)
-        right_layout.addWidget(self.preview_widget, 1)
+        local_layout.addWidget(self.preview_widget, 1)
 
+        self.caxa_compare_panel = QFrame(self.preview_splitter)
+        caxa_layout = QVBoxLayout(self.caxa_compare_panel)
+        caxa_layout.setContentsMargins(0, 0, 0, 0)
+        caxa_layout.setSpacing(4)
+        self.caxa_source_label = QLabel("来源：CAXA 现网当前版（只读）", self.caxa_compare_panel)
+        self.caxa_source_label.setObjectName("BadgeFixture")
+        self.caxa_source_label.setWordWrap(True)
+        caxa_layout.addWidget(self.caxa_source_label)
+
+        self.caxa_meta_label = QLabel("", self.caxa_compare_panel)
+        self.caxa_meta_label.setObjectName("SectionLabel")
+        self.caxa_meta_label.setWordWrap(True)
+        caxa_layout.addWidget(self.caxa_meta_label)
+
+        self.caxa_status_label = QLabel("", self.caxa_compare_panel)
+        self.caxa_status_label.setObjectName("MutedLabel")
+        self.caxa_status_label.setWordWrap(True)
+        caxa_layout.addWidget(self.caxa_status_label)
+
+        self.caxa_preview_widget = QtPdfPreviewWidget(self.caxa_compare_panel)
+        self.caxa_preview_widget.pageRequested.connect(self._on_caxa_preview_page_requested)
+        caxa_layout.addWidget(self.caxa_preview_widget, 1)
+
+        self.preview_splitter.addWidget(self.local_preview_panel)
+        self.preview_splitter.addWidget(self.caxa_compare_panel)
+        self.preview_splitter.setStretchFactor(0, 1)
+        self.preview_splitter.setStretchFactor(1, 1)
+        self.caxa_compare_panel.hide()
+        right_layout.addWidget(self.preview_splitter, 1)
+
+        self.main_splitter = splitter
         splitter.addWidget(left_widget)
         splitter.addWidget(right_widget)
         splitter.setStretchFactor(0, 2)
@@ -1446,6 +1525,12 @@ class QtUpgradeDrawingDialog(QDialog):
         self.local_file_edit.setText(self._local_pdf_path)
 
         base_name = os.path.basename(self._local_pdf_path)
+        if hasattr(self, "local_source_label"):
+            self.local_source_label.setText(
+                ("来源：本地待上传 PDF · %s" % base_name)
+                if base_name
+                else "来源：本地待上传 PDF（未选择文件）"
+            )
         parsed_code, _parsed_name, _errs = drawing_bundle.parse_drawing_filename(
             base_name
         )
@@ -1612,8 +1697,364 @@ class QtUpgradeDrawingDialog(QDialog):
     def upgrade_manifest_item(self) -> dict[str, Any] | None:
         return dict(self._result_item) if self._result_item is not None else None
 
+    @staticmethod
+    def _format_doc_type_label(doc: dict[str, Any] | None, target_kind: str) -> str:
+        if isinstance(doc, dict):
+            cls_name = str(doc.get("class_name") or "").strip()
+            cls_id_raw = doc.get("class_id")
+            try:
+                cls_id = int(cls_id_raw) if cls_id_raw not in (None, "") else 0
+            except (TypeError, ValueError):
+                cls_id = 0
+            if cls_id == 1003 or cls_name.casefold() == "cappdocument":
+                return "CappDocument（工艺文档）"
+            if cls_id == 1002 or cls_name.casefold() == "drawing":
+                return "Drawing（设计图纸）"
+            if cls_name:
+                return cls_name
+        if target_kind == "process_doc":
+            return "CappDocument（工艺文档）"
+        return drawing_bundle.ITEM_KIND_LABELS.get(target_kind, target_kind or "Drawing")
+
+    @staticmethod
+    def _pick_caxa_document(
+        documents: list[dict[str, Any]],
+        target_code: str,
+        target_kind: str,
+        preferred_doc: dict[str, Any] | None,
+    ) -> dict[str, Any] | None:
+        pref_id = int((preferred_doc or {}).get("object_id") or 0)
+        if pref_id > 0:
+            for row in documents:
+                if int(row.get("object_id") or 0) == pref_id:
+                    return dict(row)
+            return dict(preferred_doc or {})
+        candidates = [row for row in documents if isinstance(row, dict) and int(row.get("object_id") or 0) > 0]
+        if not candidates:
+            return None
+        want_process = target_kind == "process_doc"
+        norm_code = drawing_bundle.normalize_code(target_code)
+
+        def _score(doc: dict[str, Any]) -> tuple[int, int, int, int]:
+            is_proc = query_logic.is_process_document(doc)
+            kind_mismatch = 0 if is_proc == want_process else 1
+            ref_rank = 1 if bool(doc.get("reference")) else 0
+            pdf_rank = 0 if query_logic.is_pdf_document(doc) else 1
+            doc_code = drawing_bundle.normalize_code(
+                doc.get("draw_no") or doc.get("name") or doc.get("file_name")
+            )
+            code_mismatch = 0 if (norm_code and doc_code == norm_code) else 1
+            return (kind_mismatch, pdf_rank, ref_rank, code_mismatch)
+
+        candidates.sort(key=_score)
+        return dict(candidates[0])
+
+    @staticmethod
+    def _extract_latest_iterator(history: list[dict[str, Any]], explicit_itr: str = "") -> str:
+        text = str(explicit_itr or "").strip()
+        if text:
+            return text
+        best_itr = ""
+        best_rank: tuple[int, tuple[str, int] | tuple[str, int], int] | None = None
+        for idx, row in enumerate(history):
+            itr = str(row.get("iterator_no") or "").strip()
+            if not itr:
+                continue
+            parts = itr.split(".")
+            if len(parts) == 2 and parts[1].isdigit():
+                rank = (1, (parts[0].upper(), int(parts[1])), idx)
+            else:
+                rank = (0, (itr.upper(), 0), idx)
+            if best_rank is None or rank > best_rank:
+                best_rank = rank
+                best_itr = itr
+        return best_itr
+
+    def _update_caxa_meta_label(self) -> None:
+        if not hasattr(self, "caxa_meta_label"):
+            return
+        doc_type = self._caxa_doc_type_text or self._format_doc_type_label(
+            self._current_document or self._caxa_doc, self._target_kind
+        )
+        itr = self._caxa_iterator_no or (
+            str((self._current_document or {}).get("iterator_no") or "").strip()
+        )
+        self.caxa_meta_label.setText(
+            "图号：%s ｜ 文档类型：%s ｜ 版次：%s"
+            % (self._target_code or "-", doc_type or "-", itr or "待读取")
+        )
+
+    def _on_compare_toggled(self, checked: bool) -> None:
+        if checked:
+            self.compare_toggle_button.setText("收起 CAXA 对照")
+            self.caxa_compare_panel.show()
+            if self.width() < 1220:
+                self.resize(max(self.width(), 1260), max(self.height(), 720))
+            total_w = max(600, self.preview_splitter.width())
+            half = max(280, total_w // 2)
+            self.preview_splitter.setSizes([half, total_w - half])
+            if self._caxa_loaded_token != self._target_token:
+                self._request_caxa_compare(page_index=0)
+        else:
+            self.compare_toggle_button.setText("对照 CAXA 当前版")
+            self.caxa_compare_panel.hide()
+
+    def set_target(
+        self,
+        *,
+        target_code: str,
+        target_name: str = "",
+        target_kind: str = "",
+        target_machine: str = "",
+        target_filename: str = "",
+        series_product_name: str = "",
+        series_product_folder: str = "",
+        current_document: dict[str, Any] | None = None,
+        target_part_id: int | None = None,
+    ) -> None:
+        """Switch the dialog target safely and invalidate any in-flight CAXA preview reads."""
+        self._target_code = drawing_bundle.normalize_code(target_code)
+        inferred_kind, inferred_machine = drawing_bundle.infer_kind(self._target_code)
+        self._target_kind = target_kind or inferred_kind
+        self._target_machine = (
+            drawing_bundle.normalize_code(target_machine)
+            or inferred_machine
+            or ""
+        )
+        self._target_name = (
+            ""
+            if drawing_bundle.is_single_letter_process_code(self._target_code)
+            else str(target_name or "").strip()
+        )
+        self._fixed_target_filename = str(target_filename or "").strip()
+        self._series_product_name = str(series_product_name or "").strip()
+        self._series_product_folder = str(series_product_folder or "").strip()
+        self._current_document = (
+            dict(current_document) if isinstance(current_document, dict) else None
+        )
+        self._target_part_id = int(target_part_id or 0) or None
+
+        self._caxa_request_id += 1
+        self._target_token = self._compute_target_token()
+        self._caxa_loaded_token = None
+        self._caxa_doc = None
+        self._caxa_pdf_path = ""
+        self._caxa_iterator_no = ""
+        self._caxa_doc_type_text = ""
+        self.caxa_preview_widget.clear_preview()
+
+        self.setWindowTitle("为此图纸升版 · %s" % self._target_code)
+        self.code_edit.setText(self._target_code)
+        self.name_edit.blockSignals(True)
+        try:
+            self.name_edit.setText(self._target_name)
+        finally:
+            self.name_edit.blockSignals(False)
+        kind_text = drawing_bundle.ITEM_KIND_LABELS.get(
+            self._target_kind, self._target_kind
+        )
+        self.kind_label.setText(kind_text)
+        self._refresh_target_summary()
+        self._update_caxa_meta_label()
+        self.caxa_status_label.setText("")
+
+        if self.compare_toggle_button.isChecked():
+            self._request_caxa_compare(page_index=0)
+
+    def _on_caxa_preview_page_requested(self, target_index: int) -> None:
+        cached = self._caxa_pdf_path if (self._caxa_pdf_path and os.path.isfile(self._caxa_pdf_path)) else None
+        self._request_caxa_compare(page_index=target_index, existing_pdf_path=cached)
+
+    def _request_caxa_compare(
+        self, page_index: int = 0, *, existing_pdf_path: str | None = None
+    ) -> None:
+        if self._closed:
+            return
+        self._caxa_request_id += 1
+        request_id = self._caxa_request_id
+        token = self._target_token
+        target_code = self._target_code
+        target_kind = self._target_kind
+        target_machine = self._target_machine
+        part_id_hint = int(self._target_part_id or 0)
+        preferred_doc = dict(self._current_document) if self._current_document else None
+        cached_doc = dict(self._caxa_doc) if self._caxa_doc else None
+        cached_itr = self._caxa_iterator_no
+
+        if not callable(self._service_provider) or not isinstance(self._query_settings, dict):
+            self.caxa_preview_widget.clear_preview()
+            self._update_caxa_meta_label()
+            self.caxa_status_label.setText("未提供只读查询连接配置，无法读取 CAXA 现网当前版。")
+            return
+
+        query_settings = dict(self._query_settings)
+        service_provider = self._service_provider
+        self.caxa_status_label.setText("正在后台只读读取 CAXA 当前版…")
+        self._update_caxa_meta_label()
+
+        def _worker():
+            service = service_provider()
+            service.connect(query_settings)
+
+            doc = cached_doc if (existing_pdf_path and cached_doc) else None
+            part_id = part_id_hint
+            if doc is None:
+                if part_id <= 0:
+                    lookup_code = (
+                        target_machine
+                        if (target_kind == "process_doc" and target_machine)
+                        else target_code
+                    )
+                    if target_kind == "process_doc" and not target_machine and len(target_code) > 1:
+                        lookup_code = target_code[1:]
+                    nav = service.navigate(lookup_code)
+                    part_id = int(((nav or {}).get("part") or {}).get("object_id") or 0)
+                docs = service.documents(part_id) if part_id > 0 else []
+                doc = self._pick_caxa_document(
+                    docs, target_code, target_kind, preferred_doc
+                )
+            if doc is None:
+                return {
+                    "found": False,
+                    "doc": None,
+                    "iterator_no": "",
+                    "doc_type": self._format_doc_type_label(preferred_doc, target_kind),
+                    "is_pdf": False,
+                    "pdf_path": "",
+                    "preview_path": "",
+                    "page_index": 0,
+                    "page_count": 0,
+                }
+
+            itr = cached_itr if (existing_pdf_path and cached_itr) else str(doc.get("iterator_no") or "").strip()
+            if not itr:
+                try:
+                    info = service.drawing_history_info(part_id, doc)
+                    itr = self._extract_latest_iterator(
+                        list(info.get("history") or []),
+                        str(info.get("iterator_no") or ""),
+                    )
+                except Exception:
+                    itr = ""
+
+            doc_type = self._format_doc_type_label(doc, target_kind)
+            is_pdf = query_logic.is_pdf_document(doc)
+            if not is_pdf:
+                return {
+                    "found": True,
+                    "doc": doc,
+                    "iterator_no": itr,
+                    "doc_type": doc_type,
+                    "is_pdf": False,
+                    "pdf_path": "",
+                    "preview_path": "",
+                    "page_index": 0,
+                    "page_count": 0,
+                }
+
+            pdf_path = (
+                existing_pdf_path
+                if (existing_pdf_path and os.path.isfile(existing_pdf_path))
+                else service.download_version(doc, version_object_id=None)
+            )
+            preview_path, actual_index, total_pages = service.render_pdf_page(
+                pdf_path, page_index=int(page_index)
+            )
+            return {
+                "found": True,
+                "doc": doc,
+                "iterator_no": itr,
+                "doc_type": doc_type,
+                "is_pdf": True,
+                "pdf_path": pdf_path,
+                "preview_path": preview_path,
+                "page_index": int(actual_index),
+                "page_count": int(total_pages),
+            }
+
+        run_in_daemon(
+            _worker,
+            on_result=lambda payload, rid=request_id, tk=token: self._on_caxa_compare_done(
+                rid, tk, payload
+            ),
+            on_error=lambda exc, rid=request_id, tk=token: self._on_caxa_compare_error(
+                rid, tk, exc
+            ),
+            parent=self,
+            name="caxa-qt-upgrade-compare",
+        )
+
+    def _on_caxa_compare_done(
+        self, request_id: int, token: tuple[str, int, int], payload: dict[str, Any]
+    ) -> None:
+        if self._closed or request_id != self._caxa_request_id or token != self._target_token:
+            return
+        self._caxa_loaded_token = token
+        if not payload.get("found"):
+            self._caxa_doc = None
+            self._caxa_pdf_path = ""
+            self._caxa_iterator_no = ""
+            self._caxa_doc_type_text = str(payload.get("doc_type") or "")
+            self.caxa_preview_widget.clear_preview()
+            self._update_caxa_meta_label()
+            self.caxa_status_label.setText("CAXA 中未找到对应的现网当前文档。")
+            return
+
+        doc = dict(payload.get("doc") or {})
+        self._caxa_doc = doc
+        self._caxa_iterator_no = str(payload.get("iterator_no") or "").strip()
+        self._caxa_doc_type_text = str(
+            payload.get("doc_type") or self._format_doc_type_label(doc, self._target_kind)
+        )
+        self._update_caxa_meta_label()
+
+        if not payload.get("is_pdf"):
+            self._caxa_pdf_path = ""
+            self.caxa_preview_widget.clear_preview()
+            self.caxa_status_label.setText(
+                "CAXA 现网文档当前为非 PDF（%s），仅展示元信息。"
+                % (doc.get("file_type") or "未知格式")
+            )
+            return
+
+        pdf_path = str(payload.get("pdf_path") or "")
+        preview_path = str(payload.get("preview_path") or "")
+        idx = int(payload.get("page_index") or 0)
+        total = int(payload.get("page_count") or 1)
+        self._caxa_pdf_path = pdf_path
+        loaded = self.caxa_preview_widget.set_preview(
+            preview_path,
+            document=doc,
+            label_suffix=(" [%s]" % self._caxa_iterator_no) if self._caxa_iterator_no else "",
+            pdf_path=pdf_path,
+            page_index=idx,
+            page_count=total,
+        )
+        if loaded:
+            self.caxa_status_label.setText(
+                "CAXA 当前版就绪：第 %d/%d 页（%s）"
+                % (idx + 1, total, doc.get("name") or doc.get("file_name") or "")
+            )
+        else:
+            self.caxa_preview_widget.clear_preview()
+            self.caxa_status_label.setText("CAXA 当前版预览图载入失败。")
+
+    def _on_caxa_compare_error(
+        self, request_id: int, token: tuple[str, int, int], exc: Exception
+    ) -> None:
+        if self._closed or request_id != self._caxa_request_id or token != self._target_token:
+            return
+        self.caxa_preview_widget.clear_preview()
+        self._update_caxa_meta_label()
+        self.caxa_status_label.setText("CAXA 当前版只读加载失败：%s" % exc)
+
     def _cleanup_temp(self) -> None:
         self._closed = True
+        self._caxa_request_id += 1
+        try:
+            self.caxa_preview_widget.clear_preview()
+        except Exception:
+            pass
         if self._temp_dir and os.path.isdir(self._temp_dir):
             shutil.rmtree(self._temp_dir, ignore_errors=True)
 

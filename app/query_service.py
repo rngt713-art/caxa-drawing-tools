@@ -624,6 +624,39 @@ class CaxaQueryService:
         )
         return query_logic.normalize_workflows(response)
 
+    def drawing_history_info(
+        self,
+        part_id: int,
+        document: dict,
+    ) -> dict[str, Any]:
+        """Read current iterator and iteration history without downloading files."""
+        drawing_id = int(document.get("object_id") or 0)
+        if drawing_id <= 0:
+            return {"drawing_id": 0, "iterator_no": "", "history": []}
+        response = self._call(
+            {
+                "cmd": "drawing_history",
+                "part_id": int(part_id or 0),
+                "drawing_id": drawing_id,
+            },
+            timeout=120.0,
+        )
+        history = query_logic.normalize_versions(response, {})
+        iterator_no = str(response.get("iterator_no") or "").strip()
+        return {
+            "drawing_id": drawing_id,
+            "iterator_no": iterator_no,
+            "history": history,
+        }
+
+    def drawing_history(
+        self,
+        part_id: int,
+        document: dict,
+    ) -> list[dict]:
+        """Read document iteration history without downloading every version file."""
+        return list(self.drawing_history_info(part_id, document).get("history") or [])
+
     def work_versions(
         self,
         part_id: int,

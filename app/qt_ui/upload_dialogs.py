@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from typing import Any
+
 import drawing_bundle
+import recovery_verifier
 import upload_ui_logic as ui_logic
 from PySide6.QtCore import Qt
+from PySide6.QtGui import QCloseEvent
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QComboBox,
@@ -18,6 +23,7 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QMessageBox,
     QPlainTextEdit,
+    QProgressBar,
     QPushButton,
     QTreeWidget,
     QTreeWidgetItem,
@@ -25,6 +31,7 @@ from PySide6.QtWidgets import (
 )
 
 from qt_ui import KIND_LABEL, LINK_TYPE_LABEL
+from qt_ui.workers import run_in_daemon
 
 KIND_VALUE = {label: kind for kind, label in KIND_LABEL.items()}
 LINK_TYPE_LABELS = {"": "无上级关系", **LINK_TYPE_LABEL}
@@ -390,20 +397,280 @@ class EditItemDialog(QDialog):
         return self._result
 
 
+class PendingEvidenceDialog(QDialog):
+    """Strictly read-only dialog showing before-write baseline and live CAXA readback."""
+
+    def __init__(
+        self,
+        task: dict,
+        operation: dict,
+        *,
+        inspect_fn: Callable[[], dict] | None = None,
+        initial_evidence: dict | None = None,
+        account_error: str = "",
+        parent=None,
+    ):
+        super().__init__(parent)
+        self._task = dict(task or {})
+        self._operation = dict(operation or {})
+        self._inspect_fn = inspect_fn
+        self._account_error = str(account_error or "").strip()
+        self._request_id = 0
+        self._closed = False
+        self._last_evidence: dict[str, Any] = {}
+
+        subject = ui_logic.recovery_operation_subject(self._operation)
+        self.setWindowTitle("查看现网证据（只读）· %s" % subject)
+        self.setModal(True)
+        self.resize(700, 520)
+        self.setMinimumSize(560, 420)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(14, 14, 14, 14)
+        root.setSpacing(10)
+
+        card = QFrame(self)
+        card.setObjectName("CardPanel")
+        layout = QVBoxLayout(card)
+        layout.setContentsMargins(14, 14, 14, 14)
+        layout.setSpacing(10)
+
+        readonly_banner = QLabel(
+            "仅只读回读 CAXA 现网证据：不会发起上传、重试，也不会自动解除「待核实」状态。",
+            card,
+        )
+        readonly_banner.setObjectName("BadgeInfo")
+        readonly_banner.setWordWrap(True)
+        layout.addWidget(readonly_banner)
+
+        form = QFormLayout()
+        form.setLabelAlignment(
+            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+        )
+        form.setHorizontalSpacing(10)
+        form.setVerticalSpacing(6)
+
+        task_id_text = str(self._task.get("task_id") or "-")
+        account_text = "%s@%s:%s" % (
+            self._task.get("login_user") or "-",
+            self._task.get("server") or "-",
+            self._task.get("port") or "-",
+        )
+        status_text = (
+            str(self._operation.get("status") or "待核实").strip() or "待核实"
+        )
+        phase_text = ui_logic.recovery_phase_label(
+            self._operation.get("kind"), self._operation.get("phase")
+        )
+
+        self.subject_label = QLabel(subject, card)
+        self.subject_label.setObjectName("SectionLabel")
+        form.addRow("业务对象", self.subject_label)
+
+        self.status_value_label = QLabel(
+            "%s（%s）" % (status_text, phase_text), card
+        )
+        form.addRow("待核实状态", self.status_value_label)
+
+        self.task_account_label = QLabel(
+            "%s ｜ 任务 %s" % (account_text, task_id_text), card
+        )
+        form.addRow("账号与任务", self.task_account_label)
+
+        self.before_iterator_label = QLabel("-", card)
+        form.addRow("写前版次", self.before_iterator_label)
+
+        self.before_count_label = QLabel("-", card)
+        form.addRow("写前历史数量", self.before_count_label)
+
+        self.live_readback_label = QLabel("待回读…", card)
+        self.live_readback_label.setWordWrap(True)
+        form.addRow("当前只读回读", self.live_readback_label)
+
+        self.live_history_label = QLabel("-", card)
+        form.addRow("现网版次/历史数", self.live_history_label)
+
+        layout.addLayout(form)
+
+        self.progress_bar = QProgressBar(card)
+        self.progress_bar.setRange(0, 0)
+        self.progress_bar.hide()
+        layout.addWidget(self.progress_bar)
+
+        self.detail_edit = QPlainTextEdit(card)
+        self.detail_edit.setReadOnly(True)
+        self.detail_edit.setMaximumBlockCount(1000)
+        layout.addWidget(self.detail_edit, 1)
+
+        btn_row = QHBoxLayout()
+        btn_row.addStretch(1)
+        self.refresh_button = QPushButton("重新只读回读", card)
+        self.refresh_button.clicked.connect(self.refresh_readback)
+        btn_row.addWidget(self.refresh_button)
+
+        self.close_button = QPushButton("关闭", card)
+        self.close_button.setObjectName("PrimaryButton")
+        self.close_button.setDefault(True)
+        self.close_button.clicked.connect(self.accept)
+        btn_row.addWidget(self.close_button)
+        layout.addLayout(btn_row)
+
+        root.addWidget(card)
+
+        baseline = recovery_verifier.extract_upload_baseline(self._operation)
+        self._apply_evidence(
+            {
+                "kind": str(self._operation.get("kind") or ""),
+                "subject": subject,
+                "pending_status": status_text,
+                "phase": str(self._operation.get("phase") or ""),
+                "error": str(self._operation.get("error") or ""),
+                "before_iterator_no": baseline["before_iterator_no"],
+                "before_history_count": baseline["before_history_count"],
+                "current_iterator_no": "",
+                "current_history_count": None,
+                "candidates": [],
+                "readback_ok": False,
+                "readback_summary": (
+                    self._account_error
+                    if self._account_error
+                    else "等待只读回读…"
+                ),
+            }
+        )
+        if isinstance(initial_evidence, dict):
+            self._apply_evidence(initial_evidence)
+        elif self._account_error:
+            self.refresh_button.setEnabled(False)
+        elif callable(self._inspect_fn):
+            self.refresh_readback()
+        else:
+            self.refresh_button.setEnabled(False)
+
+    def _apply_evidence(self, evidence: dict[str, Any]) -> None:
+        self._last_evidence = dict(evidence or {})
+        before_itr = str(evidence.get("before_iterator_no") or "").strip()
+        before_cnt = evidence.get("before_history_count")
+        self.before_iterator_label.setText(before_itr or "未记录")
+        self.before_count_label.setText(
+            str(before_cnt) if before_cnt is not None else "未记录"
+        )
+
+        cur_itr = str(evidence.get("current_iterator_no") or "").strip()
+        cur_cnt = evidence.get("current_history_count")
+        summary = str(evidence.get("readback_summary") or "").strip() or "-"
+        self.live_readback_label.setText(summary)
+        self.live_history_label.setText(
+            "版次：%s ｜ 历史数量：%s"
+            % (
+                cur_itr or "未返回",
+                str(cur_cnt) if cur_cnt is not None else "未返回",
+            )
+        )
+
+        lines = [
+            "待核实状态：%s" % (evidence.get("pending_status") or "待核实"),
+            "原异常说明：%s" % (evidence.get("error") or self._operation.get("error") or "-"),
+            "写前版次：%s" % (before_itr or "未记录"),
+            "写前历史数量：%s" % (str(before_cnt) if before_cnt is not None else "未记录"),
+            "当前只读回读：%s" % summary,
+        ]
+        if cur_itr or cur_cnt is not None:
+            lines.append(
+                "当前现网快照：版次 %s，历史数 %s"
+                % (
+                    cur_itr or "未返回",
+                    str(cur_cnt) if cur_cnt is not None else "未返回",
+                )
+            )
+        candidates = evidence.get("candidates") or []
+        if candidates:
+            lines.append("现网匹配文档（只读）：")
+            for idx, cand in enumerate(candidates, 1):
+                lines.append(
+                    "  %d. %s ｜ 类型：%s ｜ 版次：%s ｜ 历史数：%s ｜ ID：%s"
+                    % (
+                        idx,
+                        cand.get("file_name") or cand.get("draw_no") or "-",
+                        cand.get("class_name") or cand.get("class_id") or "-",
+                        cand.get("iterator_no") or "-",
+                        cand.get("history_count")
+                        if cand.get("history_count") is not None
+                        else "-",
+                        cand.get("object_id") or "-",
+                    )
+                )
+        self.detail_edit.setPlainText("\n".join(lines))
+
+    def refresh_readback(self) -> None:
+        if self._closed or self._account_error or not callable(self._inspect_fn):
+            return
+        self._request_id += 1
+        req_id = self._request_id
+        self.refresh_button.setEnabled(False)
+        self.progress_bar.show()
+        self.live_readback_label.setText("正在只读回读 CAXA 现网证据…")
+
+        run_in_daemon(
+            self._inspect_fn,
+            on_result=lambda res, rid=req_id: self._on_readback_done(rid, res),
+            on_error=lambda exc, rid=req_id: self._on_readback_error(rid, exc),
+            parent=self,
+            name="caxa-qt-pending-evidence",
+        )
+
+    def _on_readback_done(self, request_id: int, evidence: dict[str, Any]) -> None:
+        if self._closed or request_id != self._request_id:
+            return
+        self.progress_bar.hide()
+        self.refresh_button.setEnabled(callable(self._inspect_fn) and not self._account_error)
+        self._apply_evidence(evidence or {})
+
+    def _on_readback_error(self, request_id: int, exc: Exception) -> None:
+        if self._closed or request_id != self._request_id:
+            return
+        self.progress_bar.hide()
+        self.refresh_button.setEnabled(callable(self._inspect_fn) and not self._account_error)
+        merged = dict(self._last_evidence)
+        merged["readback_ok"] = False
+        merged["readback_summary"] = "只读回读失败：%s" % exc
+        self._apply_evidence(merged)
+
+    def evidence(self) -> dict[str, Any]:
+        return dict(self._last_evidence)
+
+    def done(self, result: int) -> None:  # noqa: N802
+        self._closed = True
+        self._request_id += 1
+        super().done(result)
+
+    def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802
+        self._closed = True
+        self._request_id += 1
+        super().closeEvent(event)
+
+
 class PendingRecoveryDialog(QDialog):
     """Unified dialog listing all pending operations for readback or reset."""
 
-    def __init__(self, pending_tasks: list[tuple[dict, list[dict]]], parent=None):
+    def __init__(
+        self,
+        pending_tasks: list[tuple[dict, list[dict]]],
+        parent=None,
+        *,
+        on_inspect_evidence: Callable[[dict, dict], None] | None = None,
+    ):
         super().__init__(parent)
         total_count = sum(len(rows) for _, rows in pending_tasks)
         self.setWindowTitle("核实待定结果（%d 项）" % total_count)
         self.setModal(True)
-        self.resize(780, 520)
-        self.setMinimumSize(600, 380)
+        self.resize(840, 540)
+        self.setMinimumSize(640, 400)
 
         self._rows: list[tuple[dict, dict]] = []
         self._action = "cancel"
         self._selected: list[tuple[dict, dict]] = []
+        self._on_inspect_evidence = on_inspect_evidence
 
         root = QVBoxLayout(self)
         root.setContentsMargins(14, 14, 14, 14)
@@ -468,6 +735,13 @@ class PendingRecoveryDialog(QDialog):
         layout.addWidget(self.detail_edit, 1)
 
         buttons = QHBoxLayout()
+        self.inspect_evidence_btn = QPushButton("查看现网证据…", card)
+        self.inspect_evidence_btn.setToolTip(
+            "只读查看选中操作的写前版次、历史数量和现网当前状态，不发起上传也不解除待核实"
+        )
+        self.inspect_evidence_btn.setEnabled(callable(self._on_inspect_evidence))
+        self.inspect_evidence_btn.clicked.connect(self._inspect_selected_evidence)
+        buttons.addWidget(self.inspect_evidence_btn)
         buttons.addStretch(1)
         verify_btn = QPushButton("自动回读所选并确认成功", card)
         verify_btn.setObjectName("PrimaryButton")
@@ -517,6 +791,26 @@ class PendingRecoveryDialog(QDialog):
             lines.append("其余 %d 项请缩小选择范围查看。" % (len(selected) - 8))
         self.detail_edit.setPlainText("\n\n".join(lines))
 
+    def _inspect_selected_evidence(self) -> None:
+        if not callable(self._on_inspect_evidence):
+            return
+        selected = []
+        for item in self.tree.selectedItems():
+            idx = item.data(0, Qt.ItemDataRole.UserRole)
+            if isinstance(idx, int) and 0 <= idx < len(self._rows):
+                selected.append(self._rows[idx])
+        if not selected:
+            cur = self.tree.currentItem()
+            if cur is not None:
+                idx = cur.data(0, Qt.ItemDataRole.UserRole)
+                if isinstance(idx, int) and 0 <= idx < len(self._rows):
+                    selected.append(self._rows[idx])
+        if not selected:
+            QMessageBox.warning(self, "查看现网证据", "请先选择一条待核实记录。")
+            return
+        task, operation = selected[0]
+        self._on_inspect_evidence(task, operation)
+
     def _choose(self, action: str, *, all_rows: bool) -> None:
         if all_rows:
             chosen = list(self._rows)
@@ -538,10 +832,17 @@ class PendingRecoveryDialog(QDialog):
 
 
 def choose_pending_recovery_action(
-    parent, pending_tasks: list[tuple[dict, list[dict]]]
+    parent,
+    pending_tasks: list[tuple[dict, list[dict]]],
+    *,
+    on_inspect_evidence: Callable[[dict, dict], None] | None = None,
 ) -> tuple[str, list[tuple[dict, dict]]]:
     """Open the pending recovery modal dialog and return (action, selected)."""
-    dialog = PendingRecoveryDialog(pending_tasks, parent=parent)
+    dialog = PendingRecoveryDialog(
+        pending_tasks,
+        parent=parent,
+        on_inspect_evidence=on_inspect_evidence,
+    )
     if dialog.exec() == QDialog.DialogCode.Accepted:
         return dialog.outcome()
     return "cancel", []
