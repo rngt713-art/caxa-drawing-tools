@@ -2144,6 +2144,44 @@ class MachineAndClassTests(unittest.TestCase):
         self.assertEqual(caught.exception.result["object_id"], 60)
         self.assertTrue(caught.exception.result["uncertain"])
 
+    def test_upload_diagnostics_trace_records_full_timeline(self):
+        with _support.temp_dir("upload_trace_") as root:
+            path = os.path.join(root, "01.02-01 零件.pdf")
+            with open(path, "wb") as handle:
+                handle.write(b"%PDF-trace")
+            bridge = RuleBridge()
+            uploader = RuleUploader(bridge, parts={"01.02": 12})
+            item = component(code="01.02-01", file_path=path)
+            result = uploader.upload_item(
+                item,
+                {"01.02-01"},
+                None,
+                explicit_parent="01.02",
+                relation_type="own",
+            )
+        trace = result["diag"]["upload_trace"]
+        stages = [event["stage"] for event in trace]
+        for expected in (
+            "item_start",
+            "staged",
+            "attach_start",
+            "pre_read_start",
+            "pre_read_done",
+            "helper_upload_start",
+            "helper_upload_response",
+            "class_verify",
+            "attach_complete",
+        ):
+            self.assertIn(expected, stages)
+        response = next(
+            event
+            for event in trace
+            if event["stage"] == "helper_upload_response"
+        )
+        self.assertTrue(response["attached"])
+        self.assertEqual(response["class_id"], 1002)
+        self.assertIn("time", trace[0])
+
     def test_matching_class_is_verified(self):
         bridge = RuleBridge()
         uploader = RuleUploader(bridge, parts={"01.02": 12})

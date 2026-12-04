@@ -817,6 +817,21 @@ class QtUploadPage(QWidget):
             if drawing_bundle.is_valid_code(it.get("code"))
         }
 
+    def _manual_only_borrow_relations(self) -> list[dict]:
+        batch_codes = self._batch_codes()
+        return [
+            relation
+            for relation in self.relations
+            if str(relation.get("link_type") or "borrow") == "borrow"
+            and (
+                relation.get("source") == "manual"
+                or drawing_bundle.normalize_code(
+                    relation.get("child_code")
+                )
+                not in batch_codes
+            )
+        ]
+
     def _sync_relation_item_fields(self) -> None:
         own_parent_by_child: dict[str, str] = {}
         borrow_parent_by_child: dict[str, str] = {}
@@ -1772,6 +1787,12 @@ class QtUploadPage(QWidget):
         if self._blocked_by_busy() or self._blocked_by_update():
             return
         if not self.items:
+            if self._manual_only_borrow_relations():
+                self._set_status(
+                    "当前只有借用关系计划，无需图纸规范或预检；"
+                    "点击“开始上传”只写入关系。"
+                )
+                return
             QMessageBox.information(self, "提示", "当前列表中没有图纸条目")
             return
         self.tree.commit_inline_edit()
@@ -2106,6 +2127,16 @@ class QtUploadPage(QWidget):
             return
         self._note_identity(settings)
         self.tree.commit_inline_edit()
+
+        selected_items = [
+            item
+            for item in self.items
+            if bool(item.get("upload_sel", True))
+            and drawing_bundle.normalize_code(item.get("code"))
+        ]
+        if not selected_items and self._manual_only_borrow_relations():
+            self.start_manual_borrow()
+            return
 
         required_missing = sorted(
             code

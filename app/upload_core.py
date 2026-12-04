@@ -1556,6 +1556,11 @@ def upload_bundle(manifest: dict, account: dict, *, on_duplicate: str = "append_
                             "target": str(result.get("target") or ""),
                             "sha256": str(result.get("staged_sha256") or item.get("sha256") or "").lower(),
                             "size": item.get("size"),
+                            "upload_diag": result.get("diag") or {},
+                            "upload_trace": list(
+                                getattr(uploader, "last_upload_trace", [])
+                                or []
+                            ),
                         },
                         ensure_ascii=False,
                     ),
@@ -1621,7 +1626,14 @@ def upload_bundle(manifest: dict, account: dict, *, on_duplicate: str = "append_
                     pending_upload_codes.add(code)
                     operation = journal.get_operation(task_id, "upload", code)
                     attempt = _safe_json_dict(operation["detail"] if operation is not None else "")
-                    attempt.update(partial=partial, stage=stage, result=error_result)
+                    attempt.update(
+                        partial=partial,
+                        stage=stage,
+                        result=error_result,
+                        upload_trace=list(
+                            getattr(uploader, "last_upload_trace", []) or []
+                        ),
+                    )
                     journal.record_operation(
                         task_id, "upload", code, status=journal_module.OP_PENDING,
                         phase="upload:%s" % stage, item_code=code, error=str(exc),
@@ -1636,6 +1648,17 @@ def upload_bundle(manifest: dict, account: dict, *, on_duplicate: str = "append_
                     journal.record_operation(
                         task_id, "upload", code, status=journal_module.OP_FAILED,
                         phase="upload:%s" % stage, item_code=code, error=str(exc),
+                        detail=json.dumps(
+                            {
+                                "stage": stage,
+                                "result": error_result,
+                                "upload_trace": list(
+                                    getattr(uploader, "last_upload_trace", [])
+                                    or []
+                                ),
+                            },
+                            ensure_ascii=False,
+                        ),
                     )
                 log("上传未完成 %s（%s）：%s" % (code, item["status"], exc))
 

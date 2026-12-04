@@ -34,6 +34,7 @@ from PySide6.QtWidgets import (
 )
 
 import query_logic
+import config
 from qt_ui.workers import run_in_daemon
 from query_service import CaxaQueryService
 
@@ -224,6 +225,358 @@ class PartSearchChoiceDialog(QDialog):
             return
         self.selected_identity = identity
         self.accept()
+
+
+class QtBorrowProcessDocumentDialog(QDialog):
+    """Choose another 03 machine and create a CappDocument borrow link."""
+
+    def __init__(
+        self,
+        parent: QWidget | None,
+        *,
+        service: CaxaQueryService,
+        source_part: dict[str, Any],
+        source_document: dict[str, Any],
+    ):
+        super().__init__(parent)
+        self._service = service
+        self._source_part = dict(source_part or {})
+        self._source_document = dict(source_document or {})
+        self._request_id = 0
+        self._busy = False
+        self._closed = False
+        self.result_data: dict[str, Any] | None = None
+
+        self.setWindowTitle(
+            "借用工艺文档 · %s" % (
+                self._source_document.get("name") or ""
+            )
+        )
+        self.resize(720, 520)
+        self.setMinimumSize(560, 400)
+        self._build_ui()
+        self.identity_edit.setFocus()
+
+    def _build_ui(self) -> None:
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(14, 14, 14, 14)
+        outer.setSpacing(10)
+
+        header = QFrame(self)
+        header.setObjectName("CardPanel")
+        header_layout = QVBoxLayout(header)
+        header_layout.setContentsMargins(12, 10, 12, 10)
+        header_layout.setSpacing(4)
+
+        doc_name = str(
+            self._source_document.get("name")
+            or self._source_document.get("file_name")
+            or ""
+        )
+        source_identity = str(
+            self._source_part.get("identity") or ""
+        )
+        source_name = str(self._source_part.get("name") or "")
+        title = QLabel("借用工艺文档：%s" % doc_name, header)
+        title.setObjectName("SectionLabel")
+        title.setWordWrap(True)
+        header_layout.addWidget(title)
+
+        source = QLabel(
+            "来源整机：%s %s" % (source_identity, source_name),
+            header,
+        )
+        source.setObjectName("MutedLabel")
+        source.setWordWrap(True)
+        header_layout.addWidget(source)
+
+        note = QLabel(
+            "仅新增 Reference=True 的借用关系；不复制、移动或重新上传工艺文档。"
+            "目标必须是 03 整机。",
+            header,
+        )
+        note.setObjectName("MutedLabel")
+        note.setWordWrap(True)
+        header_layout.addWidget(note)
+        outer.addWidget(header)
+
+        search_card = QFrame(self)
+        search_card.setObjectName("CardPanel")
+        search_layout = QVBoxLayout(search_card)
+        search_layout.setContentsMargins(12, 10, 12, 10)
+        search_layout.setSpacing(8)
+
+        label = QLabel("目标整机图号 / 名称", search_card)
+        label.setObjectName("SectionLabel")
+        search_layout.addWidget(label)
+
+        search_row = QHBoxLayout()
+        search_row.setSpacing(8)
+        self.identity_edit = QLineEdit(search_card)
+        self.identity_edit.setPlaceholderText(
+            "输入另一台 03 整机的图号或名称片段…"
+        )
+        self.identity_edit.returnPressed.connect(
+            lambda: self._search_target()
+        )
+        search_row.addWidget(self.identity_edit, 1)
+
+        self.search_button = QPushButton("查找整机", search_card)
+        self.search_button.setObjectName("PrimaryButton")
+        self.search_button.clicked.connect(
+            lambda _checked=False: self._search_target()
+        )
+        search_row.addWidget(self.search_button)
+        search_layout.addLayout(search_row)
+
+        self.table = QTableWidget(0, 3, search_card)
+        self.table.setHorizontalHeaderLabels(["序号", "整机图号", "名称"])
+        self.table.setAlternatingRowColors(True)
+        self.table.setSelectionBehavior(
+            QAbstractItemView.SelectionBehavior.SelectRows
+        )
+        self.table.setSelectionMode(
+            QAbstractItemView.SelectionMode.SingleSelection
+        )
+        self.table.setEditTriggers(
+            QAbstractItemView.EditTrigger.NoEditTriggers
+        )
+        self.table.verticalHeader().setVisible(False)
+        header_view = self.table.horizontalHeader()
+        header_view.setSectionResizeMode(
+            0, QHeaderView.ResizeMode.Fixed
+        )
+        self.table.setColumnWidth(0, 62)
+        header_view.setSectionResizeMode(
+            1, QHeaderView.ResizeMode.Stretch
+        )
+        header_view.setSectionResizeMode(
+            2, QHeaderView.ResizeMode.Stretch
+        )
+        self.table.itemSelectionChanged.connect(
+            self._update_confirm_enabled
+        )
+        self.table.cellDoubleClicked.connect(
+            lambda _row, _col: self._confirm_borrow()
+        )
+        search_layout.addWidget(self.table, 1)
+
+        self.status_label = QLabel(
+            "输入目标整机后点击“查找整机”。", search_card
+        )
+        self.status_label.setObjectName("MutedLabel")
+        self.status_label.setWordWrap(True)
+        search_layout.addWidget(self.status_label)
+        outer.addWidget(search_card, 1)
+
+        buttons = QHBoxLayout()
+        buttons.addStretch(1)
+        self.confirm_button = QPushButton("确认借用", self)
+        self.confirm_button.setObjectName("PrimaryButton")
+        self.confirm_button.setEnabled(False)
+        self.confirm_button.clicked.connect(
+            lambda _checked=False: self._confirm_borrow()
+        )
+        buttons.addWidget(self.confirm_button)
+
+        self.cancel_button = QPushButton("取消", self)
+        self.cancel_button.clicked.connect(self.reject)
+        buttons.addWidget(self.cancel_button)
+        outer.addLayout(buttons)
+
+    def _selected_target(self) -> dict[str, Any] | None:
+        row = self.table.currentRow()
+        if row < 0:
+            return None
+        item = self.table.item(row, 0)
+        if item is None:
+            return None
+        value = item.data(Qt.ItemDataRole.UserRole)
+        return dict(value) if isinstance(value, dict) else None
+
+    def _update_confirm_enabled(self) -> None:
+        target = self._selected_target()
+        self.confirm_button.setEnabled(
+            not self._busy
+            and target is not None
+            and query_logic.is_03_machine_part(target)
+        )
+
+    def _set_busy(self, busy: bool, text: str = "") -> None:
+        self._busy = bool(busy)
+        self.identity_edit.setEnabled(not busy)
+        self.search_button.setEnabled(not busy)
+        self.table.setEnabled(not busy)
+        self.cancel_button.setEnabled(not busy)
+        self.search_button.setText("查找中…" if busy else "查找整机")
+        self.confirm_button.setText("借用中…" if busy else "确认借用")
+        if text:
+            self.status_label.setText(text)
+        self._update_confirm_enabled()
+
+    def _search_target(self) -> None:
+        if self._busy:
+            return
+        query = self.identity_edit.text().strip()
+        if not query:
+            self.status_label.setText("请输入目标整机图号或名称。")
+            self.identity_edit.setFocus()
+            return
+
+        self._request_id += 1
+        request_id = self._request_id
+        self._set_busy(True, "正在查找 03 整机…")
+
+        def _worker():
+            return self._service.search_parts(query, limit=100)
+
+        run_in_daemon(
+            _worker,
+            on_result=lambda result, rid=request_id: self._on_search_done(
+                rid, result
+            ),
+            on_error=lambda exc, rid=request_id: self._on_search_error(
+                rid, exc
+            ),
+            parent=self,
+            name="caxa-borrow-process-search",
+        )
+
+    def _on_search_done(self, request_id: int, result: dict) -> None:
+        if self._closed or request_id != self._request_id:
+            return
+        matches = [
+            dict(row)
+            for row in result.get("matches") or []
+            if isinstance(row, dict)
+            and query_logic.is_03_machine_part(row)
+            and int(row.get("object_id") or 0)
+            != int(self._source_part.get("object_id") or 0)
+        ]
+        self.table.setRowCount(0)
+        for index, target in enumerate(matches, 1):
+            row = self.table.rowCount()
+            self.table.insertRow(row)
+
+            idx_item = QTableWidgetItem(str(index))
+            idx_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            idx_item.setData(Qt.ItemDataRole.UserRole, target)
+            code_item = QTableWidgetItem(
+                str(target.get("identity") or "")
+            )
+            name_item = QTableWidgetItem(
+                str(target.get("name") or "")
+            )
+            self.table.setItem(row, 0, idx_item)
+            self.table.setItem(row, 1, code_item)
+            self.table.setItem(row, 2, name_item)
+
+        self._set_busy(False)
+        if matches:
+            self.table.selectRow(0)
+            self.status_label.setText(
+                "找到 %d 台可借用的 03 整机。" % len(matches)
+            )
+        else:
+            self.status_label.setText(
+                "没有找到可借用的 03 整机，请检查图号或名称。"
+            )
+
+    def _on_search_error(self, request_id: int, exc: Exception) -> None:
+        if self._closed or request_id != self._request_id:
+            return
+        self.table.setRowCount(0)
+        self._set_busy(False)
+        self.status_label.setText("查找失败：%s" % exc)
+
+    def _confirm_borrow(self) -> None:
+        if self._busy:
+            return
+        target = self._selected_target()
+        if target is None:
+            return
+        target_identity = str(target.get("identity") or "").strip()
+        if not query_logic.is_03_machine_part(target):
+            QMessageBox.warning(
+                self, "借用工艺文档", "目标必须是 03 整机零件。"
+            )
+            return
+
+        answer = QMessageBox.question(
+            self,
+            "确认借用工艺文档",
+            "将工艺文档\n%s\n\n借用到整机\n%s %s\n\n"
+            "只新增借用关系，不复制或移动文件。是否继续？"
+            % (
+                self._source_document.get("name") or "",
+                target_identity,
+                target.get("name") or "",
+            ),
+            QMessageBox.StandardButton.Yes
+            | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+
+        target_id = int(target.get("object_id") or 0)
+        source_part_id = int(self._source_part.get("object_id") or 0)
+        self._request_id += 1
+        request_id = self._request_id
+        self._set_busy(True, "正在写入借用关系并回读验证…")
+
+        def _worker():
+            return self._service.borrow_process_document(
+                source_part_id,
+                self._source_document,
+                target_id,
+            )
+
+        run_in_daemon(
+            _worker,
+            on_result=lambda result, rid=request_id: self._on_borrow_done(
+                rid, result
+            ),
+            on_error=lambda exc, rid=request_id: self._on_borrow_error(
+                rid, exc
+            ),
+            parent=self,
+            name="caxa-borrow-process-document",
+        )
+
+    def _on_borrow_done(self, request_id: int, result: dict) -> None:
+        if self._closed or request_id != self._request_id:
+            return
+        self._set_busy(False)
+        self.result_data = dict(result)
+        self.accept()
+
+    def _on_borrow_error(self, request_id: int, exc: Exception) -> None:
+        if self._closed or request_id != self._request_id:
+            return
+        self._set_busy(False)
+        uncertain = bool(getattr(exc, "uncertain", False))
+        extra = (
+            "\n\n写入结果不明确，请刷新目标整机文档列表核实，"
+            "不要直接重复借用。"
+            if uncertain
+            else ""
+        )
+        QMessageBox.warning(
+            self,
+            "借用工艺文档失败",
+            "%s%s" % (exc, extra),
+        )
+        self.status_label.setText("借用失败：%s" % exc)
+
+    def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802
+        if self._busy:
+            self.status_label.setText("正在处理借用，请等待结果返回。")
+            event.ignore()
+            return
+        self._closed = True
+        self._request_id += 1
+        super().closeEvent(event)
 
 
 class QtExportDrawingsDialog(QDialog):
@@ -441,7 +794,12 @@ class QtExportDrawingsDialog(QDialog):
 
         dir_row = QHBoxLayout()
         dir_row.setSpacing(6)
-        default_dir = os.path.join(os.path.expanduser("~"), "Desktop")
+        saved_dir = str(config.load().get("last_export_dir") or "").strip()
+        default_dir = (
+            saved_dir
+            if saved_dir and os.path.isdir(saved_dir)
+            else os.path.join(os.path.expanduser("~"), "Desktop")
+        )
         if not os.path.isdir(default_dir):
             default_dir = os.path.expanduser("~")
         self.output_dir_edit = QLineEdit(default_dir, opts_card)
@@ -486,9 +844,19 @@ class QtExportDrawingsDialog(QDialog):
         self.manifest_check.setChecked(True)
         self.zip_check = QCheckBox("导出完成后压缩为 ZIP 包", opts_card)
         self.zip_check.setChecked(False)
-        self._option_widgets.extend([self.manifest_check, self.zip_check])
+        self.latest_only_check = QCheckBox(
+            "只导出最新版本（同图号多条记录时取最新）", opts_card
+        )
+        self.latest_only_check.setChecked(True)
+        self.latest_only_check.setToolTip(
+            "同一图号若同时存在多条文档记录，仅导出创建时间/版次最新的一条。"
+        )
+        self._option_widgets.extend(
+            [self.manifest_check, self.zip_check, self.latest_only_check]
+        )
         extra_row.addWidget(self.manifest_check)
         extra_row.addWidget(self.zip_check)
+        extra_row.addWidget(self.latest_only_check)
         extra_row.addStretch(1)
         out_box.addLayout(extra_row)
         grid.addLayout(out_box, 5, 1)
@@ -567,6 +935,17 @@ class QtExportDrawingsDialog(QDialog):
         if chosen:
             self.output_dir_edit.setText(chosen)
 
+    def _remember_output_dir(self, output_dir: str) -> None:
+        path = os.path.abspath(os.path.expanduser(str(output_dir or "").strip()))
+        if not path:
+            return
+        try:
+            latest = config.load()
+            latest["last_export_dir"] = path
+            config.save(latest)
+        except Exception:
+            pass
+
     def _selected_radio_key(self, radios: dict[str, QRadioButton], default: str) -> str:
         for key, radio in radios.items():
             if radio.isChecked():
@@ -632,6 +1011,7 @@ class QtExportDrawingsDialog(QDialog):
         if not output_dir:
             QMessageBox.warning(self, "打包导出图纸", "请选择导出目录。")
             return
+        self._remember_output_dir(output_dir)
 
         options = {
             "scope": scope,
@@ -646,6 +1026,7 @@ class QtExportDrawingsDialog(QDialog):
             "layout": "by_part" if self.by_part_radio.isChecked() else "flat",
             "write_manifest": self.manifest_check.isChecked(),
             "create_zip": self.zip_check.isChecked(),
+            "latest_only": self.latest_only_check.isChecked(),
             "output_dir": output_dir,
         }
 
@@ -674,6 +1055,7 @@ class QtExportDrawingsDialog(QDialog):
                     layout=options["layout"],
                     write_manifest=options["write_manifest"],
                     create_zip=options["create_zip"],
+                    latest_only=options["latest_only"],
                     cancel_event=self._cancel_event,
                     progress_callback=progress_cb,
                 )
@@ -687,6 +1069,7 @@ class QtExportDrawingsDialog(QDialog):
                 layout=options["layout"],
                 write_manifest=options["write_manifest"],
                 create_zip=options["create_zip"],
+                latest_only=options["latest_only"],
                 cancel_event=self._cancel_event,
                 progress_callback=progress_cb,
             )
@@ -755,6 +1138,11 @@ class QtExportDrawingsDialog(QDialog):
             "成功导出：%d，失败：%d"
             % (summary.get("exported_count", 0), summary.get("failed_count", 0))
         )
+        latest_skipped = int(summary.get("version_duplicates_skipped") or 0)
+        if latest_skipped:
+            self._append_log(
+                "仅导出最新版本：跳过旧版本文档 %d 份" % latest_skipped
+            )
         self._append_log("输出目录：%s" % self._last_export_dir)
         missing_codes = summary.get("missing_codes") or []
         if missing_codes:

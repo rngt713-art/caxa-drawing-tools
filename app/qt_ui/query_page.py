@@ -112,6 +112,10 @@ class QtQueryPage(QWidget):
 
         self._query_busy = False
         self._lower_busy = False
+        self._borrow_write_busy = False
+        self._borrowed_document_clipboard: dict[str, Any] | None = None
+        self._borrow_menu_documents: list[dict[str, Any]] = []
+        self._paste_borrow_menu_available = False
         self._closed = False
         self._config_expanded = False
         self._pane_initialized = False
@@ -540,7 +544,7 @@ class QtQueryPage(QWidget):
                 QAbstractItemView.SelectionBehavior.SelectRows
             )
             table.setSelectionMode(
-                QAbstractItemView.SelectionMode.SingleSelection
+                QAbstractItemView.SelectionMode.ExtendedSelection
             )
             table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
             table.verticalHeader().setVisible(False)
@@ -592,18 +596,28 @@ class QtQueryPage(QWidget):
             self.doc_tabs.addTab(table, label)
             self._doc_tables[category] = table
 
-        # Strictly the 4 document actions required
+        # Read-only document actions plus CappDocument borrowing.
         self.document_menu = QMenu(self)
-        self.document_menu.addAction(
+        self._doc_view_action = self.document_menu.addAction(
             "查看", lambda: self._document_action("view")
         )
-        self.document_menu.addAction(
+        self._doc_versions_action = self.document_menu.addAction(
             "工作版本", lambda: self._document_action("versions")
         )
-        self.document_menu.addAction(
+        self._doc_workflows_action = self.document_menu.addAction(
             "流程", lambda: self._document_action("workflows")
         )
-        self.document_menu.addAction("复制图纸", self._copy_selected_document)
+        self._borrow_action = self.document_menu.addAction(
+            "借用",
+            lambda: self._document_action("borrow"),
+        )
+        self._paste_borrow_action = self.document_menu.addAction(
+            "粘贴",
+            lambda: self._document_action("paste_borrow"),
+        )
+        self._doc_copy_action = self.document_menu.addAction(
+            "复制图纸", self._copy_selected_document
+        )
 
         layout.addWidget(self.doc_tabs)
         return card
@@ -3496,8 +3510,17 @@ class QtQueryPage(QWidget):
                         date_item,
                         creator_item,
                     )
-                    fg_hex = self._document_state_color(state_str)
+                    is_borrowed = bool(document.get("reference"))
+                    fg_hex = query_logic.document_relation_color(document)
                     fg_brush = QBrush(QColor(fg_hex)) if fg_hex else None
+                    relation_tip = (
+                        "借用关系（Reference=True）"
+                        if is_borrowed
+                        else "归属关系（Reference=False）"
+                    )
+                    name_item.setToolTip(
+                        (doc_name + "\n" if doc_name else "") + relation_tip
+                    )
                     for col_idx, cell in enumerate(items):
                         if fg_brush is not None:
                             cell.setForeground(fg_brush)
@@ -3662,22 +3685,100 @@ class QtQueryPage(QWidget):
         self._update_doc_action_buttons()
         self._view_document(doc)
 
+    def _selected_documents_from_table(
+        self, table: QTableWidget
+    ) -> list[dict[str, Any]]:
+        selection = table.selectionModel()
+        rows = (
+            sorted(index.row() for index in selection.selectedRows())
+            if selection is not None
+            else []
+        )
+        documents = []
+        for row in rows:
+            document = self._document_from_table(table, row)
+            if document is not None:
+                documents.append(document)
+        return documents
+
     def _show_document_menu(
-        self, _category: str, table: QTableWidget, pos
+        self,
+        category: str,
+        table: QTableWidget,
+        pos,
+        *,
+        execute: bool = True,
     ) -> None:
         item = table.itemAt(pos)
+        doc = self._document_from_table(table) if item is None else None
         if item is not None:
-            table.selectRow(item.row())
+            selected_rows = {
+                index.row()
+                for index in table.selectionModel().selectedRows()
+            }
+            if item.row() not in selected_rows:
+                table.clearSelection()
+                table.selectRow(item.row())
             doc = self._document_from_table(table, item.row())
-        else:
-            doc = self._document_from_table(table)
-        if doc is None:
+
+        selected_docs = self._selected_documents_from_table(table)
+        self._borrow_menu_documents = [
+            dict(document) for document in selected_docs
+        ]
+        if doc is not None:
+            self._current_document = doc
+            self._update_doc_action_buttons()
+
+        has_doc = doc is not None
+        process_selection = bool(selected_docs) and all(
+            query_logic.is_process_document(document)
+            for document in selected_docs
+        )
+        can_paste = (
+            category == "process"
+            and self._borrowed_document_clipboard is not None
+        )
+        self._paste_borrow_menu_available = can_paste
+        for action in (
+            self._doc_view_action,
+            self._doc_versions_action,
+            self._doc_workflows_action,
+            self._doc_copy_action,
+        ):
+            action.setVisible(has_doc)
+        self._borrow_action.setVisible(
+            category == "process"
+            and process_selection
+            and not self._borrow_write_busy
+        )
+        self._borrow_action.setText(
+            "借用（%d）" % len(selected_docs)
+            if len(selected_docs) > 1
+            else "借用"
+        )
+        self._paste_borrow_action.setVisible(can_paste)
+        pending_count = len(
+            (self._borrowed_document_clipboard or {}).get("documents") or []
+        )
+        self._paste_borrow_action.setText(
+            "粘贴（%d）" % pending_count
+            if pending_count > 1
+            else "粘贴"
+        )
+        if not any(
+            action.isVisible() for action in self.document_menu.actions()
+        ):
             return
-        self._current_document = doc
-        self._update_doc_action_buttons()
-        self.document_menu.exec(table.viewport().mapToGlobal(pos))
+        if execute:
+            self.document_menu.exec(table.viewport().mapToGlobal(pos))
 
     def _document_action(self, action: str) -> None:
+        if action == "borrow":
+            self._borrow_selected_documents()
+            return
+        if action == "paste_borrow":
+            self._paste_borrowed_documents()
+            return
         doc = self._current_document or self._document_from_table()
         if doc is None:
             QMessageBox.warning(self, "图纸查询", "请先选择一条文档。")
@@ -3690,6 +3791,230 @@ class QtQueryPage(QWidget):
             self._show_versions(doc)
         elif action == "workflows":
             self._show_workflows(doc)
+
+    def _borrow_selected_documents(self) -> None:
+        documents = [
+            dict(document) for document in self._borrow_menu_documents
+        ]
+        if not documents:
+            QMessageBox.warning(self, "借用", "请先选择工艺文档。")
+            return
+        if any(
+            not query_logic.is_process_document(document)
+            for document in documents
+        ):
+            QMessageBox.warning(
+                self, "借用", "只能选择“工艺文档”页签中的文档。"
+            )
+            return
+        navigation = self._navigation
+        if navigation is None:
+            QMessageBox.warning(self, "借用", "请先查询来源整机。")
+            return
+        source_part = dict(navigation.get("part") or {})
+        if int(source_part.get("object_id") or 0) <= 0:
+            QMessageBox.warning(
+                self, "借用", "来源零件信息不完整。"
+            )
+            return
+        self._borrowed_document_clipboard = {
+            "source_part": source_part,
+            "documents": documents,
+        }
+        self.status_label.setText(
+            "已选择 %d 个工艺文档。请切换到目标整机的“工艺文档”页签，"
+            "右键选择“粘贴”。" % len(documents)
+        )
+
+    def _paste_borrowed_documents(self) -> None:
+        if self._borrow_write_busy:
+            return
+        clipboard = self._borrowed_document_clipboard
+        if not clipboard:
+            QMessageBox.warning(
+                self, "粘贴", "请先在来源整机的工艺文档中右键“借用”。"
+            )
+            return
+        documents = [
+            dict(document) for document in clipboard.get("documents") or []
+        ]
+        source_part = dict(clipboard.get("source_part") or {})
+        source_part_id = int(source_part.get("object_id") or 0)
+        if not documents or source_part_id <= 0:
+            QMessageBox.warning(
+                self, "粘贴", "借用剪贴板内容不完整，请重新选择文档。"
+            )
+            return
+        navigation = self._navigation
+        target_part = (
+            dict(navigation.get("part") or {})
+            if navigation is not None
+            else {}
+        )
+        target_id = int(target_part.get("object_id") or 0)
+        target_identity = str(target_part.get("identity") or "")
+        if (
+            target_id <= 0
+            or not query_logic.is_process_borrow_target_part(target_part)
+        ):
+            QMessageBox.warning(
+                self,
+                "粘贴",
+                "当前必须定位到 02 半成品或 03 整机零件。",
+            )
+            return
+
+        answer = QMessageBox.question(
+            self,
+            "粘贴",
+            "将 %d 个工艺文档借用到\n%s %s？\n\n"
+            "只新增借用关系，不复制、移动或重新上传文件。"
+            % (
+                len(documents),
+                target_identity,
+                target_part.get("name") or "",
+            ),
+            QMessageBox.StandardButton.Yes
+            | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            settings = self._settings()
+            service = self._connected_service(settings)
+        except QueryServiceError as exc:
+            QMessageBox.warning(self, "粘贴", str(exc))
+            return
+
+        self._borrow_write_busy = True
+        self._set_lower_busy(True)
+        self.status_label.setText(
+            "正在粘贴 %d 个工艺文档…" % len(documents)
+        )
+
+        def _worker():
+            succeeded = []
+            failures = []
+            uncertain = False
+            for document in documents:
+                try:
+                    result = service.borrow_process_document(
+                        source_part_id,
+                        document,
+                        target_id,
+                    )
+                    succeeded.append(
+                        {
+                            "document": document,
+                            "already_present": bool(
+                                result.get("already_present")
+                            ),
+                        }
+                    )
+                except Exception as exc:
+                    failures.append(
+                        {
+                            "document": document,
+                            "error": str(exc),
+                            "uncertain": bool(
+                                getattr(exc, "uncertain", False)
+                            ),
+                        }
+                    )
+                    if getattr(exc, "uncertain", False):
+                        uncertain = True
+                        break
+            refreshed = None
+            try:
+                refreshed = service.documents(target_id)
+            except Exception:
+                refreshed = None
+            return {
+                "succeeded": succeeded,
+                "failures": failures,
+                "uncertain": uncertain,
+                "documents": refreshed,
+                "target_id": target_id,
+                "target_identity": target_identity,
+            }
+
+        run_in_daemon(
+            _worker,
+            on_result=self._on_paste_borrow_done,
+            on_error=self._on_paste_borrow_error,
+            parent=self,
+            name="caxa-paste-borrow-process-documents",
+        )
+
+    def _on_paste_borrow_done(self, result: dict[str, Any]) -> None:
+        if self._closed:
+            return
+        self._borrow_write_busy = False
+        self._set_lower_busy(False)
+        self._borrowed_document_clipboard = None
+        self._borrow_menu_documents = []
+
+        documents = result.get("documents")
+        navigation = self._navigation
+        current_target_id = (
+            int((navigation or {}).get("part", {}).get("object_id") or 0)
+        )
+        if (
+            isinstance(documents, list)
+            and current_target_id == int(result.get("target_id") or 0)
+        ):
+            self._documents = [
+                dict(document)
+                for document in documents
+                if isinstance(document, dict)
+            ]
+            self._current_document = None
+            self._fill_documents(self._documents)
+            self._start_document_sizes_if_needed(self._documents)
+        process_table = self._doc_tables.get("process")
+        if process_table is not None:
+            self.doc_tabs.setCurrentWidget(process_table)
+
+        succeeded = list(result.get("succeeded") or [])
+        failures = list(result.get("failures") or [])
+        total = len(succeeded) + len(failures)
+        message = "粘贴完成：成功 %d 项，失败 %d 项。" % (
+            len(succeeded),
+            len(failures),
+        )
+        if failures:
+            names = "\n".join(
+                "· %s：%s"
+                % (
+                    (row.get("document") or {}).get("name") or "",
+                    row.get("error") or "未知错误",
+                )
+                for row in failures[:8]
+            )
+            message += "\n\n" + names
+            if len(failures) > 8:
+                message += "\n…另有 %d 项失败。" % (len(failures) - 8)
+        if result.get("uncertain"):
+            message += (
+                "\n\n存在结果不明确的写入。请重新查询目标整机工艺文档核实，"
+                "不要直接重复粘贴。"
+            )
+        if total == 0:
+            message = "未写入任何工艺文档。"
+        self.status_label.setText(message.splitlines()[0])
+        if failures or result.get("uncertain"):
+            QMessageBox.warning(self, "粘贴", message)
+        else:
+            QMessageBox.information(self, "粘贴", message)
+
+    def _on_paste_borrow_error(self, exc: Exception) -> None:
+        if self._closed:
+            return
+        self._borrow_write_busy = False
+        self._set_lower_busy(False)
+        self.status_label.setText("粘贴失败：%s" % exc)
+        QMessageBox.warning(self, "粘贴失败", str(exc))
 
     def _preview_current_document(self) -> None:
         doc = self._current_document or self._document_from_table()

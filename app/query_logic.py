@@ -420,6 +420,19 @@ def normalize_documents(payload: dict) -> list[dict]:
             or document.get("annotation")
         )
         document["file_size"] = _int_id(document.get("file_size"))
+        document["reference"] = bool(
+            document.get("reference")
+            or document.get("is_borrowed")
+            or document.get("borrowed")
+        )
+        document["link_object_id"] = _int_id(
+            document.get("link_object_id")
+            or document.get("relation_id")
+        )
+        document["link_class_id"] = _int_id(
+            document.get("link_class_id")
+            or document.get("relation_class_id")
+        )
         document["category"] = document_category(document)
         documents.append(document)
     documents.sort(
@@ -449,6 +462,28 @@ def is_pdf_document(document: dict) -> bool:
     file_type = _text(document.get("file_type")).casefold()
     name = _text(document.get("name") or document.get("file_name"))
     return file_type == "pdf" or name.casefold().endswith(".pdf")
+
+
+def is_process_document(document: dict) -> bool:
+    """Return True only for CappDocument/process documents."""
+    return document_category(document) == "process"
+
+
+def is_03_machine_part(part: dict) -> bool:
+    """Return True when the Part identity belongs to a 03 machine."""
+    identity = _text(part.get("identity") or part.get("part_identity"))
+    return identity.upper().startswith("03.")
+
+
+def is_process_borrow_target_part(part: dict) -> bool:
+    """Return True for 02 half-product and 03 machine borrow targets."""
+    identity = _text(part.get("identity") or part.get("part_identity")).upper()
+    return identity.startswith("02.") or identity.startswith("03.")
+
+
+def document_relation_color(document: dict) -> str:
+    """Use the same own/borrow colors as the read-only design tree."""
+    return "#9a5b13" if bool(document.get("reference")) else "#1d6f42"
 
 
 def template_label(value) -> str:
@@ -629,6 +664,53 @@ def unique_export_filename(
         counter += 1
     used_names_casefold.add(candidate.casefold())
     return candidate
+
+
+def export_document_key(document: dict) -> tuple[int, str]:
+    code = _text(document.get("draw_no")).upper()
+    if not code:
+        code = normalize_query_input(
+            document.get("name") or document.get("file_name")
+        )["code"]
+    if not code:
+        code = os.path.splitext(
+            _text(document.get("name") or document.get("file_name"))
+        )[0].casefold()
+    return (_int_id(document.get("class_id")), code)
+
+
+def select_latest_export_documents(
+    matched_items: Iterable[tuple[dict, dict]],
+) -> tuple[list[tuple[dict, dict]], int]:
+    """Keep the newest record for each logical document."""
+    latest = {}
+    order = []
+    total = 0
+    for part, document in matched_items:
+        total += 1
+        key = export_document_key(document)
+        iterator_numbers = tuple(
+            int(value)
+            for value in re.findall(
+                r"\d+",
+                _text(document.get("iterator_no")),
+            )
+        )
+        rank = (
+            _text(document.get("creation_date")),
+            iterator_numbers,
+            _int_id(document.get("object_id")),
+        )
+        if key not in latest:
+            order.append(key)
+            latest[key] = (part, document, rank)
+        elif rank > latest[key][2]:
+            latest[key] = (part, document, rank)
+    selected = [
+        (latest[key][0], latest[key][1])
+        for key in order
+    ]
+    return selected, max(0, total - len(selected))
 
 
 def parse_export_code_list(raw_text: str) -> list[str]:

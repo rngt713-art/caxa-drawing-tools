@@ -90,6 +90,10 @@
 ### 5.2 EAP 缓存刷新与字段兼容
 
 - **必须优先 `Refresh()`**：CAXA SDK 反射与现场实测（如 `Drawing 20475` 实际已升到 `l.2`、回读仍卡在 `l.1`）证明低层 `Retrieve()` 无法使父级图纸列表及历史版本缓存失效。`CmdPartDrawings(refresh=true)` 与 `CmdDrawingHistory` 必须优先调用实体的 `Refresh()`，失败时再回退 `Retrieve()`。
+- 新文档多版次问题目前尚未定性：现场是最终成功而不是进入待核实，不能仅凭
+  `attached=false` 或 EAP 缓存经验直接改判定。下一版本先记录上传前后
+  `part_drawings` 完整时间线、helper 原始返回和 iterator/history 变化，待复现
+  后再决定是否调整回读策略。
 - **文件名与版次字段兼容**：部分环境下 `part_drawings` 的实际文件名保存在 `name` 字段而 `file_name` 为空，恢复核对逻辑必须同时匹配两者；同时不能用旧 `DocumentOfWFInstance` 历史流程关联判定禁止升版，反审回到「设计」态的图纸可正常追加版次。
 - **导入/追加区分**：上传弹窗中的“在现有版本上追加新的版次”底层是在同一 `Drawing(1002)` 与同一 `drawingRev` 下追加 `drawingItr(3221) + File(3064)`；不能将其与 `EAPDrawingEntity.NewRelease()`（`new_release`）混淆。
 
@@ -266,3 +270,29 @@ EAP SDK 中对应的只读能力：
 实现不得保存数据库账号，也不得开放任意 SQL、表名或连接参数。只读 SQL 失败时
 必须回退 EAP；Qt 预览版使用上述固定只读路径按节点后台加载，并持久化到本机
 只读设计树缓存。
+
+### 8.7 工艺文档借用关系（2026-12-04）
+
+程序集反射确认 `IEAPPartEntity.ReferenceToMe(IEAPEntityBase)` 的对象分派：
+
+- 粘贴对象是 `IEAPPartEntity` 时，使用 `SubAssemblyPart` 引用；
+- 粘贴对象是 `IEAPDrawingEntity` 时，使用 `DrawingInPart` 引用；
+- 工艺文档借用即对目标 Part 调用
+  `ReferenceToMe(sourceCappDocument)`，内部执行
+  `LifecycleControl.Reference(targetRaw, "DrawingInPart", documentRaw, true)`。
+
+因此工艺文档借用与零件借用共享 `Reference=True` 语义，但不能复用
+`Part2PartLink(1037)`。读取目标 Part 的文档关系时，
+`Part.GetAllMaterDrawing()` 的 `CompositeEntity.Link` 可转换为
+`IEAPPart2DrawingEntity`，其 `Reference` 明确区分归属与借用。
+
+安全实现顺序：
+
+1. 从来源 Part 的实际文档集合确认目标 `CappDocument(1003)`；
+2. 目标必须是唯一 `02.*` 半成品或 `03.*` 整机 Part；
+3. 用 `document.GetLink(targetPart)` 检查已有关系；
+4. 已有 `Reference=True` 直接复用，已有 `Reference=False` 阻止；
+5. 调用 `targetPart.ReferenceToMe(document)`；
+6. 刷新双方后再次 `GetLink()`，必须看到 `Reference=True`。
+
+写入结果无法回读时按 uncertain 记录，禁止自动重放。

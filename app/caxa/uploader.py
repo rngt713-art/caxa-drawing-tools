@@ -14,8 +14,10 @@ Ground rules (user requirements, 2026-11-05):
 
 from __future__ import annotations
 
+import json
 import os
 import time
+from datetime import datetime
 
 import drawing_bundle
 import relations
@@ -167,6 +169,27 @@ class CaxaUploader:
         self._part_cache: dict[str, dict] = {}
         self._machine_part_cache: dict[tuple[int, str], dict] = {}
         self._product_folder_links: set[tuple[int, str]] = set()
+        self.last_upload_trace: list[dict] = []
+
+    def _reset_upload_trace(self) -> None:
+        self.last_upload_trace = []
+
+    def _trace_upload(self, stage: str, **fields) -> None:
+        event = {
+            "time": datetime.now().astimezone().isoformat(
+                timespec="milliseconds"
+            ),
+            "stage": stage,
+        }
+        event.update(fields)
+        self.last_upload_trace.append(event)
+        try:
+            detail = json.dumps(fields, ensure_ascii=False, default=str)
+        except Exception:
+            detail = repr(fields)
+        if len(detail) > 2000:
+            detail = detail[:2000] + "…"
+        self.log("上传诊断 %s %s" % (stage, detail))
 
     # ---------- basic queries ----------
     @staticmethod
@@ -1603,7 +1626,30 @@ class CaxaUploader:
     def attach_file(self, part_id, file_path, drawing_type, name, draw_no="",
                     on_duplicate: str = "", kind: str = ""):
         effective_dup = on_duplicate or self.on_duplicate
+        if not self.last_upload_trace:
+            self._reset_upload_trace()
+        attach_started = time.monotonic()
+        self._trace_upload(
+            "attach_start",
+            part_id=int(part_id),
+            file_name=name,
+            draw_no=draw_no,
+            drawing_type=drawing_type,
+            kind=kind,
+            duplicate_policy=effective_dup,
+        )
+        self._trace_upload("pre_read_start", part_id=int(part_id))
         before_drawings = self.part_drawings(part_id)
+        self._trace_upload(
+            "pre_read_done",
+            drawings_read=before_drawings is not None,
+            drawing_count=(
+                len(before_drawings)
+                if before_drawings is not None
+                else None
+            ),
+            elapsed_ms=round((time.monotonic() - attach_started) * 1000, 1),
+        )
         if before_drawings is None:
             raise UnverifiedResult(
                 "上传前无法读取该零件的图纸列表，无法确认是否会重复/追加",
@@ -1613,6 +1659,14 @@ class CaxaUploader:
             part_id, before_drawings, name
         )
         existing_dr = self._find_matching_drawing(before_drawings, name, draw_no)
+        self._trace_upload(
+            "pre_read_match",
+            matched=existing_dr is not None,
+            object_id=(existing_dr or {}).get("object_id"),
+            iterator_no=(existing_dr or {}).get("iterator_no"),
+            history_count=(existing_dr or {}).get("history_count"),
+            state=(existing_dr or {}).get("state"),
+        )
         if existing_dr is not None and effective_dup == "append_iteration":
             state_text = str(existing_dr.get("state") or "").strip()
             if "发布" in state_text:
@@ -1631,6 +1685,12 @@ class CaxaUploader:
                 baseline["before_iterator_no"] = existing_dr.get("iterator_no")
                 baseline["before_history_count"] = existing_dr.get("history_count")
             self.before_attach(draw_no, baseline)
+            self._trace_upload(
+                "baseline_persisted",
+                append_iteration=baseline["append_iteration"],
+                before_iterator_no=baseline.get("before_iterator_no"),
+                before_history_count=baseline.get("before_history_count"),
+            )
 
         # Auto-confirm is enabled for exactly this upload command only, and the
         # helper further restricts it to windows owned by its own process while
@@ -1649,8 +1709,26 @@ class CaxaUploader:
                     target_name=name,
                 )
                 auto_enabled = True
+                self._trace_upload(
+                    "auto_confirm_enabled",
+                    mode="append_iteration",
+                    target_name=name,
+                )
             except Exception as ex:
                 self.log("未能启用重复对话框自动确认（改为人工确认）：%s" % ex)
+                self._trace_upload(
+                    "auto_confirm_failed",
+                    error_type=type(ex).__name__,
+                    error=str(ex),
+                )
+        upload_started = time.monotonic()
+        self._trace_upload(
+            "helper_upload_start",
+            part_id=int(part_id),
+            file_name=name,
+            draw_no=draw_no,
+            duplicate_policy=effective_dup,
+        )
         try:
             r = self.bridge.call({
                 "cmd": "upload",
@@ -1662,14 +1740,46 @@ class CaxaUploader:
                 "drawing_type": drawing_type,
                 "on_duplicate": effective_dup,
             })
+        except Exception as ex:
+            self._trace_upload(
+                "helper_upload_error",
+                elapsed_ms=round(
+                    (time.monotonic() - upload_started) * 1000, 1
+                ),
+                error_type=type(ex).__name__,
+                error=str(ex),
+            )
+            raise
         finally:
             if auto_enabled:
                 try:
                     self.bridge.set_auto_confirm(False, mode="append_iteration")
                 except Exception:
                     pass
+        self._trace_upload(
+            "helper_upload_response",
+            elapsed_ms=round(
+                (time.monotonic() - upload_started) * 1000, 1
+            ),
+            attached=bool(r.get("attached")),
+            method=str(r.get("method") or ""),
+            object_id=r.get("object_id"),
+            class_id=r.get("class_id"),
+            class_name=r.get("class_name") or "",
+            iterator_no=r.get("iterator_no") or "",
+            partial=bool(r.get("partial")),
+            uncertain=bool(r.get("uncertain")),
+            diag=r.get("diag") or {},
+        )
         if not r.get("attached"):
             # The helper may have written before returning attached=false.
+            self._trace_upload(
+                "attached_false",
+                object_id=r.get("object_id"),
+                class_id=r.get("class_id"),
+                iterator_no=r.get("iterator_no") or "",
+                method=str(r.get("method") or ""),
+            )
             raise UnverifiedResult(
                 "CAXA 未确认文档挂接结果，可能已写入，请核实",
                 stage="upload_verify",
@@ -1694,12 +1804,26 @@ class CaxaUploader:
         # 2) Every append path (not only fallback_reuse) needs real evidence
         #    that the iteration/history increased for an existing drawing.
         if existing_dr is not None and effective_dup == "append_iteration":
+            self._trace_upload(
+                "append_read_start",
+                part_id=int(part_id),
+                delay_seconds=0,
+            )
             try:
                 after_drawings = self.part_drawings(part_id, refresh=True)
             except TypeError:
                 # Compatibility with lightweight test doubles that predate
                 # the refresh flag.
                 after_drawings = self.part_drawings(part_id)
+            self._trace_upload(
+                "append_read_done",
+                drawings_read=after_drawings is not None,
+                drawing_count=(
+                    len(after_drawings)
+                    if after_drawings is not None
+                    else None
+                ),
+            )
             if after_drawings is None:
                 raise UnverifiedResult(
                     "追加新版次结果无法确认：回读图纸列表失败",
@@ -1721,12 +1845,25 @@ class CaxaUploader:
             after_itr = str(after_dr.get("iterator_no") or "")
             diag["after_iterator_no"] = after_itr
             diag["after_history_count"] = after_cnt
+            self._trace_upload(
+                "append_read_compare",
+                before_iterator_no=before_itr,
+                after_iterator_no=after_itr,
+                before_history_count=before_cnt,
+                after_history_count=after_cnt,
+                iterator_advanced=after_itr != before_itr,
+                history_advanced=after_cnt > before_cnt,
+            )
             if after_cnt <= before_cnt and after_itr == before_itr:
                 # CAXA may expose the new history row before advancing the
                 # current iterator in the existing EAP session.  A short delay
                 # and a second refresh is sufficient; restarting the helper
                 # costs another CAXA login and is unnecessary.
                 time.sleep(3.0)
+                self._trace_upload(
+                    "append_read_retry",
+                    delay_seconds=3.0,
+                )
                 try:
                     refreshed = self.part_drawings(part_id, refresh=True)
                 except TypeError:
@@ -1745,6 +1882,13 @@ class CaxaUploader:
                         diag["after_iterator_no"] = after_itr
                         diag["after_history_count"] = after_cnt
                         diag["readback_retry_delay_seconds"] = 3.0
+                        self._trace_upload(
+                            "append_read_retry_done",
+                            after_iterator_no=after_itr,
+                            after_history_count=after_cnt,
+                            iterator_advanced=after_itr != before_itr,
+                            history_advanced=after_cnt > before_cnt,
+                        )
             if after_cnt <= before_cnt and after_itr == before_itr:
                 r["diag"] = diag
                 raise UnverifiedResult(
@@ -1770,6 +1914,12 @@ class CaxaUploader:
         expected = expected_class_id(kind, drawing_type)
         r["class_id"] = class_id
         r["class_verified"] = bool(verified and class_id == expected)
+        self._trace_upload(
+            "class_verify",
+            actual_class_id=class_id,
+            expected_class_id=expected,
+            class_verified=bool(r["class_verified"]),
+        )
         if not r["class_verified"]:
             raise UnverifiedResult(
                 "上传返回的文档类型不是预期类型（实际 %s / 期望 %s）"
@@ -1789,6 +1939,16 @@ class CaxaUploader:
             document_type_label(class_id),
             ("（" + "，".join(extra) + "）") if extra else "",
         ))
+        self._trace_upload(
+            "attach_complete",
+            total_elapsed_ms=round(
+                (time.monotonic() - attach_started) * 1000, 1
+            ),
+            object_id=r.get("object_id"),
+            iterator_no=r.get("iterator_no") or "",
+        )
+        r_diag = r.setdefault("diag", {})
+        r_diag["upload_trace"] = list(self.last_upload_trace)
         return r
 
     # ---------- business orchestration ----------
@@ -1914,11 +2074,21 @@ class CaxaUploader:
                     series_product_name: str = "",
                     series_product_folder: str = ""):
         """Upload one item; the payload always comes from a staged copy."""
+        self._reset_upload_trace()
         code = drawing_bundle.normalize_code(item["code"])
         name = str(item.get("name") or "").strip()
         machine = drawing_bundle.normalize_code(item.get("machine"))
         kind = str(item.get("kind") or "")
         relation_type = relations.normalize_link_type(relation_type)
+        self._trace_upload(
+            "item_start",
+            code=code,
+            name=name,
+            machine=machine,
+            kind=kind,
+            relation_type=relation_type,
+            explicit_parent=explicit_parent,
+        )
         if not os.path.exists(item.get("file_path") or item.get("page_pdf") or ""):
             raise CaxaError("文件不存在: %s" % (item.get("file_path") or item.get("page_pdf")))
 
@@ -1930,6 +2100,12 @@ class CaxaUploader:
             staged = self._stage_item(item, file_name)
         else:
             file_name = staged.file_name
+        self._trace_upload(
+            "staged",
+            file_name=file_name,
+            size=int(getattr(staged, "size", 0) or 0),
+            sha256=str(getattr(staged, "sha256", "") or "").lower(),
+        )
 
         product = None
         machine_part = None
@@ -1950,6 +2126,17 @@ class CaxaUploader:
                     create_part=may_create,
                     product_name=series_product_name,
                     product_folder=series_product_folder,
+                )
+                self._trace_upload(
+                    "machine_resolved",
+                    product_id=(product or {}).get("object_id"),
+                    machine_part_id=(machine_part or {}).get("object_id"),
+                    created_new_part=bool(
+                        (machine_part or {}).get("created_new_part")
+                    ),
+                    link_failed=bool(
+                        (machine_part or {}).get("link_failed")
+                    ),
                 )
             except MachineMissing:
                 if kind in ("process_doc", "machine_drawing"):

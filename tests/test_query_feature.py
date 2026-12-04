@@ -122,6 +122,9 @@ class QueryLogicTests(unittest.TestCase):
                         "object_id": 2,
                         "class_id": 1003,
                         "name": "Z03.01.pdf",
+                        "reference": True,
+                        "link_object_id": 501,
+                        "link_class_id": 1068,
                     },
                     {
                         "object_id": 3,
@@ -143,6 +146,35 @@ class QueryLogicTests(unittest.TestCase):
         self.assertEqual(len(grouped["process"]), 1)
         self.assertEqual(len(grouped["model_3d"]), 1)
         self.assertEqual(len(grouped["other"]), 1)
+        self.assertTrue(grouped["process"][0]["reference"])
+        self.assertEqual(grouped["process"][0]["link_object_id"], 501)
+        self.assertTrue(query_logic.is_process_document(grouped["process"][0]))
+        self.assertEqual(
+            query_logic.document_relation_color(grouped["process"][0]),
+            "#9a5b13",
+        )
+        self.assertEqual(
+            query_logic.document_relation_color(grouped["drawing"][0]),
+            "#1d6f42",
+        )
+        self.assertTrue(
+            query_logic.is_03_machine_part({"identity": "03.TEST.TARGET"})
+        )
+        self.assertTrue(
+            query_logic.is_process_borrow_target_part(
+                {"identity": "02.TEST.HALF"}
+            )
+        )
+        self.assertTrue(
+            query_logic.is_process_borrow_target_part(
+                {"identity": "03.TEST.TARGET"}
+            )
+        )
+        self.assertFalse(
+            query_logic.is_process_borrow_target_part(
+                {"identity": "01.TEST.PART"}
+            )
+        )
         self.assertEqual(query_logic.format_file_size(2048), "2.0 KB")
         self.assertTrue(query_logic.is_pdf_document(grouped["drawing"][0]))
 
@@ -247,6 +279,30 @@ class QueryLogicTests(unittest.TestCase):
             "a_b_图_(2).pdf",
         )
 
+    def test_export_latest_only_keeps_newest_logical_document(self):
+        part = {"identity": "03.TEST"}
+        old = {
+            "object_id": 10,
+            "class_id": 1003,
+            "draw_no": "Z03.TEST",
+            "name": "Z03.TEST.pdf",
+            "iterator_no": "b.2",
+            "creation_date": "2026-12-01 09:00:00",
+        }
+        new = {
+            "object_id": 11,
+            "class_id": 1003,
+            "draw_no": "Z03.TEST",
+            "name": "Z03.TEST.pdf",
+            "iterator_no": "b.3",
+            "creation_date": "2026-12-04 09:00:00",
+        }
+        selected, removed = query_logic.select_latest_export_documents(
+            [(part, old), (part, new)]
+        )
+        self.assertEqual(removed, 1)
+        self.assertEqual(selected[0][1]["object_id"], 11)
+
 
 class FakeBridge:
     def __init__(self):
@@ -258,8 +314,8 @@ class FakeBridge:
         self.login_calls.append((server_ip, server_port, user, password))
         return {"ok": True}
 
-    def call(self, command, timeout=0):
-        self.calls.append((dict(command), timeout))
+    def call(self, command, timeout=0, idempotent=None):
+        self.calls.append((dict(command), timeout, idempotent))
         if command["cmd"] == "search_parts_sql":
             keyword = str(command["keyword"]).casefold()
             rows = [
@@ -313,6 +369,14 @@ class FakeBridge:
                 "ok": True,
                 "file_path": path,
                 "file_size": 10,
+            }
+        if command["cmd"] == "borrow_process_document":
+            return {
+                "ok": True,
+                "borrowed": True,
+                "already_present": False,
+                "target_identity": "03.TEST.TARGET",
+                "link_id": 501,
             }
         raise AssertionError("unexpected command: %r" % command)
 
@@ -473,6 +537,35 @@ class QueryServiceTests(unittest.TestCase):
             )
             service.close()
             self.assertTrue(bridge.stopped)
+
+    def test_borrow_process_document_is_non_idempotent_eap_write(self):
+        with _support.temp_dir("query_borrow_") as cache_root:
+            bridge = FakeBridge()
+            service = CaxaQueryService(
+                bridge_factory=lambda: bridge,
+                cache_root=cache_root,
+            )
+            service.connect(
+                {
+                    "server_ip": "offline.invalid",
+                    "server_port": 8900,
+                    "user": "query-user",
+                    "password": "",
+                }
+            )
+            result = service.borrow_process_document(
+                100,
+                {"object_id": 202, "class_id": 1003, "name": "Z03.TEST.pdf"},
+                200,
+            )
+            service.close()
+        self.assertTrue(result["borrowed"])
+        command, _timeout, idempotent = bridge.calls[0]
+        self.assertEqual(command["cmd"], "borrow_process_document")
+        self.assertEqual(command["source_part_id"], 100)
+        self.assertEqual(command["target_part_id"], 200)
+        self.assertEqual(command["document_id"], 202)
+        self.assertIs(idempotent, False)
 
     def test_query_cancel_stops_in_flight_bridge(self):
         with _support.temp_dir("query_cancel_") as cache_root:

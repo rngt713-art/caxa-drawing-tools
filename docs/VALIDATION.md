@@ -282,6 +282,69 @@
 - 验证：328 项单元测试、Qt 前端 17 项、`compileall` 通过。
 - 预览 EXE `v1.4.0-qt6-preview.8` 重建及 12 秒启动冒烟通过。
 
+### 2.12 2026-12-04 工艺文档跨整机借用
+
+- 需求：查询页 `CappDocument` 支持 `Ctrl` / `Shift` 多选，右键“借用”后切换到
+  目标 `02.*` 半成品或 `03.*` 整机“工艺文档”页签，再右键“粘贴”；只新建
+  借用关系，不复制、移动、升版或重新上传文件，也不提供归属粘贴。没有借用
+  内容时不显示“粘贴”。
+- EAP 方法已通过程序集元数据确认：`IEAPPartEntity.ReferenceToMe()` 对
+  `IEAPDrawingEntity` 执行 `LifecycleControl.Reference(..., "DrawingInPart",
+  ..., true)`，与借用零件使用相同的 `Reference=True` 语义。
+- helper 新增 `borrow_process_document`，只接受 ClassID `1003`、`02.*`
+  或 `03.*` 目标 Part；已有借用按 no-op 成功，已有归属冲突阻止，写后刷新并回读
+  `DrawingInPart / Reference=True`，不能确认时标记 uncertain。
+- 查询文档接口新增 `reference/link_object_id/link_class_id`；文档颜色沿用
+  设计树关系色，`Reference=False` 为绿色、`Reference=True` 为橙色。
+- 粘贴完成刷新文档后强制切回“工艺文档”页签，便于立即核对成功项。
+- 上传页未勾选待上传图纸、但存在手工借用计划时，“开始上传”自动转到既有
+  `start_manual_borrow()`，只执行关系写入；不新增独立按钮。
+- 离线验证：
+  - 单元测试 `333` 项通过；
+  - 独立验收 `19` 项、边界/C# 源码验收 `9` 项通过；
+  - 真实 Tk UI `49` 项、工艺专用 Tk UI `2` 项通过；
+  - `python -m compileall -q app tests` 通过；
+  - helper x86 重编成功；
+  - Qt6 预览 EXE 重建及 12 秒启动冒烟通过。
+- 当前工件：
+  - helper 源码 SHA-256
+    `5531cb545e02a80393040551eb87c4be736b0aafe674293c91f6f8da284d1e3e`
+  - helper EXE SHA-256
+    `4a8210c81cd9fc4bddf5cb9d4e74cf054e9c59ddde7372f2b7d438c836b6fc72`
+  - `outputs/release-v1.4.0-qt6-preview.15/CAXA-Drawing-Uploader-v1.4.0-qt6-preview.15.exe`
+    SHA-256
+    `08204fbfe8a8cb308779a8d4ce06aae04858b03c05af43c581973ac1ec3a56ef`
+- 仍待真实 CAXA 小批验证：来源文档关系回读、目标已有借用 no-op、目标已有
+  归属阻止、绿色显示和 `Reference=True` 现场证据。
+
+### 2.13 2026-12-04 新文档上传回读误判
+
+- 现场 journal SHA-256：
+  `6807dc58a55bd928966092a7654ced00ea52e902b1f2b266853a50bfd6fdd907`
+- 最新任务 `T20261204113108-4f9861` 的 journal 只保留每个文档最终 upsert
+  状态；目标 `Z03.HG.020100A-11P02` 最终记录为
+  `CappDocument / 15354 / b.2 / 已确认成功`，没有保留中间尝试次数。
+- 现场实际结果是最终判定成功，没有进入待核实；journal 的 upsert 结构也没有
+  保留中间尝试，当前不能据此确定三份版本的产生原因。
+- 本轮不修改上传成功/待核实或重试逻辑，只扩展上传全流程 trace。下一次复现后
+  依据完整时间线判断是重复 helper 调用、重复批内条目、人工重试还是 CAXA 写入
+  行为。
+- trace 已落地：记录 staging、机械解析、上传前图纸列表、helper 调用耗时与原始
+  返回、写后版次回读、类型校验和最终成功事件；成功 journal 的 `detail` 同时
+  保存 `upload_diag` 与 `upload_trace`。
+- 新版“导出诊断包”已包含 `journal/journal.sqlite3` 和
+  `logs/ui_upload_log.txt`，复现时必须使用包含本轮 trace 的预览包导出诊断包；
+  旧版生成的诊断包不包含这些事件。
+- 回归：全量单元测试 `335` 项、独立验收 `19`、边界/C# 验收 `9` 项通过。
+
+### 2.14 2026-12-04 打包导出路径与最新版本
+
+- 打包导出记住上次选择的基础目录；下次打开优先使用，目录不存在时回退桌面/
+ 用户目录。
+- 新增默认勾选的“只导出最新版本”：同一 `ClassID + 图号` 多条记录时按
+  创建时间、iterator 数字、Object ID 排序保留最新一条；关闭后维持全部导出。
+- 定向回归覆盖配置合并与路径回填、最新记录选择；Qt 导出夹具测试通过。
+
 ## 3. 真机验证状态矩阵
 
 下表区分**历史版本已在工作机/抓包验证过的功能**与**在 `79e5c28` 修改后仍待工作机小批验证的内容**：

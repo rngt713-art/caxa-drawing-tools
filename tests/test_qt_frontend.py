@@ -20,9 +20,16 @@ HAS_PYPDFIUM2 = importlib.util.find_spec("pypdfium2") is not None
 if HAS_PYSIDE6:
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     import shiboken6
-    from PySide6.QtCore import QPoint, Qt
+    from PySide6.QtCore import QItemSelectionModel, QPoint, Qt
     from PySide6.QtTest import QTest
-    from PySide6.QtWidgets import QApplication, QDialog, QMessageBox, QTreeWidgetItem, QWidget
+    from PySide6.QtWidgets import (
+        QAbstractItemView,
+        QApplication,
+        QDialog,
+        QMessageBox,
+        QTreeWidgetItem,
+        QWidget,
+    )
 
     import qt_main
     from caxa.bridge import CaxaError
@@ -468,6 +475,34 @@ class QtFrontendTests(unittest.TestCase):
                 page.shutdown()
                 page.deleteLater()
 
+    def test_start_upload_routes_manual_only_borrow_without_pdfs(self):
+        page = QtUploadPage()
+        try:
+            page.ip_edit.setText("192.0.2.10")
+            page.user_edit.setText("tester")
+            self.assertTrue(
+                page._add_relation(
+                    "03.HW.001",
+                    "04.EXISTING.ONLY",
+                    link_type="borrow",
+                    source="manual",
+                    manual_override=True,
+                    link_only=True,
+                    refresh=False,
+                )
+            )
+            page.normalize_and_precheck()
+            self.assertIn(
+                "无需图纸规范或预检",
+                page.status_label.text(),
+            )
+            with patch.object(page, "start_manual_borrow") as manual_borrow:
+                page.start_upload()
+            manual_borrow.assert_called_once_with()
+        finally:
+            page.shutdown()
+            page.deleteLater()
+
     @unittest.skipUnless(HAS_PYPDFIUM2, "requires pypdfium2 for PDF rendering")
     def test_query_page_fixture_search_cache_preview_and_export(self):
         with _support.temp_dir("qt_query_") as root:
@@ -500,7 +535,17 @@ class QtFrontendTests(unittest.TestCase):
                     for act in page.document_menu.actions()
                     if not act.isSeparator()
                 ]
-                self.assertEqual(labels, ["查看", "工作版本", "流程", "复制图纸"])
+                self.assertEqual(
+                    labels,
+                    [
+                        "查看",
+                        "工作版本",
+                        "流程",
+                        "借用",
+                        "粘贴",
+                        "复制图纸",
+                    ],
+                )
 
                 page.identity_combo.setCurrentText("01.QT.ROOT")
                 self.assertTrue(page.search())
@@ -1111,29 +1156,49 @@ class QtFrontendTests(unittest.TestCase):
                 cache_root=os.path.join(root, "cache"),
             )
             try:
-                dlg = QtExportDrawingsDialog(
-                    None,
-                    service=svc,
-                    root_identity="01.QT.ROOT",
-                    settings={"server_ip": "offline-fixture", "server_port": 1, "user": "u", "password": ""},
-                )
-                try:
-                    self.assertTrue(dlg.code_list_panel.isHidden())
-                    dlg.paste_list_button.click()
-                    self.assertTrue(dlg._scope_radios["code_list"].isChecked())
-                    self.assertFalse(dlg.code_list_panel.isHidden())
-                    dlg.code_list_edit.setPlainText("01.QT.ROOT\n01.MISSING")
-                    self.assertEqual(dlg.code_list_count_label.text(), "已识别 2 个图号")
-                    dlg.output_dir_edit.setText(str(export_dir))
-                    dlg._start_export()
-                    done = _wait_until(
-                        self.app, lambda: not dlg._running, timeout=8.0
+                with (
+                    patch(
+                        "config.load",
+                        return_value={"last_export_dir": str(export_dir)},
+                    ),
+                    patch("config.save") as save_config,
+                ):
+                    dlg = QtExportDrawingsDialog(
+                        None,
+                        service=svc,
+                        root_identity="01.QT.ROOT",
+                        settings={"server_ip": "offline-fixture", "server_port": 1, "user": "u", "password": ""},
                     )
-                    self.assertTrue(done)
-                    self.assertIn("成功 1 份", dlg.progress_label.text())
-                    self.assertIn("01.MISSING", dlg.result_log.toPlainText())
-                finally:
-                    dlg.deleteLater()
+                    try:
+                        self.assertEqual(
+                            dlg.output_dir_edit.text(),
+                            str(export_dir),
+                        )
+                        self.assertTrue(dlg.latest_only_check.isChecked())
+                        self.assertTrue(dlg.code_list_panel.isHidden())
+                        dlg.paste_list_button.click()
+                        self.assertTrue(dlg._scope_radios["code_list"].isChecked())
+                        self.assertFalse(dlg.code_list_panel.isHidden())
+                        dlg.code_list_edit.setPlainText("01.QT.ROOT\n01.MISSING")
+                        self.assertEqual(
+                            dlg.code_list_count_label.text(),
+                            "已识别 2 个图号",
+                        )
+                        dlg._start_export()
+                        done = _wait_until(
+                            self.app, lambda: not dlg._running, timeout=8.0
+                        )
+                        self.assertTrue(done)
+                        self.assertIn("成功 1 份", dlg.progress_label.text())
+                        self.assertIn(
+                            "01.MISSING", dlg.result_log.toPlainText()
+                        )
+                        self.assertEqual(
+                            save_config.call_args.args[0]["last_export_dir"],
+                            str(export_dir),
+                        )
+                    finally:
+                        dlg.deleteLater()
             finally:
                 svc.close()
 
@@ -1202,6 +1267,116 @@ class QtFrontendTests(unittest.TestCase):
             finally:
                 if shiboken6.isValid(win):
                     win.deleteLater()
+
+    def test_query_process_documents_support_multiselect_borrow_and_relation_colors(self):
+        page = QtQueryPage()
+        try:
+            page._navigation = {
+                "part": {
+                    "object_id": 100,
+                    "identity": "03.SOURCE.MACHINE",
+                    "name": "来源整机",
+                }
+            }
+            page._fill_documents(
+                [
+                    {
+                        "object_id": 201,
+                        "class_id": 1003,
+                        "class_name": "CappDocument",
+                        "name": "A.pdf",
+                        "file_type": "PDF",
+                        "file_state": "发布",
+                        "reference": False,
+                    },
+                    {
+                        "object_id": 202,
+                        "class_id": 1003,
+                        "class_name": "CappDocument",
+                        "name": "B.pdf",
+                        "file_type": "PDF",
+                        "file_state": "发布",
+                        "reference": True,
+                    },
+                ]
+            )
+            table = page._doc_tables["process"]
+            self.assertEqual(
+                table.selectionMode(),
+                QAbstractItemView.SelectionMode.ExtendedSelection,
+            )
+            table.blockSignals(True)
+            table.selectRow(0)
+            table.selectionModel().select(
+                table.model().index(1, 0),
+                QItemSelectionModel.SelectionFlag.Select
+                | QItemSelectionModel.SelectionFlag.Rows,
+            )
+            table.blockSignals(False)
+            menu_pos = table.visualItemRect(table.item(0, 0)).center()
+            page._show_document_menu(
+                "process", table, menu_pos, execute=False
+            )
+            self.assertFalse(page._paste_borrow_menu_available)
+            page._borrow_menu_documents = page._selected_documents_from_table(
+                table
+            )
+            page._borrow_selected_documents()
+            clipboard = page._borrowed_document_clipboard or {}
+            self.assertEqual(
+                {row["object_id"] for row in clipboard["documents"]},
+                {201, 202},
+            )
+            self.assertEqual(clipboard["source_part"]["object_id"], 100)
+            page._show_document_menu(
+                "process", table, menu_pos, execute=False
+            )
+            self.assertTrue(page._paste_borrow_menu_available)
+
+            own_entry = page._document_items[(1003, 201)]
+            borrow_entry = page._document_items[(1003, 202)]
+            own_color = own_entry[1].item(
+                own_entry[2].row(), 1
+            ).foreground().color().name()
+            borrow_color = borrow_entry[1].item(
+                borrow_entry[2].row(), 1
+            ).foreground().color().name()
+            self.assertEqual(own_color, "#1d6f42")
+            self.assertEqual(borrow_color, "#9a5b13")
+
+            page._on_paste_borrow_done(
+                {
+                    "succeeded": [{"document": {"object_id": 201}}],
+                    "failures": [],
+                    "uncertain": False,
+                    "target_id": 100,
+                    "documents": [
+                        {
+                            "object_id": 301,
+                            "class_id": 1002,
+                            "class_name": "Drawing",
+                            "name": "C.pdf",
+                            "file_type": "PDF",
+                            "reference": False,
+                        },
+                        {
+                            "object_id": 302,
+                            "class_id": 1003,
+                            "class_name": "CappDocument",
+                            "name": "D.pdf",
+                            "file_type": "PDF",
+                            "reference": True,
+                        },
+                    ],
+                }
+            )
+            self.assertIs(
+                page.doc_tabs.currentWidget(),
+                page._doc_tables["process"],
+            )
+        finally:
+            page.shutdown()
+            page.deleteLater()
 
     def test_query_page_nav_request_cache_race_and_settings_error_reset(self):
         import threading

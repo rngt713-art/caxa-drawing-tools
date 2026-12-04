@@ -29,6 +29,18 @@
 - `f27ac2c` 已将产品节点改为按显示名称排序；零件仍按图号排序。
 - 查询属性表支持鼠标拖选和显式复制菜单；复用上传页配置发起查询时保存上传页
   当前连接设置，并合并最新配置文件，避免覆盖查询页设置。
+- 工艺文档支持 `Ctrl` / `Shift` 多选，右键“借用”后切换到目标 `02.*`
+  半成品或 `03.*` 整机“工艺文档”页签并右键“粘贴”；通过 EAP
+  `ReferenceToMe` 创建 `DrawingInPart / Reference=True`，不复制文件。
+  粘贴后停留工艺文档页；已有借用按 no-op，已有归属阻止，写后必须回读。
+  归属/借用文档沿用设计树绿色/橙色关系色。
+- 上传页只有手工借用计划、没有待上传 PDF 时，“开始上传”自动走关系专用流程，
+  不要求文件，也不新增入口。
+- 新文档重复版次问题尚未定性：现场最终判定成功而非待核实，因此本轮不回改
+  上传判定逻辑，只记录上传前查询、helper 原始返回、写后回读和 journal 状态
+  的完整结构化 trace，等待下一次复现。
+- 打包导出记忆 `last_export_dir`，并新增默认勾选的“只导出最新版本”；同图号
+  多条记录按创建时间/版次/Object ID 取舍。
 - 关键能力：PySide6 上传/查询页、逐级设计树、账号隔离 SQLite 缓存、查询结果
   反向定位、图号/名称混合查询、查询取消、脱敏诊断包、ERP/Excel 图号清单导出
   和设计树排序。
@@ -48,13 +60,13 @@
   `BUSINESS_REQUIREMENTS.md` 已写明，不得扩展为通用 SQL 接口。
 - 当前预览工件：
   - helper 源码 SHA-256
-    `20759128b187235865ec0a91896751fdba08956821308821a9e5701fdaef1807`
+    `5531cb545e02a80393040551eb87c4be736b0aafe674293c91f6f8da284d1e3e`
   - helper EXE SHA-256
-    `bdba92c8e4daab7d572a019ec8802449772836ee71a10ae92e92026cb743befb`
+    `4a8210c81cd9fc4bddf5cb9d4e74cf054e9c59ddde7372f2b7d438c836b6fc72`
   - 当前本地预览 EXE：
-    `outputs/release-v1.4.0-qt6-preview.8/CAXA-Drawing-Uploader-v1.4.0-qt6-preview.8.exe`
+    `outputs/release-v1.4.0-qt6-preview.15/CAXA-Drawing-Uploader-v1.4.0-qt6-preview.15.exe`
   - 预览 EXE SHA-256
-    `9a087d30feec53d3e37fab860ea04514a5fcbdb6feb3a3408d1bab11b0fb5929`
+    `08204fbfe8a8cb308779a8d4ce06aae04858b03c05af43c581973ac1ec3a56ef`
 - 下一步按 [`BUILD_AND_TEST.md`](BUILD_AND_TEST.md) §4.3 完成现场小批验收；
   详细证据见 [`VALIDATION.md`](VALIDATION.md) §1.1、§2.5、§2.6。
 

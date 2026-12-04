@@ -400,6 +400,40 @@ class CaxaQueryService:
         )
         return query_logic.normalize_documents(response)
 
+    def borrow_process_document(
+        self,
+        source_part_id: int,
+        document: dict,
+        target_part_id: int,
+    ) -> dict:
+        """Borrow a CappDocument to a 02 half-product or 03 machine via EAP."""
+        source_id = int(source_part_id or 0)
+        target_id = int(target_part_id or 0)
+        document_id = int(document.get("object_id") or 0)
+        class_id = int(document.get("class_id") or 0)
+        if source_id <= 0:
+            raise QueryServiceError("来源零件 ID 无效")
+        if target_id <= 0:
+            raise QueryServiceError("目标整机 ID 无效")
+        if document_id <= 0:
+            raise QueryServiceError("工艺文档 ID 无效")
+        if class_id != 1003:
+            raise QueryServiceError("只有工艺文档（ClassID 1003）允许借用")
+        response = self._call(
+            {
+                "cmd": "borrow_process_document",
+                "source_part_id": source_id,
+                "target_part_id": target_id,
+                "document_id": document_id,
+                "class_id": class_id,
+            },
+            timeout=180.0,
+            idempotent=False,
+        )
+        if response.get("borrowed") is not True:
+            raise QueryServiceError("CAXA 未确认工艺文档借用关系")
+        return response
+
     def product_folders(self) -> list[dict]:
         response = self._call(
             {"cmd": "product_folder_index"},
@@ -849,6 +883,7 @@ class CaxaQueryService:
         layout: str,
         write_manifest: bool,
         create_zip: bool,
+        latest_only: bool,
         cancel_event: threading.Event | None,
         progress_callback,
         extra_records: list[dict] | None = None,
@@ -910,6 +945,13 @@ class CaxaQueryService:
                     skipped_count += 1
             if track_no_doc_parts and matched_for_part == 0:
                 no_doc_codes.append(part_entry["identity"])
+
+        version_duplicates_skipped = 0
+        if latest_only:
+            matched_items, version_duplicates_skipped = (
+                query_logic.select_latest_export_documents(matched_items)
+            )
+            skipped_count += version_duplicates_skipped
 
         export_dir = base_dir / folder_prefix
         if export_dir.exists():
@@ -1082,6 +1124,7 @@ class CaxaQueryService:
             "matched_documents": total_matched,
             "exported_count": exported_count,
             "skipped_count": skipped_count,
+            "version_duplicates_skipped": version_duplicates_skipped,
             "failed_count": failed_count,
             "cancelled": cancelled,
             "errors": errors,
@@ -1101,6 +1144,7 @@ class CaxaQueryService:
         layout: str = "flat",
         write_manifest: bool = True,
         create_zip: bool = False,
+        latest_only: bool = False,
         max_depth: int = 20,
         cancel_event: threading.Event | None = None,
         progress_callback=None,
@@ -1235,6 +1279,7 @@ class CaxaQueryService:
             layout=layout,
             write_manifest=write_manifest,
             create_zip=create_zip,
+            latest_only=latest_only,
             cancel_event=cancel_event,
             progress_callback=progress_callback,
         )
@@ -1250,6 +1295,7 @@ class CaxaQueryService:
         layout: str = "flat",
         write_manifest: bool = True,
         create_zip: bool = False,
+        latest_only: bool = False,
         cancel_event: threading.Event | None = None,
         progress_callback=None,
     ) -> dict:
@@ -1415,6 +1461,7 @@ class CaxaQueryService:
             layout=layout,
             write_manifest=write_manifest,
             create_zip=create_zip,
+            latest_only=latest_only,
             cancel_event=cancel_event,
             progress_callback=progress_callback,
             extra_records=extra_records,

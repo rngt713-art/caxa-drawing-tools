@@ -125,6 +125,17 @@ app/
 - 墓碑使用当前 upsert 后的 operations 记录：同一关系重新挂接成功并写入
   `OP_OK` 后，旧墓碑自然失效，允许后续按新证据再次撤回。
 
+上传页“开始上传”在以下条件会自动转到既有 `start_manual_borrow()`：
+
+- 当前没有勾选任何带图号的待上传 PDF；
+- 方案中存在 `link_type=borrow` 且来源为手工计划、或子件不在本批图号中的
+  既有对象关系。
+
+该分支只调用 `apply_manual_borrows()`，只读查找已存在的父/子 Part 并写入
+`reference=True` 借用关系；不创建 Part、不检查 PDF 内容、不上传或升版文档。
+“规范并预检”遇到同一纯关系方案时只提示无需图纸预检，不弹阻断错误。不另设
+“仅建立借用关系”按钮。
+
 ---
 
 ## 6. `CaxaBridge` 与 `caxa_helper.exe`（`bridge.py`、`caxa_helper.cs`）
@@ -137,6 +148,14 @@ app/
   - 每次序列化前捕获异常、扩大 `JavaScriptSerializer.MaxJsonLength = int.MaxValue` 防大图纸树超限，并在异常退出路径确保 clean logout；
   - 写命令在 `Insert()`、`LinkSubPart`、物料更新或流程建链发生局部异常时统一输出结构化 `WriteError` 证据（`partial`/`uncertain`/已知对象 ID）；
   - 弹窗自动确认器使用 `_autoLock` 与受限查找 `FindOwnedWindowByTitle` 避免锁内死锁，严格校验 `Button` 控件类型、Win32 返回码与 UIA `SelectionItem`/`Toggle` 状态。
+- **新文档重复版次诊断**：当前不改变 `attached`、成功/待核实和重试逻辑，只增加
+  结构化 trace。每个上传项记录：
+  - 上传前 `part_drawings` 查询耗时、匹配文档及其 iterator/history；
+  - staging 文件名、大小、SHA-256 和 helper `upload` 调用开始/结束时间；
+  - helper 原始返回中的 `attached/method/object_id/class_id/iterator_no/partial`
+    及诊断字段；
+  - 写后刷新查询、目标文档定位、版次/历史比较和最终分类；
+  - journal 从 `OP_RUNNING` 到最终状态的关键转换。
 
 ---
 
@@ -322,3 +341,47 @@ app/
 - Qt/Tk 编辑窗口在结构校验通过后，如存在派生冲突会再次确认。确认后记录覆盖，
   后续预检和上传通过 `item_problems()` 接受；取消则留在编辑窗口。
 - 覆盖记录与当前图号和当前整机号绑定。任一值变化后旧记录失效，必须重新确认。
+
+## 13. 工艺文档跨整机借用
+
+- `query_part_documents` 从 `CompositeEntity.Link as IEAPPart2DrawingEntity`
+  返回 `reference`、`link_object_id`、`link_class_id`；查询表沿用设计树关系色：
+  `Reference=False` 为归属绿色，`Reference=True` 为借用橙色。
+- 服务层新增 `CaxaQueryService.borrow_process_document()`，命令
+  `borrow_process_document` 是单次非幂等写入，超时或响应丢失不得自动重放。
+- helper 的 `CmdBorrowProcessDocument` 只接受 `source_part_id`、
+  `target_part_id`、`document_id=1003`：
+  1. 从来源 Part 的 `GetAllMaterDrawing()` 中确认文档确实属于该来源；
+  2. 目标 `IdentityNo` 必须以 `02.` 或 `03.` 开头；
+  3. 通过 `document.GetLink(targetPart)` 检查已有关系，借用关系直接作为成功
+     no-op，归属关系阻止；
+  4. 调用目标 Part 的 `ReferenceToMe(document)`。CAXA EAP 内部执行
+     `LifecycleControl.Reference(targetRaw, "DrawingInPart", documentRaw, true)`；
+  5. 刷新目标 Part 与文档后再次 `GetLink()`，只有 `Reference=True` 才算成功。
+- Qt 工艺文档表启用 `ExtendedSelection`，支持 `Ctrl` / `Shift` 多选。来源表
+  右键“借用”只把文档和来源 Part 放入应用内借用剪贴板，不执行远端写。
+- 用户切换到目标 `02.*` 半成品或 `03.*` 整机后，在其“工艺文档”页签右键
+  “粘贴”；该操作只
+  执行借用写入，不提供归属粘贴，因此菜单不额外区分粘贴类型。
+- 借用剪贴板为空时，“粘贴”动作不加入可见右键菜单；只有成功执行过“借用”
+  后才显示。
+- 粘贴时逐个文档执行 `borrow_process_document`，任意一项结果不确定时停止后续
+  写入并提示人工核实；每次粘贴结束后清空借用剪贴板。
+- 前端只传对象 ID 和固定命令；目标整机 ID 由已登录查询会话的
+  `query_part_navigation` 解析。所有校验和关系写入仍在 helper 内再次执行。
+- 写入返回 false、关系回读不到或抛异常后是否已写入无法确认时，界面提示刷新
+  目标整机文档并人工核实，不提供自动重试。
+
+## 14. 打包导出路径与最新版本
+
+- `config.DEFAULTS` 新增 `last_export_dir`；`QtExportDrawingsDialog` 初始化时
+  读取该目录，存在则作为默认输出目录。
+- 点击“开始导出”并通过目录校验后，先合并当前配置并写入 `last_export_dir`，
+  失败或取消导出也不会忘记本次选择。
+- `latest_only` 从 Qt 选项传入 `export_drawings_package()` 和
+  `export_drawings_by_code_list()`。
+- `query_logic.select_latest_export_documents()` 按
+  `ClassID + DrawNo/名称提取图号` 分组，用创建时间、iterator 数字、
+  Object ID 依次排序，仅保留最新记录；被去除数量写入
+  `version_duplicates_skipped` 并计入过滤跳过。
+- 关闭选项时维持原行为：所有记录都导出，同名目标继续添加 `_(2)` 等唯一后缀。

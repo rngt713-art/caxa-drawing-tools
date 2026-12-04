@@ -205,6 +205,9 @@ class FixtureBridge:
             "redline": row.get("redline") or "",
             "file_size": 0,
             "template_file": row.get("template_file") or "",
+            "reference": bool(row.get("reference")),
+            "link_object_id": int(row.get("link_object_id") or 0),
+            "link_class_id": int(row.get("link_class_id") or 0),
         }
 
     def _find_document(self, drawing_id: int) -> dict | None:

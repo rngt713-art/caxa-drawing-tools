@@ -5110,6 +5110,22 @@ class CaxaHelper
                     { "file_size_source", fileSize > 0 ? "caxa_temp_metadata" : "" },
                     { "temp_file_path", tempPath }
                 };
+                try
+                {
+                    IEAPPart2DrawingEntity partLink =
+                        comp.Link as IEAPPart2DrawingEntity;
+                    row["reference"] =
+                        partLink != null && partLink.Reference;
+                    if (partLink != null)
+                    {
+                        row["link_object_id"] = partLink.ObjectID;
+                        row["link_class_id"] = partLink.ClassID;
+                    }
+                }
+                catch
+                {
+                    row["reference"] = false;
+                }
                 documents.Add(row);
             }
         }
@@ -5124,6 +5140,178 @@ class CaxaHelper
             { "documents", documents },
             { "errors", errors }
         });
+    }
+
+    static Dictionary<string, object> CmdBorrowProcessDocument(
+        Dictionary<string, object> a)
+    {
+        if (_svc == null || !_svc.HasLogin) return Err("not logged in");
+        int sourcePartId = Convert.ToInt32(a["source_part_id"]);
+        int targetPartId = Convert.ToInt32(a["target_part_id"]);
+        int documentId = Convert.ToInt32(a["document_id"]);
+        short classId = a.ContainsKey("class_id")
+            ? Convert.ToInt16(a["class_id"]) : (short)1003;
+        if (classId != 1003)
+            return Err("only CappDocument (1003) can be borrowed");
+
+        IEAPPartEntity sourcePart = _svc.GetPart(sourcePartId);
+        IEAPPartEntity targetPart = _svc.GetPart(targetPartId);
+        if (sourcePart == null)
+            return Err("source part not found: " + sourcePartId);
+        if (targetPart == null)
+            return Err("target part not found: " + targetPartId);
+        string targetIdentity = (targetPart.IdentityNo ?? "").Trim();
+        if (!targetIdentity.StartsWith(
+                "02.", StringComparison.OrdinalIgnoreCase) &&
+            !targetIdentity.StartsWith(
+                "03.", StringComparison.OrdinalIgnoreCase))
+        {
+            return Err(
+                "target must be a 02 half-product or 03 machine part: " +
+                targetIdentity);
+        }
+
+        IEAPDrawingEntity document = null;
+        try { sourcePart.Refresh(); }
+        catch { try { sourcePart.Retrieve(); } catch { } }
+        try
+        {
+            foreach (var comp in
+                sourcePart.GetAllMaterDrawing() ?? new CompositeEntity[0])
+            {
+                IEAPDrawingEntity candidate =
+                    comp.Entity as IEAPDrawingEntity;
+                if (candidate != null &&
+                    candidate.ObjectID == documentId &&
+                    candidate.ClassID == classId)
+                {
+                    document = candidate;
+                    break;
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            return Err(
+                "source document binding could not be read: " +
+                ex.Message);
+        }
+        if (document == null)
+        {
+            return Err(
+                "CappDocument is not linked to source part: " +
+                documentId);
+        }
+
+        IEAPPart2DrawingEntity before = null;
+        try
+        {
+            document.Refresh();
+            before = document.GetLink(targetPart);
+        }
+        catch
+        {
+            try { targetPart.Refresh(); } catch { }
+            try { before = document.GetLink(targetPart); }
+            catch (Exception ex)
+            {
+                return Err(
+                    "existing document relation could not be checked: " +
+                    ex.Message);
+            }
+        }
+        if (before != null)
+        {
+            if (before.Reference)
+            {
+                return Ok(new Dictionary<string, object>
+                {
+                    { "source_part_id", sourcePartId },
+                    { "target_part_id", targetPartId },
+                    { "target_identity", targetIdentity },
+                    { "document_id", documentId },
+                    { "class_id", classId },
+                    { "borrowed", true },
+                    { "already_present", true },
+                    { "link_id", before.ObjectID },
+                    { "link_class_id", before.ClassID }
+                });
+            }
+            return Err(
+                "CappDocument is already owned by target machine: " +
+                targetIdentity);
+        }
+
+        bool referenced = false;
+        Exception writeError = null;
+        try
+        {
+            referenced = targetPart.ReferenceToMe(document);
+        }
+        catch (Exception ex)
+        {
+            writeError = ex;
+        }
+
+        IEAPPart2DrawingEntity after = null;
+        try
+        {
+            try { targetPart.Refresh(); }
+            catch { try { targetPart.Retrieve(); } catch { } }
+            try { document.Refresh(); }
+            catch { try { document.Retrieve(); } catch { } }
+            after = document.GetLink(targetPart);
+        }
+        catch (Exception ex)
+        {
+            return WriteError(
+                "borrow relation could not be verified: " + ex.Message,
+                "borrow_process_document:verify",
+                new Dictionary<string, object>
+                {
+                    { "source_part", sourcePartId },
+                    { "target_part", targetPartId },
+                    { "document", documentId },
+                    { "class_id", classId }
+                },
+                documentId,
+                (writeError ?? ex).ToString());
+        }
+        if (after != null && after.Reference)
+        {
+            return Ok(new Dictionary<string, object>
+            {
+                { "source_part_id", sourcePartId },
+                { "target_part_id", targetPartId },
+                { "target_identity", targetIdentity },
+                { "document_id", documentId },
+                { "class_id", classId },
+                { "borrowed", true },
+                { "already_present", false },
+                { "link_id", after.ObjectID },
+                { "link_class_id", after.ClassID },
+                { "reference_method", "ReferenceToMe" }
+            });
+        }
+
+        return WriteError(
+            referenced
+                ? "CAXA reported success but the borrowed relation was not found"
+                : "CAXA did not confirm the borrowed relation",
+            "borrow_process_document:after_write",
+            new Dictionary<string, object>
+            {
+                { "source_part", sourcePartId },
+                { "target_part", targetPartId },
+                { "document", documentId },
+                { "class_id", classId },
+                { "reference_returned", referenced },
+                { "link_found", after != null },
+                { "link_reference",
+                    after == null ? (object)null : after.Reference }
+            },
+            documentId,
+            writeError == null ? null : writeError.ToString());
     }
 
     static Dictionary<string, object> CmdDownloadDocumentVersion(
@@ -6326,6 +6514,8 @@ class CaxaHelper
                                     resp = CmdQueryPartNavigation(req); break;
                                 case "query_part_documents":
                                     resp = CmdQueryPartDocuments(req); break;
+                                case "borrow_process_document":
+                                    resp = CmdBorrowProcessDocument(req); break;
                                 case "download_document_version":
                                     resp = CmdDownloadDocumentVersion(req); break;
                                 case "drawing_workflows":
