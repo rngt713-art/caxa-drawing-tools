@@ -236,7 +236,7 @@ def apply_upload_result(items: list[dict], result_manifest: dict) -> int:
         source = by_code.get(code)
         if source is None:
             continue
-        for key in ("status", "note", "target", "caxa_path", "drawing_id", "class_name", "class_id"):
+        for key in ("status", "note", "target", "caxa_path", "drawing_id", "class_name", "class_id", "iterator_no"):
             if key in source:
                 item[key] = source[key]
         merged += 1
@@ -309,6 +309,7 @@ def apply_precheck_items(items: list[dict], result_manifest: dict) -> int:
         ):
             if key in source:
                 item[key] = source[key]
+        item["prechecked"] = True
         merged += 1
     return merged
 
@@ -317,20 +318,22 @@ def invalidate_successes(items: list[dict], reason: str) -> int:
     """Another account/server or an edited item must not keep a success state."""
     changed = 0
     for item in items:
+        item.pop("prechecked", None)
         if item.get("status") == ITEM_DONE or item.get("drawing_id"):
             item["status"] = ITEM_PENDING
             item["note"] = reason
-            for key in ("drawing_id", "class_name", "class_id", "caxa_path", "target"):
+            for key in ("drawing_id", "class_name", "class_id", "iterator_no", "caxa_path", "target"):
                 item.pop(key, None)
             changed += 1
     return changed
 
 
 def invalidate_item(item: dict, reason: str = "条目已修改，需重新上传") -> bool:
+    item.pop("prechecked", None)
     if item.get("status") == ITEM_DONE or item.get("drawing_id"):
         item["status"] = ITEM_PENDING
         item["note"] = reason
-        for key in ("drawing_id", "class_name", "class_id", "caxa_path", "target"):
+        for key in ("drawing_id", "class_name", "class_id", "iterator_no", "caxa_path", "target"):
             item.pop(key, None)
         return True
     return False

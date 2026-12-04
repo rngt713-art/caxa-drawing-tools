@@ -29,6 +29,7 @@ from PySide6.QtWidgets import (
     QPlainTextEdit,
     QProgressBar,
     QPushButton,
+    QSplitter,
     QVBoxLayout,
     QWidget,
 )
@@ -52,9 +53,11 @@ from upload_core import (
 from version import __version__
 
 from qt_ui import LINK_TYPE_LABEL
+from qt_ui.upload_design_tree import UploadDesignTreePanel
 from qt_ui.upload_dialogs import (
     AddRelationDialog,
     EditItemDialog,
+    PendingEvidenceDialog,
     ask_workflow_process_id,
     choose_pending_recovery_action,
 )
@@ -71,6 +74,7 @@ class QtUploadPage(QWidget):
 
     _log_signal = Signal(str)
     locateCodeRequested = Signal(str)
+    viewUploadedVersionRequested = Signal(object)
     caxaWriteCompleted = Signal(dict)
 
     def __init__(self, parent=None):
@@ -89,6 +93,7 @@ class QtUploadPage(QWidget):
         self._closed = False
         self._last_identity: tuple[str, int, str] | None = None
         self._last_result: dict | None = None
+        self._last_precheck_info: dict | None = None
         self._series_product_required_codes: set[str] = set()
         self._batch_id = ""
 
@@ -137,6 +142,11 @@ class QtUploadPage(QWidget):
             self.tree.cancel_inline_edit()
         except Exception:
             pass
+        if hasattr(self, "side_design_tree"):
+            try:
+                self.side_design_tree.shutdown()
+            except Exception:
+                pass
 
     # ------------------------------------------------------------------
     # UI Construction
@@ -248,6 +258,15 @@ class QtUploadPage(QWidget):
             action_row.addWidget(btn)
             self.action_buttons.append(btn)
 
+        self.toggle_design_tree_button = QPushButton("显示设计树", plan_card)
+        self.toggle_design_tree_button.setCheckable(True)
+        self.toggle_design_tree_button.setChecked(False)
+        self.toggle_design_tree_button.setToolTip(
+            "在右侧展开可拖宽、可收起的 CAXA 只读设计树，与上传清单同屏联动"
+        )
+        self.toggle_design_tree_button.toggled.connect(self.set_design_tree_visible)
+        action_row.addWidget(self.toggle_design_tree_button)
+
         plan_layout.addLayout(action_row)
 
         self.tree = UploadTreeWidget(plan_card)
@@ -261,7 +280,24 @@ class QtUploadPage(QWidget):
         )
         tree_hint.setObjectName("MutedLabel")
         plan_layout.addWidget(tree_hint)
-        root.addWidget(plan_card, 1)
+
+        self.workspace_splitter = QSplitter(Qt.Orientation.Horizontal, self)
+        self.workspace_splitter.addWidget(plan_card)
+        self.side_design_tree = UploadDesignTreePanel(
+            self.workspace_splitter,
+            settings_provider=self.current_connection_settings,
+        )
+        self.side_design_tree.collapseRequested.connect(
+            lambda: self.set_design_tree_visible(False)
+        )
+        self.side_design_tree.addExternalNodesRequested.connect(
+            self.add_external_nodes
+        )
+        self.side_design_tree.hide()
+        self.workspace_splitter.addWidget(self.side_design_tree)
+        self.workspace_splitter.setStretchFactor(0, 3)
+        self.workspace_splitter.setStretchFactor(1, 2)
+        root.addWidget(self.workspace_splitter, 1)
 
         # --- Bottom Status & Collapsible Log Card ---
         status_card = QFrame(self)
@@ -368,9 +404,17 @@ class QtUploadPage(QWidget):
         self.tree.normalizeRequested.connect(lambda: self.normalize_filenames())
         self.tree.deleteDrawingsRequested.connect(self.delete_selected_drawings)
         self.tree.locateInQueryRequested.connect(self.locateCodeRequested.emit)
+        self.tree.viewUploadedVersionRequested.connect(self.view_uploaded_version)
+        self.tree.viewPendingEvidenceRequested.connect(self.view_pending_evidence)
         self.tree.removeExternalNodeRequested.connect(self.remove_external_node)
         self.tree.warningRequested.connect(
             lambda title, msg: QMessageBox.warning(self, title, msg)
+        )
+        self.tree.itemSelectionChanged.connect(
+            self._sync_side_design_tree_selection
+        )
+        self.tree.currentItemChanged.connect(
+            lambda _cur, _prev: self._sync_side_design_tree_selection()
         )
 
     def _set_settings_visible(self, visible: bool) -> None:
@@ -817,6 +861,70 @@ class QtUploadPage(QWidget):
             series_product_required_codes=self._series_product_required_codes,
             external_nodes=self.external_nodes,
         )
+        self._sync_side_design_tree_plan()
+
+    def set_design_tree_visible(self, visible: bool) -> None:
+        show = bool(visible)
+        if hasattr(self, "toggle_design_tree_button"):
+            self.toggle_design_tree_button.blockSignals(True)
+            try:
+                self.toggle_design_tree_button.setChecked(show)
+                self.toggle_design_tree_button.setText(
+                    "收起设计树" if show else "显示设计树"
+                )
+            finally:
+                self.toggle_design_tree_button.blockSignals(False)
+        if not hasattr(self, "side_design_tree"):
+            return
+        self.side_design_tree.setVisible(show)
+        if show:
+            total = max(800, self.workspace_splitter.width())
+            left_w = int(total * 0.62)
+            self.workspace_splitter.setSizes([left_w, max(280, total - left_w)])
+            self.side_design_tree.ensure_initialized(sync_if_stale=True)
+            self._sync_side_design_tree_plan()
+            self._sync_side_design_tree_selection()
+
+    def _sync_side_design_tree_plan(self) -> None:
+        if not hasattr(self, "side_design_tree"):
+            return
+        self.side_design_tree.sync_planned_nodes(
+            self.items,
+            self.relations,
+            self.external_nodes,
+            self._last_precheck_info,
+        )
+
+    def _sync_side_design_tree_selection(self) -> None:
+        if (
+            not hasattr(self, "side_design_tree")
+            or self.side_design_tree.isHidden()
+        ):
+            return
+        code = self._selected_target_code_for_tree()
+        self.side_design_tree.locate_upload_target(
+            code,
+            self.items,
+            self.relations,
+            self.external_nodes,
+            self._last_precheck_info,
+        )
+
+    def _selected_target_code_for_tree(self) -> str:
+        cur = self.tree.currentItem()
+        if cur is not None:
+            meta = self.tree.node_meta(cur)
+            if meta.get("relation") and isinstance(meta.get("relation"), dict):
+                rel_child = drawing_bundle.normalize_code(
+                    meta["relation"].get("child_code")
+                )
+                if rel_child:
+                    return rel_child
+            for key in ("code", "product_code"):
+                val = drawing_bundle.normalize_code(meta.get(key))
+                if val:
+                    return val
+        return drawing_bundle.normalize_code(self.tree.selected_code())
 
     def _batch_codes(self) -> set[str]:
         return {
@@ -1111,6 +1219,7 @@ class QtUploadPage(QWidget):
             manifest_path, bundle = drawing_bundle.load_bundle(path)
             self.tree.cancel_inline_edit()
             self._series_product_required_codes.clear()
+            self._last_precheck_info = None
             self.manifest_path = manifest_path
             self.bundle = bundle
             self._ensure_batch_id()
@@ -1817,6 +1926,7 @@ class QtUploadPage(QWidget):
     def _note_identity(self, settings: dict) -> None:
         key = ui_logic.identity_key(settings)
         if self._last_identity is not None and key != self._last_identity:
+            self._last_precheck_info = None
             changed = ui_logic.invalidate_successes(
                 self.items, "服务器/账号已变更，需重新上传"
             )
@@ -2088,10 +2198,12 @@ class QtUploadPage(QWidget):
     def _on_precheck_done(self, snapshot: dict, info: dict) -> None:
         if self._closed:
             return
+        self._last_precheck_info = dict(info) if isinstance(info, dict) else {}
         ui_logic.apply_precheck_items(self.items, snapshot)
         ui_logic.apply_relation_result(self.relations, snapshot)
         self.set_busy(False)
         self.refresh_tree()
+        self._sync_side_design_tree_selection()
 
         products = list(info.get("machine_products") or [])
         existing_products = sum(1 for row in products if row["exists"])
@@ -2853,7 +2965,11 @@ class QtUploadPage(QWidget):
                 QMessageBox.information(self, "待核实结果", "没有待核实的操作。")
                 return
 
-            action, selected = choose_pending_recovery_action(self, pending_tasks)
+            action, selected = choose_pending_recovery_action(
+                self,
+                pending_tasks,
+                on_inspect_evidence=self._open_pending_evidence_for_operation,
+            )
             if action == "cancel":
                 return
 
@@ -2982,23 +3098,7 @@ class QtUploadPage(QWidget):
 
         def ensure_verifier(task: dict) -> RecoveryVerifier:
             nonlocal verifier, verifier_key
-            key = (
-                str(task.get("server") or ""),
-                int(task.get("port") or settings["port"]),
-                str(task.get("login_user") or ""),
-            )
-            if key[0] and key[0] != settings["ip"]:
-                raise RecoveryEvidenceError(
-                    "待核实任务属于服务器 %s，请先切换到该服务器" % key[0]
-                )
-            if key[1] and key[1] != int(settings["port"]):
-                raise RecoveryEvidenceError(
-                    "待核实任务属于端口 %s，请先切换端口" % key[1]
-                )
-            if key[2] and key[2] != settings["user"]:
-                raise RecoveryEvidenceError(
-                    "待核实任务属于账号 %s，请先切换到该账号" % key[2]
-                )
+            key = self._validate_recovery_account(task, settings)
             if verifier is not None and verifier_key != key:
                 verifier.close()
                 verifier = None
@@ -3112,9 +3212,289 @@ class QtUploadPage(QWidget):
             self, "待核实结果", "%s: %s" % (type(exc).__name__, exc)
         )
 
+    @staticmethod
+    def _validate_recovery_account(
+        task: dict, settings: dict
+    ) -> tuple[str, int, str]:
+        """Validate task server/port/user against active upload settings."""
+        key = (
+            str(task.get("server") or ""),
+            int(task.get("port") or settings["port"]),
+            str(task.get("login_user") or ""),
+        )
+        if key[0] and key[0] != settings["ip"]:
+            raise RecoveryEvidenceError(
+                "待核实任务属于服务器 %s，请先切换到该服务器" % key[0]
+            )
+        if key[1] and key[1] != int(settings["port"]):
+            raise RecoveryEvidenceError(
+                "待核实任务属于端口 %s，请先切换端口" % key[1]
+            )
+        if key[2] and key[2] != settings["user"]:
+            raise RecoveryEvidenceError(
+                "待核实任务属于账号 %s，请先切换到该账号" % key[2]
+            )
+        return key
+
+    def _resolve_uploaded_version_payload(self, item: dict) -> dict:
+        """Build payload to locate exact uploaded iteration, hydrating from journal."""
+        code = drawing_bundle.normalize_code(item.get("code"))
+        part_code = code[1:] if (item.get("kind") == "process_doc" and len(code) > 1) else code
+        drawing_id = item.get("drawing_id")
+        class_id = item.get("class_id")
+        class_name = str(item.get("class_name") or "").strip()
+        iterator_no = str(item.get("iterator_no") or "").strip()
+
+        if code and (not drawing_id or not iterator_no or class_id in (None, "")):
+            settings: dict = {}
+            try:
+                settings = self._build_settings()
+            except ui_logic.SettingsError:
+                settings = {}
+            journal = None
+            try:
+                journal = journal_module.TaskJournal()
+                candidates: list[dict] = []
+                if self.bundle is not None and settings:
+                    try:
+                        digest = content_digest(self.bundle, settings)
+                        candidates.extend(
+                            journal.tasks_for_digest(
+                                digest=digest,
+                                server=str(settings.get("ip") or ""),
+                                port=int(settings.get("port") or 0),
+                                user=str(settings.get("user") or ""),
+                            )
+                        )
+                    except Exception:
+                        pass
+                if not candidates:
+                    candidates.extend(journal.list_tasks(limit=80))
+                matched_op = None
+                for task in candidates:
+                    if settings and (
+                        (task.get("server") and task.get("server") != settings.get("ip"))
+                        or (task.get("login_user") and task.get("login_user") != settings.get("user"))
+                    ):
+                        continue
+                    op = journal.confirmed_uploads(task["task_id"]).get(code)
+                    if op:
+                        matched_op = op
+                        break
+                if matched_op is not None:
+                    if not drawing_id and matched_op.get("remote_id"):
+                        drawing_id = matched_op.get("remote_id")
+                    if class_id in (None, "") and matched_op.get("class_id") not in (None, ""):
+                        class_id = matched_op.get("class_id")
+                    if not class_name and matched_op.get("class_name"):
+                        class_name = str(matched_op.get("class_name") or "").strip()
+                    if not iterator_no and matched_op.get("iterator_no"):
+                        iterator_no = str(matched_op.get("iterator_no") or "").strip()
+            except Exception:
+                pass
+            finally:
+                if journal is not None:
+                    journal.close()
+
+        try:
+            drawing_id_int = int(drawing_id or 0) or None
+        except (TypeError, ValueError):
+            drawing_id_int = None
+        try:
+            class_id_int = int(class_id) if class_id not in (None, "") else None
+        except (TypeError, ValueError):
+            class_id_int = None
+
+        return {
+            "code": code,
+            "part_code": part_code,
+            "name": str(item.get("name") or "").strip(),
+            "target": str(item.get("target") or "").strip(),
+            "drawing_id": drawing_id_int,
+            "class_id": class_id_int,
+            "class_name": class_name,
+            "iterator_no": iterator_no,
+        }
+
+    def view_uploaded_version(self, item: dict | None = None) -> None:
+        if not isinstance(item, dict):
+            return
+        payload = self._resolve_uploaded_version_payload(item)
+        if not payload.get("drawing_id") and not payload.get("code"):
+            QMessageBox.warning(
+                self,
+                "查看本次上传",
+                "未找到该图纸的已确认上传记录或图号。",
+            )
+            return
+        self.viewUploadedVersionRequested.emit(payload)
+
+    def _find_pending_operation_for_target(
+        self, target: dict
+    ) -> tuple[dict, dict] | None:
+        kind = str(target.get("kind") or "").strip()
+        code = drawing_bundle.normalize_code(
+            target.get("code") or (target.get("item") or {}).get("code")
+        )
+        parent_code = drawing_bundle.normalize_code(
+            target.get("parent_code")
+            or (target.get("relation") or {}).get("parent_code")
+        )
+        child_code = drawing_bundle.normalize_code(
+            target.get("child_code")
+            or (target.get("relation") or {}).get("child_code")
+        )
+
+        active_digest = None
+        if self.bundle is not None:
+            try:
+                active_digest = content_digest(self.bundle, self._build_settings())
+            except Exception:
+                active_digest = None
+
+        journal = None
+        try:
+            journal = journal_module.TaskJournal()
+            tasks = journal.list_tasks_with_pending_operations()
+            if active_digest:
+                tasks.sort(
+                    key=lambda t: 0 if t.get("digest") == active_digest else 1
+                )
+            for task in tasks:
+                for op in journal.pending_operations(task["task_id"]):
+                    op_kind = str(op.get("kind") or "").strip()
+                    if kind == "upload" and op_kind == "upload":
+                        op_code = drawing_bundle.normalize_code(
+                            op.get("item_code") or op.get("key")
+                        )
+                        if code and op_code == code:
+                            return task, op
+                    elif kind == "relation" and op_kind == "relation":
+                        op_p = drawing_bundle.normalize_code(op.get("parent_code"))
+                        op_c = drawing_bundle.normalize_code(op.get("child_code"))
+                        if parent_code and child_code and (op_p, op_c) == (parent_code, child_code):
+                            return task, op
+        except Exception:
+            return None
+        finally:
+            if journal is not None:
+                journal.close()
+        return None
+
+    def view_pending_evidence(self, target: dict | None = None) -> PendingEvidenceDialog | None:
+        if not isinstance(target, dict):
+            return None
+        found = self._find_pending_operation_for_target(target)
+        if found is not None:
+            task, operation = found
+        else:
+            kind = str(target.get("kind") or "upload").strip()
+            code = drawing_bundle.normalize_code(
+                target.get("code") or (target.get("item") or {}).get("code")
+            )
+            parent_code = drawing_bundle.normalize_code(
+                target.get("parent_code")
+                or (target.get("relation") or {}).get("parent_code")
+            )
+            child_code = drawing_bundle.normalize_code(
+                target.get("child_code")
+                or (target.get("relation") or {}).get("child_code")
+            )
+            task = {"task_id": "(当前视图)", "server": "", "port": "", "login_user": ""}
+            if kind == "relation":
+                rel = target.get("relation") or {}
+                operation = {
+                    "kind": "relation",
+                    "key": "%s->%s" % (parent_code, child_code),
+                    "parent_code": parent_code,
+                    "child_code": child_code,
+                    "link_type": str(rel.get("link_type") or ""),
+                    "status": str(rel.get("link_status") or "待核实"),
+                    "error": str(rel.get("note") or ""),
+                }
+            else:
+                it = target.get("item") or {}
+                operation = {
+                    "kind": "upload",
+                    "key": code,
+                    "item_code": code,
+                    "status": str(it.get("status") or "待核实"),
+                    "error": str(it.get("note") or ""),
+                }
+        return self._open_pending_evidence_for_operation(
+            task, operation, item_hint=target.get("item")
+        )
+
+    def _open_pending_evidence_for_operation(
+        self,
+        task: dict,
+        operation: dict,
+        *,
+        item_hint: dict | None = None,
+        modal: bool = True,
+    ) -> PendingEvidenceDialog:
+        account_error = ""
+        settings: dict | None = None
+        try:
+            settings = self._build_settings()
+            self._validate_recovery_account(task, settings)
+        except (ui_logic.SettingsError, RecoveryEvidenceError) as exc:
+            account_error = str(exc)
+
+        current_item = item_hint if isinstance(item_hint, dict) else None
+        if current_item is None and str(operation.get("kind") or "") == "upload":
+            op_code = drawing_bundle.normalize_code(
+                operation.get("item_code") or operation.get("key")
+            )
+            current_item = next(
+                (
+                    dict(row)
+                    for row in self.items
+                    if drawing_bundle.normalize_code(row.get("code")) == op_code
+                ),
+                None,
+            )
+
+        def _inspect() -> dict:
+            assert settings is not None
+            self._validate_recovery_account(task, settings)
+            journal = journal_module.TaskJournal()
+            verifier = None
+            try:
+                verifier = RecoveryVerifier.connect(
+                    ui_logic.account_from(settings),
+                    journal,
+                    log=self.log,
+                )
+                return verifier.inspect_operation_evidence(
+                    operation,
+                    item=current_item,
+                    process_instance_id=operation.get("remote_id"),
+                )
+            finally:
+                if verifier is not None:
+                    try:
+                        verifier.close()
+                    except Exception:
+                        pass
+                journal.close()
+
+        dlg = PendingEvidenceDialog(
+            task,
+            operation,
+            inspect_fn=_inspect if not account_error else None,
+            account_error=account_error,
+            parent=self,
+        )
+        if modal:
+            dlg.exec()
+        return dlg
+
     def clear_log(self) -> None:
         self.log_edit.clear()
 
     def apply_theme(self) -> None:
         self.tree.apply_theme()
+        if hasattr(self, "side_design_tree"):
+            self.side_design_tree.apply_theme()
         self.refresh_tree()

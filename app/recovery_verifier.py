@@ -194,6 +194,42 @@ def _candidate_label(candidate: dict) -> str:
     )
 
 
+def extract_upload_baseline(row: dict) -> dict[str, object]:
+    """Read-only extraction of stored before-write version and history count."""
+    baseline = _append_baseline(row)
+    if isinstance(baseline, dict):
+        return {
+            "before_history_count": baseline.get("before_history_count"),
+            "before_iterator_no": str(baseline.get("before_iterator_no") or "").strip(),
+            "append_iteration": True,
+        }
+    payload = _detail(row)
+    attempt = payload.get("attach_attempt")
+    if isinstance(attempt, dict):
+        return {
+            "before_history_count": _optional_nonnegative_int(
+                attempt.get("before_history_count")
+            ),
+            "before_iterator_no": str(
+                attempt.get("before_iterator_no") or ""
+            ).strip(),
+            "append_iteration": bool(attempt.get("append_iteration")),
+        }
+    result = payload.get("result")
+    if not isinstance(result, dict):
+        result = payload
+    diag = result.get("diag")
+    if not isinstance(diag, dict):
+        diag = {}
+    return {
+        "before_history_count": _optional_nonnegative_int(
+            diag.get("before_history_count")
+        ),
+        "before_iterator_no": str(diag.get("before_iterator_no") or "").strip(),
+        "append_iteration": bool(diag.get("append_iteration_requested")),
+    }
+
+
 class RecoveryVerifier:
     def __init__(self, bridge, uploader, *, log=print):
         self.bridge = bridge
@@ -362,6 +398,211 @@ class RecoveryVerifier:
         return {
             "process_state": state,
             "linked_document_ids": sorted(observed),
+        }
+
+    def inspect_upload_evidence(
+        self, row: dict, item: dict | None = None
+    ) -> dict:
+        """Strictly read-only CAXA evidence readback for a pending upload row."""
+        baseline = extract_upload_baseline(row)
+        code = drawing_bundle.normalize_code(
+            row.get("item_code") or row.get("key")
+        )
+        pending_status = str(row.get("status") or "待核实").strip() or "待核实"
+        part_code = upload_part_code(code, item) if drawing_bundle.is_valid_code(code) else ""
+        target_name = expected_target_filename(row, item)
+        expected_class = (
+            expected_document_class(code, item)
+            if drawing_bundle.is_valid_code(code)
+            else 0
+        )
+
+        candidates_summary: list[dict] = []
+        current_iterator = ""
+        current_history_count = None
+        part_found = False
+        readback_error = ""
+
+        if drawing_bundle.is_valid_code(code):
+            try:
+                part = self.uploader.find_part(part_code)
+                if part and part.get("object_id"):
+                    part_found = True
+                    drawings = self.uploader.part_drawings(
+                        int(part["object_id"]), strict=True, refresh=True
+                    )
+                    if drawings is None:
+                        readback_error = "CAXA 图纸列表回读失败"
+                    else:
+                        matching = [
+                            d for d in drawings if _candidate_matches(d, code)
+                        ]
+                        for cand in matching:
+                            cls_id = int(cand.get("class_id") or 0)
+                            hist_cnt = _optional_nonnegative_int(
+                                cand.get("history_count")
+                            )
+                            itr = str(cand.get("iterator_no") or "").strip()
+                            candidates_summary.append(
+                                {
+                                    "object_id": cand.get("object_id"),
+                                    "class_id": cls_id,
+                                    "class_name": document_type_label(cls_id)
+                                    if cls_id
+                                    else str(cand.get("class_name") or ""),
+                                    "file_name": _candidate_filename(cand),
+                                    "draw_no": str(cand.get("draw_no") or "").strip(),
+                                    "iterator_no": itr,
+                                    "history_count": hist_cnt,
+                                }
+                            )
+            except Exception as exc:
+                readback_error = str(exc)
+
+        check_ok = False
+        check_message = ""
+        verified_evidence: dict = {}
+        try:
+            verified_evidence = self.verify_upload(row, item)
+            check_ok = True
+            check_message = recovery_evidence_summary(row, verified_evidence)
+            current_iterator = str(verified_evidence.get("iterator_no") or "").strip()
+            matched_id = int(verified_evidence.get("remote_id") or 0)
+            for cand in candidates_summary:
+                if int(cand.get("object_id") or 0) == matched_id:
+                    current_history_count = cand.get("history_count")
+                    break
+        except Exception as exc:
+            check_ok = False
+            check_message = str(exc)
+
+        if not current_iterator and len(candidates_summary) == 1:
+            current_iterator = str(candidates_summary[0].get("iterator_no") or "").strip()
+            current_history_count = candidates_summary[0].get("history_count")
+        elif not current_iterator and candidates_summary:
+            preferred = [
+                c
+                for c in candidates_summary
+                if expected_class and int(c.get("class_id") or 0) == expected_class
+            ] or candidates_summary
+            if len(preferred) == 1:
+                current_iterator = str(preferred[0].get("iterator_no") or "").strip()
+                current_history_count = preferred[0].get("history_count")
+
+        return {
+            "kind": "upload",
+            "subject": code or str(row.get("key") or ""),
+            "part_code": part_code,
+            "part_found": part_found,
+            "target_filename": target_name,
+            "pending_status": pending_status,
+            "phase": str(row.get("phase") or ""),
+            "error": str(row.get("error") or ""),
+            "before_iterator_no": baseline["before_iterator_no"],
+            "before_history_count": baseline["before_history_count"],
+            "append_iteration": baseline["append_iteration"],
+            "current_iterator_no": current_iterator,
+            "current_history_count": current_history_count,
+            "candidates": candidates_summary,
+            "readback_ok": check_ok,
+            "readback_summary": check_message or readback_error or "未取得只读回读结论",
+            "read_only": True,
+        }
+
+    def inspect_relation_evidence(self, row: dict) -> dict:
+        """Strictly read-only CAXA evidence readback for a pending relation row."""
+        parent = drawing_bundle.normalize_code(row.get("parent_code"))
+        child = drawing_bundle.normalize_code(row.get("child_code"))
+        pending_status = str(row.get("status") or "待核实").strip() or "待核实"
+        check_ok = False
+        check_message = ""
+        try:
+            evidence = self.verify_relation(row)
+            check_ok = True
+            check_message = recovery_evidence_summary(row, evidence)
+        except Exception as exc:
+            check_ok = False
+            check_message = str(exc)
+        return {
+            "kind": "relation",
+            "subject": ("%s ← %s" % (parent, child)) if (parent and child) else str(row.get("key") or ""),
+            "parent_code": parent,
+            "child_code": child,
+            "link_type": str(row.get("link_type") or ""),
+            "pending_status": pending_status,
+            "phase": str(row.get("phase") or ""),
+            "error": str(row.get("error") or ""),
+            "before_iterator_no": "",
+            "before_history_count": None,
+            "current_iterator_no": "",
+            "current_history_count": None,
+            "candidates": [],
+            "readback_ok": check_ok,
+            "readback_summary": check_message,
+            "read_only": True,
+        }
+
+    def inspect_workflow_evidence(
+        self, row: dict, process_instance_id=None
+    ) -> dict:
+        """Strictly read-only CAXA evidence readback for a pending workflow row."""
+        pending_status = str(row.get("status") or "待核实").strip() or "待核实"
+        check_ok = False
+        check_message = ""
+        try:
+            evidence = self.verify_workflow(row, process_instance_id=process_instance_id)
+            check_ok = True
+            check_message = recovery_evidence_summary(row, evidence)
+        except Exception as exc:
+            check_ok = False
+            check_message = str(exc)
+        pid = str(process_instance_id or row.get("remote_id") or "").strip()
+        return {
+            "kind": "workflow",
+            "subject": ("流程实例 %s" % pid) if pid else "审核打印流程",
+            "pending_status": pending_status,
+            "phase": str(row.get("phase") or ""),
+            "error": str(row.get("error") or ""),
+            "before_iterator_no": "",
+            "before_history_count": None,
+            "current_iterator_no": "",
+            "current_history_count": None,
+            "candidates": [],
+            "readback_ok": check_ok,
+            "readback_summary": check_message,
+            "read_only": True,
+        }
+
+    def inspect_operation_evidence(
+        self,
+        row: dict,
+        *,
+        item: dict | None = None,
+        process_instance_id=None,
+    ) -> dict:
+        kind = str(row.get("kind") or "").strip()
+        if kind == "upload":
+            return self.inspect_upload_evidence(row, item=item)
+        if kind == "relation":
+            return self.inspect_relation_evidence(row)
+        if kind == "workflow":
+            return self.inspect_workflow_evidence(
+                row, process_instance_id=process_instance_id
+            )
+        return {
+            "kind": kind,
+            "subject": str(row.get("key") or ""),
+            "pending_status": str(row.get("status") or "待核实"),
+            "phase": str(row.get("phase") or ""),
+            "error": str(row.get("error") or ""),
+            "before_iterator_no": "",
+            "before_history_count": None,
+            "current_iterator_no": "",
+            "current_history_count": None,
+            "candidates": [],
+            "readback_ok": False,
+            "readback_summary": "不支持的操作类型：%s" % kind,
+            "read_only": True,
         }
 
 

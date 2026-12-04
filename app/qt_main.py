@@ -62,6 +62,9 @@ class MainWindow(QMainWindow):
         self.tabs.addTab(self.query_page, "图纸查询")
         self.tabs.currentChanged.connect(self._on_tab_changed)
         self.upload_page.locateCodeRequested.connect(self._locate_code_in_query)
+        self.upload_page.viewUploadedVersionRequested.connect(
+            self._open_uploaded_version_in_query
+        )
         self.upload_page.caxaWriteCompleted.connect(
             self.query_page.sync_after_caxa_write
         )
@@ -223,6 +226,10 @@ class MainWindow(QMainWindow):
     def _locate_code_in_query(self, code: str) -> None:
         self.tabs.setCurrentWidget(self.query_page)
         self.query_page.locate_and_view_code(code)
+
+    def _open_uploaded_version_in_query(self, payload: dict) -> None:
+        self.tabs.setCurrentWidget(self.query_page)
+        self.query_page.open_uploaded_version(payload)
 
     def closeEvent(self, event) -> None:  # noqa: N802
         if self.upload_page.is_busy():
