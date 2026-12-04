@@ -89,6 +89,11 @@ class DiagnosticsTests(unittest.TestCase):
                 json.dumps({"last_check_success": True, "auth_token": "tok"}),
                 encoding="utf-8",
             )
+            auto_confirm_log = root_path / "caxa_autoconfirmer.log"
+            auto_confirm_log.write_text(
+                "2026-12-04 16:24:45 duplicate dialog inactive\n",
+                encoding="utf-8",
+            )
 
             tree_dir = root_path / "design_tree"
             cache = design_tree.DesignTreeCache(
@@ -109,6 +114,7 @@ class DiagnosticsTests(unittest.TestCase):
                 journal_path=j_path,
                 design_tree_dir=tree_dir,
                 update_dir=upd_dir,
+                auto_confirm_log=auto_confirm_log,
             )
             self.assertTrue(out_zip.is_file())
             self.assertGreater(len(res["included"]), 5)
@@ -122,6 +128,7 @@ class DiagnosticsTests(unittest.TestCase):
                 self.assertIn("logs/update_error.log", names)
                 self.assertIn("logs/update_state.json", names)
                 self.assertIn("logs/ui_upload_log.txt", names)
+                self.assertIn("logs/caxa_autoconfirmer.log", names)
                 self.assertIn("design_tree/sample.sqlite3", names)
                 self.assertIn("manifest.json", names)
 

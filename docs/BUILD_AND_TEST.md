@@ -138,6 +138,10 @@ python .\app\upload_main.py
 Get-Content "$env:TEMP\caxa_autoconfirmer.log" -Tail 50
 ```
 
+导出的诊断包现在也包含 `logs/caxa_autoconfirmer.log`。若升版长时间停在
+“执行中”，先检查其中是否有唯一窗口命中、`visible_after`、`is_foreground`
+以及单选框状态，避免只凭界面现象判断。
+
 ### 4.2 核心真机验收用例表
 
 | 编号 | 测试场景 | 关键操作与核对要点 | 预期通过标准 |
