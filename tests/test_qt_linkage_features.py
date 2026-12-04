@@ -22,7 +22,7 @@ HAS_PYPDFIUM2 = importlib.util.find_spec("pypdfium2") is not None
 
 if HAS_PYSIDE6:
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-    from PySide6.QtCore import Qt
+    from PySide6.QtCore import QPoint, Qt
     from PySide6.QtGui import QColor, QImage
     from PySide6.QtWidgets import QApplication, QDialog, QTreeWidgetItem
 
@@ -32,6 +32,7 @@ if HAS_PYSIDE6:
     import qt_main
     import recovery_verifier
     import upload_ui_logic as ui_logic
+    from upload_core import content_digest
     from qt_ui import LIGHT_PALETTE, DARK_PALETTE, PALETTE, set_active_palette
     from qt_ui.query_dialogs import QtUpgradeDrawingDialog
     from qt_ui.query_page import QtQueryPage
@@ -199,6 +200,22 @@ class TestUpgradeCompareSideBySide(unittest.TestCase, _IsolatedEnvMixin):
         set_active_palette("light")
         self._exit_isolated_env()
 
+    def test_compare_does_not_substitute_another_document(self):
+        selected = {"object_id": 901, "class_id": 1003}
+        other_type = {"object_id": 901, "class_id": 1002}
+        other_doc = {"object_id": 902, "class_id": 1003}
+        self.assertIsNone(
+            QtUpgradeDrawingDialog._find_selected_document(
+                [other_type, other_doc], selected
+            )
+        )
+        self.assertIs(
+            QtUpgradeDrawingDialog._find_selected_document(
+                [other_type, selected], selected
+            ),
+            selected,
+        )
+
     def test_scanner_pdf_direct_upload_and_side_by_side_stale_guard(self):
         scanner_pdf = _write_mini_pdf(self.root / "20261205123456.pdf")
         fake_service = _FakeCompareService(self.root)
@@ -226,6 +243,7 @@ class TestUpgradeCompareSideBySide(unittest.TestCase, _IsolatedEnvMixin):
             upload_settings=upload_settings,
             service_provider=lambda: fake_service,
             query_settings=query_settings,
+            current_document={"object_id": 901, "class_id": 1002},
             target_part_id=201,
         )
         try:
@@ -247,6 +265,9 @@ class TestUpgradeCompareSideBySide(unittest.TestCase, _IsolatedEnvMixin):
             self.assertTrue(dlg.caxa_compare_panel.isHidden())
             self.assertIn("本地待上传 PDF", dlg.local_source_label.text())
             self.assertIn("20261205123456.pdf", dlg.local_source_label.text())
+            self.assertTrue(
+                _wait_until(self.app, lambda: bool(dlg.preview_widget.preview_path))
+            )
 
             dlg.compare_toggle_button.setChecked(True)
             _pump_events(self.app)
@@ -261,6 +282,7 @@ class TestUpgradeCompareSideBySide(unittest.TestCase, _IsolatedEnvMixin):
             self.assertIn("01.10.01.001", dlg.caxa_meta_label.text())
             self.assertIn("Drawing", dlg.caxa_meta_label.text())
             self.assertIn("b.3", dlg.caxa_meta_label.text())
+            self.assertIn(("download_version", (901, 1)), fake_service.calls)
 
             # 3. Late callback for an old request/target must not overwrite after target switch or close.
             stale_req_id = dlg._caxa_request_id
@@ -271,6 +293,7 @@ class TestUpgradeCompareSideBySide(unittest.TestCase, _IsolatedEnvMixin):
                 target_name="底座",
                 target_kind="component",
                 target_filename="01.10.01.002 底座.pdf",
+                current_document={"object_id": 902, "class_id": 1002},
                 target_part_id=202,
             )
             ok2 = _wait_until(
@@ -416,14 +439,7 @@ class TestUploadVersionAndPendingEvidence(unittest.TestCase, _IsolatedEnvMixin):
                 }
 
             def work_versions(self, part_id: int, doc: dict):
-                return (
-                    [
-                        {"object_id": 5001, "iterator_no": "a.1", "creator": "u1", "file_size": 100},
-                        {"object_id": 5002, "iterator_no": "a.2", "creator": "u1", "file_size": 120},
-                        {"object_id": 5004, "iterator_no": "a.4", "creator": "u2", "file_size": 140},
-                    ],
-                    [],
-                )
+                raise AssertionError("history fallback must not fetch all version files")
 
             def download_version(self, doc: dict, *, version_object_id=None) -> str:
                 downloaded_calls.append((int(doc.get("object_id") or 0), version_object_id))
@@ -442,7 +458,7 @@ class TestUploadVersionAndPendingEvidence(unittest.TestCase, _IsolatedEnvMixin):
         page.reuse_check.setChecked(False)
         page.query_ip_edit.setText("127.0.0.1")
         page.query_port_edit.setText("8900")
-        page.query_user_edit.setText("tester")
+        page.query_user_edit.setText("read-only-test-user")
         try:
             # Exact iteration A.2 opens object_id 5002 even though CAXA latest is now a.4.
             page.open_uploaded_version(
@@ -453,6 +469,8 @@ class TestUploadVersionAndPendingEvidence(unittest.TestCase, _IsolatedEnvMixin):
                     "class_id": 1002,
                     "class_name": "Drawing",
                     "iterator_no": "a.2",
+                    "server": "127.0.0.1",
+                    "port": 8900,
                 }
             )
             ok = _wait_until(
@@ -484,17 +502,68 @@ class TestUploadVersionAndPendingEvidence(unittest.TestCase, _IsolatedEnvMixin):
             )
             self.assertTrue(ok2)
             self.assertIn("本次版次未能精确定位", page.lower_title_label.text())
-            self.assertEqual(page.versions_table.rowCount(), 3)
+            self.assertEqual(page.versions_table.rowCount(), 4)
+            self.assertEqual(downloaded_calls, [(9001, 5002)])
+
+            with patch("qt_ui.query_page.QMessageBox.warning") as warning:
+                page.open_uploaded_version({"drawing_id": 9001, "port": 8901})
+            warning.assert_called_once()
+            self.assertIn("8901", page.status_label.text())
+            self.assertEqual(downloaded_calls, [(9001, 5002)])
+        finally:
+            page.shutdown()
+            page.deleteLater()
+
+    def test_uploaded_document_rejects_different_id_or_class(self):
+        payload = {"drawing_id": 9001, "class_id": 1002, "code": "01.10.01.001"}
+        for wrong_document in (
+            {"object_id": 9002, "class_id": 1002, "draw_no": payload["code"]},
+            {"object_id": 9001, "class_id": 1003, "draw_no": payload["code"]},
+        ):
+            with self.subTest(document=wrong_document):
+                self.assertIsNone(QtQueryPage._match_uploaded_document([wrong_document], payload))
+
+    def test_upgrade_context_menu_requires_a_concrete_document(self):
+        upload_page = SimpleNamespace(is_busy=lambda: False)
+        page = QtQueryPage(upload_page=upload_page)
+        try:
+            self.assertFalse(any("为此图纸升版" in a.text() for a in page.design_menu.actions()))
+            doc = {"object_id": 9001, "class_id": 1002, "name": "支架.pdf", "file_type": "pdf"}
+            page._navigation = {"part": {"object_id": 301, "identity": "01.10.01.001"}}
+            page._fill_documents([doc])
+            table = page._doc_tables["drawing"]
+            table.blockSignals(True)
+            try:
+                table.setCurrentCell(0, 0)
+                table.selectRow(0)
+                with patch.object(table, "itemAt", return_value=table.item(0, 0)):
+                    page._show_document_menu("drawing", table, QPoint(0, 0), execute=False)
+            finally:
+                table.blockSignals(False)
+            self.assertTrue(page._doc_upgrade_action.isVisible())
+            self.assertTrue(page._doc_upgrade_action.isEnabled())
+            with patch.object(page, "_upgrade_selected_drawing") as upgrade:
+                page._document_action("upgrade")
+                self.assertEqual(upgrade.call_args.kwargs["current_document"]["object_id"], 9001)
+                self.assertEqual(upgrade.call_args.kwargs["target_part_id"], 301)
+
+            page._navigation = {"part": {"object_id": 0, "identity": "01.10.01.001"}}
+            with patch.object(table, "itemAt", return_value=table.item(0, 0)):
+                page._show_document_menu("drawing", table, QPoint(0, 0), execute=False)
+            self.assertFalse(page._doc_upgrade_action.isVisible())
         finally:
             page.shutdown()
             page.deleteLater()
 
     def test_upload_tree_context_menus_and_readonly_pending_evidence(self):
         # Create a journal with 1 confirmed legacy upload (no iterator_no/class_id) + 1 pending upload.
+        batch = {"batch_id": "active-batch"}
+        connection = {"ip": "127.0.0.1", "port": 8900, "user": "tester"}
+        digest = content_digest(batch, connection)
         j = journal_module.TaskJournal()
         try:
             task_ok = j.create_task(
-                digest="dig-legacy",
+                digest=digest,
                 server="127.0.0.1",
                 port=8900,
                 user="tester",
@@ -513,7 +582,7 @@ class TestUploadVersionAndPendingEvidence(unittest.TestCase, _IsolatedEnvMixin):
             )
 
             task_pend = j.create_task(
-                digest="dig-pend",
+                digest=digest,
                 server="127.0.0.1",
                 port=8900,
                 user="tester",
@@ -530,7 +599,7 @@ class TestUploadVersionAndPendingEvidence(unittest.TestCase, _IsolatedEnvMixin):
                 },
                 ensure_ascii=False,
             )
-            j.record_operation(
+            pending_upload = j.record_operation(
                 task_pend["task_id"],
                 "upload",
                 "01.10.01.020",
@@ -558,6 +627,7 @@ class TestUploadVersionAndPendingEvidence(unittest.TestCase, _IsolatedEnvMixin):
         page.ip_edit.setText("127.0.0.1")
         page.port_edit.setText("8900")
         page.user_edit.setText("tester")
+        page.bundle = batch
         page.items = [
             {
                 "code": "01.10.01.010",
@@ -596,6 +666,7 @@ class TestUploadVersionAndPendingEvidence(unittest.TestCase, _IsolatedEnvMixin):
             resolved_payload = page._resolve_uploaded_version_payload(page.items[0])
             self.assertEqual(resolved_payload["drawing_id"], 8801)
             self.assertEqual(resolved_payload["iterator_no"], "")
+            self.assertEqual(resolved_payload["port"], 8900)
 
             emitted = []
             page.viewUploadedVersionRequested.connect(emitted.append)
@@ -619,12 +690,28 @@ class TestUploadVersionAndPendingEvidence(unittest.TestCase, _IsolatedEnvMixin):
             finally:
                 rec_dlg.deleteLater()
 
-            # Account mismatch blocks readback cleanly and preserves OP_PENDING.
+            target = {"kind": "upload", "item": page.items[1]}
+            self.assertEqual(page._find_pending_operation_for_target(target)[0], task_pend)
+            relation_target = {"kind": "relation", "relation": dict(page.relations[0], link_type="own")}
+            self.assertIsNone(page._find_pending_operation_for_target(relation_target))
+            page.bundle = {"batch_id": "different-batch"}
+            self.assertIsNone(page._resolve_uploaded_version_payload(page.items[0])["drawing_id"])
+            self.assertIsNone(page._find_pending_operation_for_target(target))
+            with (
+                patch("qt_ui.upload_page.QMessageBox.warning") as warning,
+                patch("qt_ui.upload_page.RecoveryVerifier.connect") as connect,
+            ):
+                self.assertIsNone(page.view_pending_evidence(target))
+            warning.assert_called_once()
+            connect.assert_not_called()
+            page.bundle = batch
+
+            # Explicitly selected historical records retain their account guard and evidence.
             page.user_edit.setText("other_user")
-            with patch.object(PendingEvidenceDialog, "exec", return_value=int(QDialog.DialogCode.Accepted)):
-                ev_dlg_mismatch = page.view_pending_evidence(
-                    {"kind": "upload", "item": page.items[1], "code": "01.10.01.020"}
-                )
+            self.assertIsNone(page._find_pending_operation_for_target(target))
+            ev_dlg_mismatch = page._open_pending_evidence_for_operation(
+                task_pend, pending_upload, modal=False
+            )
             self.assertIsNotNone(ev_dlg_mismatch)
             try:
                 self.assertFalse(ev_dlg_mismatch.refresh_button.isEnabled())
@@ -666,19 +753,7 @@ class TestUploadVersionAndPendingEvidence(unittest.TestCase, _IsolatedEnvMixin):
             with patch("qt_ui.upload_page.RecoveryVerifier.connect", return_value=fake_verifier), \
                  patch("qt_ui.upload_page.upload_bundle", side_effect=AssertionError("must not upload")), \
                  patch.object(PendingEvidenceDialog, "exec", lambda self_dlg: _wait_until(self.app, lambda: "b.2" in self_dlg.live_history_label.text(), timeout=3.0)):
-                ev_dlg = page._open_pending_evidence_for_operation(
-                    task_pend,
-                    {
-                        "kind": "upload",
-                        "key": "01.10.01.020",
-                        "item_code": "01.10.01.020",
-                        "status": "待核实",
-                        "phase": "upload:attach",
-                        "detail": detail_json,
-                        "error": "IPC timeout after attach",
-                    },
-                    modal=True,
-                )
+                ev_dlg = page.view_pending_evidence(target)
             try:
                 self.assertEqual(ev_dlg.before_iterator_label.text(), "b.1")
                 self.assertEqual(ev_dlg.before_count_label.text(), "3")
@@ -968,13 +1043,17 @@ class TestUploadSideDesignTreeLinkage(unittest.TestCase, _IsolatedEnvMixin):
                 rel for rel in page.relations if rel.get("child_code") != "01.10.02.888"
             ]
             page.refresh_tree()
-            page._sync_side_design_tree_selection()
+            page.tree.setCurrentItem(_find_upload_tree_item(page.tree, "01.10.02.888"))
             _pump_events(self.app)
             self.assertNotIn(
                 planned_node_id("01.10.02.888"),
                 page.side_design_tree._planned_items_by_id,
             )
             self.assertIn("待预检定位", page.side_design_tree.locate_status_label.text())
+            page.tree.clearSelection()
+            _pump_events(self.app)
+            self.assertEqual(page._selected_target_code_for_tree(), "")
+            self.assertIn("点击左侧上传清单", page.side_design_tree.locate_status_label.text())
 
             # Collapse toggles cleanly.
             page.side_design_tree.collapse_button.click()
@@ -1066,6 +1145,19 @@ class TestUploadSideDesignTreeLinkage(unittest.TestCase, _IsolatedEnvMixin):
 
 @unittest.skipUnless(HAS_PYSIDE6, "PySide6 is required for Qt6 linkage tests")
 class TestRecoveryVerifierReadonlyInspect(unittest.TestCase):
+    def test_process_upload_uses_host_from_original_trace_or_selected_machine(self):
+        code = "P03.HG.020100A-11P02"
+        item = {"machine": "03.HG.020200A-11P02"}
+        self.assertEqual(recovery_verifier.upload_part_locator(code, item), (item["machine"], None))
+        row = {"detail": {"upload_trace": [
+            {"stage": "item_start", "code": code, "machine": "03.HG.020300A-11P02"},
+            {"stage": "helper_upload_start", "draw_no": code, "part_id": 301},
+        ]}}
+        self.assertEqual(
+            recovery_verifier.upload_part_locator(code, item, row),
+            ("03.HG.020300A-11P02", 301),
+        )
+
     def test_inspect_upload_and_relation_evidence_are_strictly_readonly(self):
         uploader = SimpleNamespace(
             find_part=lambda code: {"object_id": 501, "identity": code},

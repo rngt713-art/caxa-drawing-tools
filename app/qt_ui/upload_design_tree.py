@@ -9,10 +9,12 @@ from typing import Any
 
 import design_tree
 import drawing_bundle
+import query_logic
 from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtGui import QBrush, QColor, QFont
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QDialog,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -25,6 +27,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 from qt_ui import PALETTE
+from qt_ui.query_dialogs import PartSearchChoiceDialog
 from qt_ui.workers import run_in_daemon
 from query_service import CaxaQueryService, QueryCancelledError, QueryServiceError
 
@@ -245,16 +248,17 @@ def collect_planned_tree_nodes(
                     part_exists = bool(mrow.get("part_exists"))
                     folder_path = str(mrow.get("folder") or "").strip()
                     folder_exists = bool(mrow.get("folder_exists", False))
-                    if prod_exists and not part_exists:
+                    product_id = int(mrow.get("product_id") or 0)
+                    if prod_exists and not part_exists and product_id > 0 and folder_path:
                         placements[code] = {
                             "code": code,
                             "name": str(item.get("name") or "").strip(),
                             "anchor_kind": "product",
                             "anchor_code": code,
-                            "anchor_part_id": int(mrow.get("product_id") or 0),
+                            "anchor_part_id": product_id,
                             "anchor_folder": folder_path,
                             "parent_kind": "product",
-                            "parent_key": code,
+                            "parent_key": design_tree.product_node_id(product_id, folder_path),
                         }
                         return placements[code]
                     if (not prod_exists) and folder_exists and folder_path:
@@ -463,7 +467,6 @@ class UploadDesignTreePanel(QFrame):
         self._design_fonts: dict[str, QFont] = {}
         self._syncing = False
         self._loading = False
-        self._locating = False
         self._sync_request = 0
         self._child_request = 0
         self._locate_request = 0
@@ -530,13 +533,19 @@ class UploadDesignTreePanel(QFrame):
         locate_layout.addWidget(self.borrow_links_widget)
         layout.addWidget(self.locate_bar)
 
-        filter_row = QHBoxLayout()
-        filter_row.setSpacing(6)
-        self.filter_edit = QLineEdit(self)
-        self.filter_edit.setPlaceholderText("筛选已加载节点（代号或名称）…")
-        self.filter_edit.textChanged.connect(self._apply_filter)
-        filter_row.addWidget(self.filter_edit, 1)
-        layout.addLayout(filter_row)
+        search_row = QHBoxLayout()
+        search_row.setSpacing(6)
+        self.search_edit = QLineEdit(self)
+        self.search_edit.setPlaceholderText("搜索 CAXA 图号或名称")
+        self.search_edit.setClearButtonEnabled(True)
+        self.search_edit.returnPressed.connect(self._start_search)
+        self.search_edit.textEdited.connect(self._search_text_edited)
+        search_row.addWidget(self.search_edit, 1)
+        self.search_button = QPushButton("搜索", self)
+        self.search_button.setProperty("mini", "true")
+        self.search_button.clicked.connect(self._start_search)
+        search_row.addWidget(self.search_button)
+        layout.addLayout(search_row)
 
         self.design_tree = QTreeWidget(self)
         self.design_tree.setColumnCount(2)
@@ -842,9 +851,6 @@ class UploadDesignTreePanel(QFrame):
             self._attach_planned_children_to_parent(parent_item)
         finally:
             self.design_tree.setUpdatesEnabled(True)
-        filter_text = self.filter_edit.text().strip()
-        if filter_text:
-            self._apply_filter(filter_text)
 
     def _load_cached_children(
         self, item: QTreeWidgetItem, *, allow_partial: bool = False
@@ -930,9 +936,6 @@ class UploadDesignTreePanel(QFrame):
             self.design_tree.setUpdatesEnabled(True)
             self.design_tree.blockSignals(False)
         self._apply_planned_overlay()
-        filter_text = self.filter_edit.text().strip()
-        if filter_text:
-            self._apply_filter(filter_text)
 
     # ------------------------------------------------------------------
     # Planned Nodes Overlay ([预计新增])
@@ -987,6 +990,9 @@ class UploadDesignTreePanel(QFrame):
         planned_row: dict[str, Any],
         parent_item: QTreeWidgetItem,
     ) -> None:
+        node_id = str(planned_row.get("node_id") or "")
+        if node_id in self._planned_items_by_id:
+            return
         # Replace lazy placeholder when parent is populated with a planned node.
         if parent_item.childCount() == 1:
             only = parent_item.child(0)
@@ -1011,27 +1017,34 @@ class UploadDesignTreePanel(QFrame):
             return
         kind = str(prow.get("kind") or "")
         children_by_parent = self._planned_model.get("children_by_parent") or {}
-        key: tuple[str, str] | None = None
+        keys: list[tuple[str, str]] = []
         if kind == "folder":
             data = prow.get("data") or {}
             folder_path = design_tree._normalize_folder_path(
                 data.get("path") or prow.get("name") or ""
             )
             if folder_path:
-                key = ("folder", folder_path.casefold())
+                keys.append(("folder", folder_path.casefold()))
         elif kind == "product":
+            node_id = str(prow.get("node_id") or "")
+            if node_id:
+                keys.append(("product", node_id))
             ident = drawing_bundle.normalize_code(prow.get("identity"))
             if ident:
-                key = ("product", ident)
+                keys.append(("product", ident))
         elif kind == "part":
+            current = parent_item
+            while current is not None:
+                row = current.data(0, Qt.ItemDataRole.UserRole) or {}
+                if row.get("reference"):
+                    return
+                current = current.parent()
             ident = drawing_bundle.normalize_code(prow.get("identity"))
             if ident:
-                key = ("part", ident)
-        if key is None:
-            return
-        planned_children = children_by_parent.get(key) or []
-        for planned_row in planned_children:
-            self._attach_planned_subtree(planned_row, parent_item)
+                keys.append(("part", ident))
+        for key in keys:
+            for planned_row in children_by_parent.get(key) or []:
+                self._attach_planned_subtree(planned_row, parent_item)
 
     def _apply_planned_overlay(self) -> None:
         self.design_tree.setUpdatesEnabled(False)
@@ -1409,14 +1422,13 @@ class UploadDesignTreePanel(QFrame):
 
     @staticmethod
     def _has_real_children(item: QTreeWidgetItem) -> bool:
-        count = item.childCount()
-        if count <= 0:
-            return False
-        if count == 1:
-            crow = item.child(0).data(0, Qt.ItemDataRole.UserRole)
-            if isinstance(crow, dict) and crow.get("placeholder"):
-                return False
-        return True
+        for index in range(item.childCount()):
+            row = item.child(index).data(0, Qt.ItemDataRole.UserRole)
+            if isinstance(row, dict) and not any(
+                row.get(flag) for flag in ("placeholder", "planned", "load_more")
+            ):
+                return True
+        return False
 
     def _expand_node_preserving_others(
         self,
@@ -1432,9 +1444,6 @@ class UploadDesignTreePanel(QFrame):
             path = cache.ancestor_path(node_id)
         if not path:
             return None
-        if self.filter_edit.text().strip():
-            self.filter_edit.clear()
-
         self.design_tree.blockSignals(True)
         try:
             with cache.batch():
@@ -1443,8 +1452,12 @@ class UploadDesignTreePanel(QFrame):
                     cid = str(row.get("node_id") or "")
                     item = self._nodes.get(cid)
                     if item is None and parent_item is not None:
-                        self._load_cached_children(parent_item, allow_partial=True)
-                        item = self._nodes.get(cid)
+                        if self._has_real_children(parent_item):
+                            # Mount just the missing step without removing expanded siblings.
+                            item = self._item_for_row(row, parent_item)
+                        else:
+                            self._load_cached_children(parent_item, allow_partial=True)
+                            item = self._nodes.get(cid)
                     if item is None:
                         self._render_tree(preserve_expanded=True)
                         item = self._nodes.get(cid)
@@ -1499,23 +1512,27 @@ class UploadDesignTreePanel(QFrame):
             if kind == "product":
                 if part_id > 0 and folder_path:
                     nid = design_tree.product_node_id(part_id, folder_path)
-                    if cache.node(nid) is not None:
-                        return nid
+                    return nid if cache.node(nid) is not None else ""
                 if code:
                     prod = cache.find_cached_product_for_machine(code)
                     if prod and prod.get("node_id"):
                         return str(prod["node_id"])
             if kind == "part":
-                if part_id > 0:
-                    for cand in cache.find_part_nodes(part_id):
-                        ancestors = cache.ancestor_path(cand["node_id"])
-                        if ancestors and ancestors[0].get("node_id") == design_tree.ROOT_NODE_ID:
-                            return str(cand["node_id"])
-                if code:
-                    for cand in cache.find_parts_by_identity(code):
-                        ancestors = cache.ancestor_path(cand["node_id"])
-                        if ancestors and ancestors[0].get("node_id") == design_tree.ROOT_NODE_ID:
-                            return str(cand["node_id"])
+                if not (part_id > 0 or code):
+                    return ""
+                candidates = (
+                    cache.find_part_nodes(part_id)
+                    if part_id > 0
+                    else cache.find_parts_by_identity(code)
+                )
+                for candidate in candidates:
+                    ancestors = cache.ancestor_path(candidate["node_id"])
+                    if (
+                        ancestors
+                        and ancestors[0].get("node_id") == design_tree.ROOT_NODE_ID
+                        and not any(ancestor.get("reference") for ancestor in ancestors)
+                    ):
+                        return str(candidate["node_id"])
         return ""
 
     def _set_borrow_jump_targets(self, parent_codes: list[str]) -> None:
@@ -1589,6 +1606,7 @@ class UploadDesignTreePanel(QFrame):
         )
         mode = target["mode"]
         if mode == "idle":
+            self._locate_request += 1
             self._set_borrow_jump_targets([])
             self.locate_status_label.setText("点击左侧上传清单对象以同步定位")
             return target
@@ -1626,6 +1644,14 @@ class UploadDesignTreePanel(QFrame):
         )
         return target
 
+    def _request_is_current(self, request_id: int, settings: dict[str, Any]) -> bool:
+        if self._closed or request_id != self._locate_request:
+            return False
+        try:
+            return self._query_settings() == settings
+        except QueryServiceError:
+            return False
+
     def _locate_and_select(
         self,
         *,
@@ -1636,6 +1662,8 @@ class UploadDesignTreePanel(QFrame):
         select_planned_id: str,
         status_prefix: str,
     ) -> None:
+        self._locate_request += 1
+        req_id = self._locate_request
         try:
             settings = self._query_settings()
         except QueryServiceError as exc:
@@ -1659,25 +1687,36 @@ class UploadDesignTreePanel(QFrame):
                 self.locate_status_label.setText(status_prefix)
                 return
 
-        self._locate_request += 1
-        req_id = self._locate_request
-        self._locating = True
         self.locate_status_label.setText("正在后台读取 CAXA 路径以定位：%s…" % (code or folder_path))
 
         def _worker():
             service = self._service_instance()
             service.connect(settings)
-            if cache.count() <= 1:
+            folder_node = design_tree.folder_node_id(folder_path) if folder_path else ""
+            if cache.count() <= 1 or (folder_node and cache.node(folder_node) is None):
                 folders = service.product_folders()
                 with cache.batch():
                     cache.replace_skeleton(folders, [], preserve_products=True)
 
-            if kind == "folder" and folder_path:
-                f_node = design_tree.folder_node_id(folder_path)
+            if kind in ("folder", "product") and folder_path:
                 products = service.products_in_folder(folder_path)
                 with cache.batch():
-                    cache.replace_folder_products(f_node, products)
-                return f_node
+                    cache.replace_folder_products(folder_node, products)
+                    if kind == "folder":
+                        return folder_node
+                    if part_id > 0:
+                        product_node = design_tree.product_node_id(part_id, folder_path)
+                        if cache.node(product_node) is not None:
+                            return product_node
+                    else:
+                        product_ids = [
+                            int(row.get("object_id") or 0)
+                            for row in products
+                            if drawing_bundle.normalize_code(row.get("identity")) == code
+                        ]
+                        if len(product_ids) == 1 and product_ids[0] > 0:
+                            return design_tree.product_node_id(product_ids[0], folder_path)
+                raise QueryServiceError("已预检的产品不在目标目录：%s" % folder_path)
 
             if not code and part_id <= 0:
                 raise QueryServiceError("缺少图号或对象 ID，无法定位")
@@ -1700,17 +1739,9 @@ class UploadDesignTreePanel(QFrame):
                             design_tree.folder_node_id(p_str), products
                         )
                         return design_tree.product_node_id(pid, p_str)
-                if folder_path:
-                    products = service.products_in_folder(folder_path)
-                    cache.replace_folder_products(
-                        design_tree.folder_node_id(folder_path), products
-                    )
-                    for p in products:
-                        if drawing_bundle.normalize_code(p.get("identity")) == drawing_bundle.normalize_code(code):
-                            return design_tree.product_node_id(
-                                int(p.get("object_id") or 0), folder_path
-                            )
                 raise QueryServiceError("未能定位产品节点：%s" % code)
+            if part_id > 0 and resolved_id != part_id:
+                raise QueryServiceError("CAXA 返回的原件与选定零件不一致：%s" % code)
 
             chain = [(resolved_id, resolved_ident)]
             cur_ident = resolved_ident
@@ -1744,49 +1775,41 @@ class UploadDesignTreePanel(QFrame):
                     continue
                 paths = prod.get("folder_paths") or []
                 p_str = str(paths[0]) if paths else ""
-                if p_str:
+                prod_node = design_tree.product_node_id(pid, p_str)
+                if p_str and cache.node(prod_node) is None:
                     cache.replace_folder_products(
                         design_tree.folder_node_id(p_str),
                         service.products_in_folder(p_str),
                     )
-                prod_node = design_tree.product_node_id(pid, p_str)
-                roots = service.product_root_parts(pid)
-                cache.replace_product_roots([prod_node], roots)
-                root_ids = {
-                    int(r.get("object_id") or r.get("part_id") or 0) for r in roots
-                }
-                if chain[0][0] not in root_ids:
-                    continue
+                root_node = design_tree.part_node_id(prod_node, chain[0][0])
+                if cache.node(root_node) is None:
+                    roots = service.product_root_parts(pid)
+                    cache.replace_product_roots([prod_node], roots)
+                    if cache.node(root_node) is None:
+                        continue
                 parent_node = prod_node
                 for idx, (cid, _cident) in enumerate(chain):
                     cur_node = design_tree.part_node_id(parent_node, cid)
                     if cid == resolved_id:
                         return cur_node
-                    children = _part_children(cid)
-                    cache.replace_part_children(
-                        cur_node, children, complete=True, total_count=len(children)
-                    )
                     next_id = chain[idx + 1][0]
-                    child_ids = {
-                        int(
-                            c.get("child_id") or c.get("sub_id") or c.get("object_id") or 0
+                    next_node = design_tree.part_node_id(cur_node, next_id)
+                    if cache.node(next_node) is None:
+                        children = _part_children(cid)
+                        cache.replace_part_children(
+                            cur_node, children, complete=True, total_count=len(children)
                         )
-                        for c in children
-                    }
-                    if next_id not in child_ids:
-                        parent_node = ""
-                        break
+                        if cache.node(next_node) is None:
+                            break
                     parent_node = cur_node
             raise QueryServiceError("未在 CAXA 设计树找到 %s" % code)
 
         def _done(resolved_node_id: str) -> None:
             if (
-                self._closed
-                or req_id != self._locate_request
+                not self._request_is_current(req_id, settings)
                 or cache_path != self._cache_path
             ):
                 return
-            self._locating = False
             selected = self._expand_node_preserving_others(
                 resolved_node_id, select_planned_id=select_planned_id
             )
@@ -1798,9 +1821,11 @@ class UploadDesignTreePanel(QFrame):
                 )
 
         def _error(exc: Exception) -> None:
-            if self._closed or req_id != self._locate_request:
+            if (
+                not self._request_is_current(req_id, settings)
+                or cache_path != self._cache_path
+            ):
                 return
-            self._locating = False
             self.locate_status_label.setText("定位失败：%s" % exc)
 
         run_in_daemon(
@@ -1812,36 +1837,98 @@ class UploadDesignTreePanel(QFrame):
         )
 
     # ------------------------------------------------------------------
-    # Filter & Strict 1-Action Context Menu
+    # Read-only Search & Strict 1-Action Context Menu
     # ------------------------------------------------------------------
 
-    def _apply_filter(self, raw_text: str) -> None:
-        query = str(raw_text or "").strip().casefold()
+    def _search_text_edited(self, text: str) -> None:
+        self._locate_request += 1
+        if text.strip():
+            self.locate_status_label.setText("按回车或点击「搜索」查询 CAXA")
+        else:
+            self.locate_status_label.setText("点击左侧上传清单对象以同步定位")
 
-        def _walk(item: QTreeWidgetItem) -> bool:
-            row = item.data(0, Qt.ItemDataRole.UserRole)
-            if not isinstance(row, dict):
-                return False
-            if row.get("placeholder") or row.get("load_more"):
-                item.setHidden(bool(query))
-                return False
-            label = (
-                "%s %s %s"
-                % (row.get("identity") or "", row.get("name") or "", item.text(0))
-            ).casefold()
-            self_match = (not query) or (query in label)
-            child_match = False
-            for idx in range(item.childCount()):
-                if _walk(item.child(idx)):
-                    child_match = True
-            visible = self_match or child_match or row.get("kind") == "root"
-            item.setHidden(not visible)
-            if query and child_match:
-                item.setExpanded(True)
-            return visible
+    def _start_search(self) -> None:
+        query = self.search_edit.text().strip()
+        if not query:
+            self._search_text_edited("")
+            self.search_edit.setFocus()
+            return
+        self._locate_request += 1
+        request_id = self._locate_request
+        try:
+            settings = self._query_settings()
+        except QueryServiceError as exc:
+            self.locate_status_label.setText(str(exc))
+            return
+        self.locate_status_label.setText("正在搜索 CAXA：%s…" % query)
 
-        for idx in range(self.design_tree.topLevelItemCount()):
-            _walk(self.design_tree.topLevelItem(idx))
+        def _worker() -> dict:
+            service = self._service_instance()
+            service.connect(settings)
+            return service.search_parts(query)
+
+        def _is_current() -> bool:
+            return (
+                self._request_is_current(request_id, settings)
+                and self.search_edit.text().strip() == query
+            )
+
+        def _done(result: dict) -> None:
+            if not _is_current():
+                return
+            matches = list(result.get("matches") or [])
+            if not matches:
+                self.locate_status_label.setText("未找到匹配的 CAXA 零件：%s" % query)
+                return
+            parsed = query_logic.normalize_query_input(query)
+            field = "identity" if parsed["code"] else "name"
+            keyword = (parsed["code"] or parsed["name_query"]).casefold()
+            exact = [
+                row for row in matches
+                if str(row.get(field) or "").strip().casefold() == keyword
+            ]
+            if len(exact) == 1 or len(matches) == 1:
+                selected = (exact or matches)[0]
+            else:
+                dialog = PartSearchChoiceDialog(self, query, matches)
+                accepted = dialog.exec() == QDialog.DialogCode.Accepted
+                if not _is_current():
+                    return
+                if not accepted or not dialog.selected_identity:
+                    self.locate_status_label.setText("已取消选择 CAXA 零件")
+                    return
+                same_code = [
+                    row for row in matches
+                    if row.get("identity") == dialog.selected_identity
+                ]
+                if len(same_code) != 1:
+                    self.locate_status_label.setText(
+                        "图号 %s 对应多个 Part，请先人工清理重复零件"
+                        % dialog.selected_identity
+                    )
+                    return
+                selected = same_code[0]
+            code = str(selected["identity"])
+            self._locate_and_select(
+                kind="part",
+                code=code,
+                part_id=int(selected.get("object_id") or 0),
+                folder_path="",
+                select_planned_id="",
+                status_prefix="已定位 CAXA 零件：%s" % code,
+            )
+
+        def _error(exc: Exception) -> None:
+            if _is_current():
+                self.locate_status_label.setText("搜索 CAXA 失败：%s" % exc)
+
+        run_in_daemon(
+            _worker,
+            on_result=_done,
+            on_error=_error,
+            parent=self,
+            name="caxa-upload-tree-search",
+        )
 
     @staticmethod
     def is_addable_live_node(row: dict[str, Any] | None) -> bool:
@@ -1915,6 +2002,10 @@ class UploadDesignTreePanel(QFrame):
 
         for idx in range(self.design_tree.topLevelItemCount()):
             _restyle(self.design_tree.topLevelItem(idx))
+
+    def hideEvent(self, event) -> None:  # noqa: N802
+        self._locate_request += 1
+        super().hideEvent(event)
 
     def shutdown(self) -> None:
         self._closed = True

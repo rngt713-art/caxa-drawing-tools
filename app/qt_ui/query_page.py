@@ -452,9 +452,6 @@ class QtQueryPage(QWidget):
         self._design_action_set_series_folder = self.design_menu.addAction(
             "设为上传页目标系列目录", self._apply_design_folder_to_upload
         )
-        self._design_action_upgrade = self.design_menu.addAction(
-            "为此图纸升版…", self._upgrade_selected_design_node
-        )
         self._design_action_stage_export = self.design_menu.addAction(
             "加入打包导出清单", self._stage_selected_design_nodes_for_export
         )
@@ -1690,19 +1687,6 @@ class QtQueryPage(QWidget):
             has_upload_page and is_single_folder and not upload_busy
         )
 
-        can_upgrade_single = (
-            has_upload_page
-            and len(selected_pairs) == 1
-            and kind == "part"
-            and drawing_bundle.is_valid_code(row.get("identity"))
-        )
-        self._design_action_upgrade.setVisible(has_upload_page)
-        self._design_action_upgrade.setEnabled(
-            can_upgrade_single
-            and (not upload_busy)
-            and (not self._single_upgrade_busy)
-        )
-
         self._design_action_stage_export.setEnabled(bool(part_rows))
         self._design_action_stage_export.setText(
             ("加入打包导出清单（%d 项）" % len(part_rows))
@@ -1789,32 +1773,6 @@ class QtQueryPage(QWidget):
     def _open_staged_export_dialog(self) -> None:
         self._open_export_dialog("", "", activate_code_list=True)
 
-    def _upgrade_selected_design_node(self) -> None:
-        item = self.design_tree.currentItem()
-        if item is None:
-            return
-        row = item.data(0, Qt.ItemDataRole.UserRole)
-        if not isinstance(row, dict) or row.get("kind") != "part":
-            return
-        code = drawing_bundle.normalize_code(row.get("identity"))
-        if not drawing_bundle.is_valid_code(code):
-            return
-        ctx = (
-            self._design_cache.find_product_context_for_node(str(row.get("node_id") or ""))
-            if self._design_cache is not None
-            else {}
-        )
-        inferred_kind, inferred_machine = drawing_bundle.infer_kind(code)
-        self._upgrade_selected_drawing(
-            target_code=code,
-            target_name=str(row.get("name") or "").strip(),
-            target_kind=inferred_kind,
-            target_machine=inferred_machine or str(ctx.get("machine_code") or "").strip(),
-            series_product_name=str(ctx.get("product_name") or "").strip(),
-            series_product_folder=str(ctx.get("folder_path") or "").strip(),
-            target_part_id=int(row.get("object_id") or 0) or None,
-        )
-
     def locate_and_view_code(self, code: str) -> None:
         """Jump to the design tree and document preview for a drawing code."""
         norm_code = drawing_bundle.normalize_code(code) or str(code or "").strip()
@@ -1857,91 +1815,32 @@ class QtQueryPage(QWidget):
         documents: list[dict[str, Any]],
         payload: dict[str, Any],
     ) -> dict[str, Any] | None:
-        try:
-            drawing_id = int(payload.get("drawing_id") or 0)
-        except (TypeError, ValueError):
-            drawing_id = 0
-        try:
-            class_id = (
-                int(payload.get("class_id"))
-                if payload.get("class_id") not in (None, "")
-                else 0
-            )
-        except (TypeError, ValueError):
-            class_id = 0
-        class_name = str(payload.get("class_name") or "").strip().casefold()
-        target_name = os.path.basename(str(payload.get("target") or "")).strip().casefold()
-        code = drawing_bundle.normalize_code(payload.get("code"))
-
-        if drawing_id > 0:
-            exact_class = [
-                doc
-                for doc in documents
-                if int(doc.get("object_id") or 0) == drawing_id
-                and (not class_id or int(doc.get("class_id") or 0) == class_id)
-            ]
-            if exact_class:
-                return dict(exact_class[0])
-            by_id = [
-                doc
-                for doc in documents
-                if int(doc.get("object_id") or 0) == drawing_id
-            ]
-            if by_id:
-                return dict(by_id[0])
-
-        if target_name or code:
-            for doc in documents:
-                doc_class = int(doc.get("class_id") or 0)
-                if class_id and doc_class and doc_class != class_id:
-                    continue
-                doc_file = os.path.basename(
-                    str(doc.get("file_name") or doc.get("name") or "")
-                ).strip().casefold()
-                doc_code = drawing_bundle.normalize_code(
-                    doc.get("draw_no") or doc.get("name") or doc.get("file_name")
-                )
-                if target_name and doc_file == target_name:
-                    return dict(doc)
-                if code and doc_code == code:
-                    return dict(doc)
-
-        if drawing_id > 0:
-            inferred_cls = class_id
-            if not inferred_cls:
-                if class_name == "cappdocument" or (
-                    code and drawing_bundle.infer_kind(code)[0] == "process_doc"
-                ):
-                    inferred_cls = 1003
-                else:
-                    inferred_cls = 1002
-            inferred_cname = (
-                str(payload.get("class_name") or "").strip()
-                or ("CappDocument" if inferred_cls == 1003 else "Drawing")
-            )
-            fallback_name = (
-                os.path.basename(str(payload.get("target") or ""))
-                or str(payload.get("name") or "")
-                or code
-                or ("文档 %s" % drawing_id)
-            )
-            ext = os.path.splitext(fallback_name)[1].lstrip(".").lower() or "pdf"
-            return {
-                "object_id": drawing_id,
-                "class_id": inferred_cls,
-                "class_name": inferred_cname,
-                "name": fallback_name,
-                "file_name": fallback_name,
-                "draw_no": code,
-                "file_type": ext,
-            }
-        return None
+        drawing_id = int(payload.get("drawing_id") or 0)
+        class_id = int(payload.get("class_id") or 0)
+        if drawing_id <= 0:
+            return None
+        matches = [
+            doc for doc in documents
+            if int(doc.get("object_id") or 0) == drawing_id
+            and (not class_id or int(doc.get("class_id") or 0) == class_id)
+        ]
+        return dict(matches[0]) if len(matches) == 1 else None
 
     def open_uploaded_version(self, payload: dict[str, Any]) -> None:
         """Open the exact iteration confirmed for a batch upload, or fall back to version history."""
         info = dict(payload or {})
         try:
             settings = self._settings()
+            origin_server = str(info.get("server") or "").strip()
+            origin_port = int(info.get("port") or 0)
+            if (
+                (origin_server and origin_server.casefold() != settings["server_ip"].casefold())
+                or (origin_port and origin_port != int(settings["server_port"]))
+            ):
+                raise QueryServiceError(
+                    "本次上传来自 CAXA %s:%s，请切换查询页的服务器和端口后再查看。"
+                    % (origin_server or "未知", origin_port or "未知")
+                )
         except QueryServiceError as exc:
             self.status_label.setText(str(exc))
             QMessageBox.warning(self, "查看本次上传", str(exc))
@@ -1961,7 +1860,9 @@ class QtQueryPage(QWidget):
             if (drawing_bundle.infer_kind(code)[0] == "process_doc" and len(code) > 1)
             else code
         )
-        target_iterator = str(info.get("iterator_no") or "").strip()
+        target_iterator = (
+            str(info.get("iterator_no") or "").strip() if info.get("class_id") else ""
+        )
 
         self._set_query_busy(True)
         self._set_lower_busy(True)
@@ -1974,19 +1875,21 @@ class QtQueryPage(QWidget):
         def _worker():
             service = self._connected_service(settings)
             navigation = None
-            documents: list[dict[str, Any]] = []
-            part_id = 0
+            part_id = int(info.get("part_id") or 0)
             if part_code:
                 try:
                     navigation = service.navigate(part_code)
-                    part_id = int(((navigation or {}).get("part") or {}).get("object_id") or 0)
-                    if part_id > 0:
-                        documents = service.documents(part_id)
                 except Exception:
+                    if not part_id:
+                        raise
+                located_id = int(((navigation or {}).get("part") or {}).get("object_id") or 0)
+                if part_id and located_id != part_id:
                     navigation = None
-                    documents = []
-                    part_id = 0
+                part_id = part_id or located_id
 
+            if not part_id:
+                raise QueryServiceError("未能定位本次上传的宿主零件：%s" % (part_code or "-"))
+            documents = service.documents(part_id)
             doc = self._match_uploaded_document(documents, info)
             if doc is None:
                 raise QueryServiceError(
@@ -2039,25 +1942,14 @@ class QtQueryPage(QWidget):
                     "version_object_id": matched_vid,
                 }
 
-            versions = history
-            errors: list[str] = []
-            try:
-                fetched_versions, fetched_errors = service.work_versions(part_id, doc)
-                if fetched_versions or not versions:
-                    versions = fetched_versions
-                errors = fetched_errors
-            except Exception as exc:
-                if not versions:
-                    raise
-                errors = [str(exc)]
             return {
                 "mode": "versions_fallback",
                 "navigation": navigation,
                 "documents": documents,
                 "document": doc,
                 "target_iterator": target_iterator,
-                "versions": versions,
-                "errors": errors,
+                "versions": history,
+                "errors": [],
             }
 
         run_in_daemon(
@@ -2302,6 +2194,20 @@ class QtQueryPage(QWidget):
                 "%s\n请先在上传页填写完整的 CAXA 服务器与账号配置。" % exc,
             )
             return
+        try:
+            query_settings = self._settings()
+        except QueryServiceError:
+            query_settings = None
+        if query_settings and (
+            query_settings["server_ip"].casefold() != settings["ip"].casefold()
+            or int(query_settings["server_port"]) != int(settings["port"])
+        ):
+            QMessageBox.warning(
+                self,
+                "CAXA 服务器或端口不同",
+                "请让查询页和上传页连接同一 CAXA 服务器及端口，再为所选文档升版。",
+            )
+            return
         local_pdf, _ = QFileDialog.getOpenFileName(
             self,
             "选择用于升版 %s 的本地 PDF 图纸" % target_code,
@@ -2310,10 +2216,6 @@ class QtQueryPage(QWidget):
         )
         if not local_pdf:
             return
-        try:
-            query_settings = self._settings()
-        except QueryServiceError:
-            query_settings = None
         dlg = QtUpgradeDrawingDialog(
             self,
             target_code=target_code,
@@ -4630,13 +4532,9 @@ class QtQueryPage(QWidget):
             else "粘贴"
         )
         can_upgrade_doc = (
-            has_doc
-            and len(selected_docs) == 1
+            len(selected_docs) == 1
             and self._upload_page is not None
-            and self._navigation is not None
-            and drawing_bundle.is_valid_code(
-                (self._navigation.get("part") or {}).get("identity")
-            )
+            and self._can_upgrade_document(doc)
         )
         if self._doc_upgrade_action is not None:
             self._doc_upgrade_action.setVisible(can_upgrade_doc)
@@ -4652,6 +4550,16 @@ class QtQueryPage(QWidget):
         if execute:
             self.document_menu.exec(table.viewport().mapToGlobal(pos))
 
+    def _can_upgrade_document(self, doc: dict | None) -> bool:
+        part = (self._navigation or {}).get("part") or {}
+        return bool(
+            doc
+            and int(doc.get("object_id") or 0) > 0
+            and int(doc.get("class_id") or 0) in (1002, 1003)
+            and int(part.get("object_id") or 0) > 0
+            and drawing_bundle.is_valid_code(part.get("identity"))
+        )
+
     def _document_action(self, action: str) -> None:
         if action == "borrow":
             self._borrow_selected_documents()
@@ -4664,11 +4572,11 @@ class QtQueryPage(QWidget):
             QMessageBox.warning(self, "图纸查询", "请先选择一条文档。")
             return
         if action == "upgrade":
+            if not self._can_upgrade_document(doc):
+                return
             nav = self._navigation or {}
             part = nav.get("part") or {}
             part_code = drawing_bundle.normalize_code(part.get("identity"))
-            if not drawing_bundle.is_valid_code(part_code):
-                return
             is_process = query_logic.is_process_document(doc)
             if is_process:
                 doc_code = drawing_bundle.normalize_code(

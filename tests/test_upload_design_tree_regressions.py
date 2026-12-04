@@ -1,0 +1,226 @@
+"""Offline Qt regression tests for the upload page's right-hand design tree."""
+
+import importlib.util
+import os
+from pathlib import Path
+import unittest
+from unittest.mock import Mock, patch
+
+import _support
+
+
+HAS_PYSIDE6 = importlib.util.find_spec("PySide6") is not None
+if HAS_PYSIDE6:
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtCore import Qt
+    from PySide6.QtWidgets import QApplication, QDialog
+
+    import design_tree
+    from qt_ui import upload_design_tree
+
+
+@unittest.skipUnless(HAS_PYSIDE6, "PySide6 is required for design tree tests")
+class UploadDesignTreeRegressionTests(unittest.TestCase):
+    folder = "产品/试验系列"
+    other_folder = "其他系列"
+    machine = "03.TEST.001"
+    other_code = "01.10.0002"
+    root_part_id = 51
+
+    def setUp(self):
+        self.app = QApplication.instance() or QApplication([])
+        root = self.enterContext(_support.temp_dir("upload_design_tree_"))
+        self.enterContext(
+            patch.object(design_tree, "account_cache_path", return_value=Path(root) / "tree.sqlite3")
+        )
+        self.settings = {"server_ip": "offline-fixture", "server_port": 8900, "user": "test"}
+        self.service = Mock()
+        self.panel = upload_design_tree.UploadDesignTreePanel(
+            settings_provider=lambda: self.settings,
+            service_factory=lambda: self.service,
+        )
+        self.addCleanup(self.panel.deleteLater)
+        self.addCleanup(self.panel.shutdown)
+        self.panel.ensure_initialized()
+        self.cache = self.panel._cache
+        self.folders = [
+            {"path": "产品", "name": "产品"},
+            {"path": self.folder, "name": "试验系列"},
+            {"path": self.other_folder, "name": self.other_folder},
+        ]
+        self.cache.replace_skeleton(self.folders, [])
+        self.panel._render_tree()
+
+    def _seed_parts(self):
+        for folder, product_id, part_id, code in (
+            (self.folder, 101, self.root_part_id, self.machine),
+            (self.other_folder, 102, 52, self.other_code),
+        ):
+            self.cache.replace_folder_products(
+                design_tree.folder_node_id(folder),
+                [{"object_id": product_id, "identity": "PRODUCT-%d" % product_id}],
+            )
+            product_node = design_tree.product_node_id(product_id, folder)
+            self.cache.replace_product_roots(
+                [product_node],
+                [{"object_id": part_id, "identity": code}],
+            )
+        self.panel._render_tree()
+
+    @staticmethod
+    def _run_inline(worker, *, on_result, on_error, **_kwargs):
+        try:
+            result = worker()
+        except Exception as exc:
+            on_error(exc)
+        else:
+            on_result(result)
+
+    def _part_id(self, product_id, folder, part_id):
+        return design_tree.part_node_id(design_tree.product_node_id(product_id, folder), part_id)
+
+    def test_repeated_locates_never_duplicate_the_plan_or_leave_ghosts(self):
+        self._seed_parts()
+        parent_id = self._part_id(101, self.folder, self.root_part_id)
+        other_id = self._part_id(102, self.other_folder, 52)
+        self.cache.replace_part_children(
+            other_id,
+            [{"child_id": self.root_part_id, "identity": self.machine, "reference": True}],
+        )
+        borrowed_id = design_tree.part_node_id(other_id, self.root_part_id)
+        borrowed = self.panel._expand_node_preserving_others(borrowed_id)
+        parent = self.panel._expand_node_preserving_others(parent_id)
+        new_code = "01.10.0003"
+        new_id = upload_design_tree.planned_node_id(new_code)
+        items = [{"code": new_code, "kind": "component", "prechecked": True}]
+        relations = [{"parent_code": self.machine, "child_code": new_code, "link_type": "own"}]
+        external = {self.machine: {"object_id": self.root_part_id}}
+        self.panel.sync_planned_nodes(items, relations, external)
+        for _ in range(2):
+            selected = self.panel._expand_node_preserving_others(
+                parent_id, select_planned_id=new_id
+            )
+            self.assertIs(selected.parent(), parent)
+            self.assertEqual(parent.childCount(), 1)
+        self.assertFalse(
+            any(
+                (borrowed.child(i).data(0, Qt.ItemDataRole.UserRole) or {}).get("planned")
+                for i in range(borrowed.childCount())
+            )
+        )
+
+        self.panel.sync_planned_nodes(items, [], external)
+        self.assertNotIn(new_id, self.panel._planned_items_by_id)
+        self.assertFalse(
+            any(
+                (parent.child(i).data(0, Qt.ItemDataRole.UserRole) or {}).get("planned")
+                for i in range(parent.childCount())
+            )
+        )
+
+    def test_cached_and_idle_selections_reject_late_locate_results(self):
+        self._seed_parts()
+        offline = {"01.10.9999": {"object_id": 1000}, self.machine: {"object_id": self.root_part_id}}
+        queued = []
+        with patch.object(
+            upload_design_tree,
+            "run_in_daemon",
+            side_effect=lambda _worker, **kwargs: queued.append(kwargs),
+        ):
+            self.panel.locate_upload_target("01.10.9999", [], [], offline)
+            self.panel.locate_upload_target(self.machine)
+            current = self.panel.design_tree.currentItem()
+            status = self.panel.locate_status_label.text()
+            queued[0]["on_result"](self._part_id(102, self.other_folder, 52))
+            self.assertIs(self.panel.design_tree.currentItem(), current)
+            self.assertEqual(self.panel.locate_status_label.text(), status)
+
+            self.panel.locate_upload_target("01.10.9999")
+            self.panel.locate_upload_target("")
+            idle_status = self.panel.locate_status_label.text()
+            queued[1]["on_error"](RuntimeError("late locate"))
+            self.assertEqual(self.panel.locate_status_label.text(), idle_status)
+
+    def test_cold_product_anchor_uses_prechecked_id_and_folder(self):
+        self.service.products_in_folder.return_value = [
+            {"object_id": 100, "identity": self.machine},
+            {"object_id": 101, "identity": "LEGACY-PRODUCT", "name": "现有产品"},
+        ]
+        self.service.navigate.side_effect = AssertionError("The host Part does not yet exist")
+        item = {"code": self.machine, "kind": "machine_drawing", "prechecked": True}
+        precheck = {
+            "machine_products": [{
+                "code": self.machine,
+                "exists": True,
+                "part_exists": False,
+                "product_id": 101,
+                "folder": self.folder,
+            }],
+        }
+        with patch.object(upload_design_tree, "run_in_daemon", side_effect=self._run_inline):
+            self.panel.locate_upload_target(self.machine, [item], [], {}, precheck)
+
+        self.service.products_in_folder.assert_called_once_with(self.folder)
+        self.service.navigate.assert_not_called()
+        self.assertIs(
+            self.panel.design_tree.currentItem(),
+            self.panel._planned_items_by_id[upload_design_tree.planned_node_id(self.machine)],
+        )
+        parent = self.panel.design_tree.currentItem().parent()
+        data = parent.data(0, Qt.ItemDataRole.UserRole)
+        self.assertEqual((data["object_id"], data["identity"]), (101, "LEGACY-PRODUCT"))
+
+    def test_search_prefers_exact_code_and_prompts_for_ambiguous_name(self):
+        self._seed_parts()
+        other = self.panel._expand_node_preserving_others(
+            design_tree.product_node_id(102, self.other_folder)
+        )
+        self.service.search_parts.return_value = {
+            "matches": [
+                {"identity": self.machine, "object_id": self.root_part_id, "name": "试验整机"},
+                {"identity": self.other_code, "object_id": 52, "name": "试验子件"},
+            ],
+        }
+        with (
+            patch.object(upload_design_tree, "run_in_daemon", side_effect=self._run_inline),
+            patch.object(upload_design_tree, "PartSearchChoiceDialog") as picker,
+        ):
+            self.panel.search_edit.setText(self.machine)
+            self.panel.search_edit.returnPressed.emit()
+            picker.assert_not_called()
+            self.assertEqual(
+                self.panel.design_tree.currentItem().data(0, Qt.ItemDataRole.UserRole)["identity"],
+                self.machine,
+            )
+            self.assertTrue(other.isExpanded())
+
+            picker.return_value.exec.return_value = QDialog.DialogCode.Accepted
+            picker.return_value.selected_identity = self.other_code
+            self.panel.search_edit.setText("试验")
+            self.panel.search_button.click()
+            picker.assert_called_once()
+            self.assertEqual(
+                self.panel.design_tree.currentItem().data(0, Qt.ItemDataRole.UserRole)["identity"],
+                self.other_code,
+            )
+            self.assertTrue(other.isExpanded())
+
+    def test_late_search_cannot_override_a_newer_input(self):
+        queued = []
+        with patch.object(
+            upload_design_tree,
+            "run_in_daemon",
+            side_effect=lambda _worker, **kwargs: queued.append(kwargs),
+        ):
+            self.panel.search_edit.setText(self.machine)
+            self.panel.search_button.click()
+            self.panel.search_edit.setText(self.other_code)
+            self.panel.search_button.click()
+            status = self.panel.locate_status_label.text()
+            queued[0]["on_result"]({"matches": [{"identity": self.machine, "object_id": 51}]})
+            self.assertEqual(self.panel.locate_status_label.text(), status)
+            self.assertIsNone(self.panel.design_tree.currentItem())
+
+
+if __name__ == "__main__":
+    unittest.main()
