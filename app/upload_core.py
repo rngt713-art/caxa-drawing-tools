@@ -23,6 +23,7 @@ import hashlib
 import json
 import os
 
+import design_tree
 import drawing_bundle
 import journal as journal_module
 import relations as relations_module
@@ -375,6 +376,70 @@ def prepare_device_plm_com_registration(
     return saved
 
 
+def _inspect_relation_reader(uploader, parent: str, child: str, *, use_info_cache: bool) -> str:
+    relation_reader = getattr(uploader, "existing_relation_type", None)
+    if not callable(relation_reader):
+        return ""
+    try:
+        return relation_reader(parent, child, use_info_cache=use_info_cache)
+    except TypeError:
+        return relation_reader(parent, child)
+
+
+def _verify_cached_relation(
+    uploader,
+    design_cache: design_tree.DesignTreeCache | None,
+    parent_code: str,
+    child_code: str,
+) -> str | None:
+    """Confirm a cached SQLite parent->child edge with exact live CAXA calls."""
+    if design_cache is None or uploader is None:
+        return None
+    cached = design_cache.cached_direct_relation(parent_code, child_code)
+    if not cached:
+        return None
+    parent_id = int(cached.get("parent_id") or 0)
+    child_id = int(cached.get("child_id") or 0)
+    if parent_id <= 0 or child_id <= 0:
+        return None
+    verifier = getattr(uploader, "verify_cached_part", None)
+    rel_reader = getattr(uploader, "_relation_children", None)
+    if not callable(verifier) or not callable(rel_reader):
+        return None
+    parent_part = verifier(parent_id, parent_code)
+    if parent_part is None:
+        return None
+    try:
+        info = uploader.part_info(parent_id, use_cache=True)
+        states, error = rel_reader(parent_id, info)
+    except Exception:
+        return None
+    if child_id in states and states[child_id] is not None:
+        child_part = verifier(child_id, child_code)
+        if child_part is None:
+            return None
+        return "borrow" if states[child_id] else "own"
+    if not error:
+        return ""
+    return None
+
+
+def _open_existing_design_cache(account: dict) -> design_tree.DesignTreeCache | None:
+    try:
+        cache_path = design_tree.account_cache_path(
+            {
+                "server_ip": account.get("ip"),
+                "server_port": account.get("port"),
+                "user": account.get("user"),
+            }
+        )
+        if not cache_path.is_file():
+            return None
+        return design_tree.DesignTreeCache(cache_path)
+    except Exception:
+        return None
+
+
 def refine_relations_from_tree(
     uploader: CaxaUploader,
     relations: list[dict],
@@ -383,6 +448,8 @@ def refine_relations_from_tree(
     *,
     force: bool = False,
     existing_original_codes: set[str] | None = None,
+    design_cache: design_tree.DesignTreeCache | None = None,
+    cache_stats: dict[str, int] | None = None,
 ) -> dict[str, bool]:
     """Decide ownership versus borrow from the drawing-code relationship.
 
@@ -411,7 +478,23 @@ def refine_relations_from_tree(
             actual_type = ""
             if callable(relation_reader):
                 try:
-                    actual_type = relation_reader(parent, child)
+                    cached_type = _verify_cached_relation(
+                        uploader, design_cache, parent, child
+                    )
+                    if cached_type is not None:
+                        actual_type = cached_type
+                        if cache_stats is not None:
+                            cache_stats["relation_hits"] = (
+                                cache_stats.get("relation_hits", 0) + 1
+                            )
+                    else:
+                        if design_cache is not None and cache_stats is not None:
+                            cache_stats["fallbacks"] = (
+                                cache_stats.get("fallbacks", 0) + 1
+                            )
+                        actual_type = _inspect_relation_reader(
+                            uploader, parent, child, use_info_cache=True
+                        )
                 except CaxaError as exc:
                     log(
                         "关系预检：无法读取 %s ← %s 的现有关系：%s"
@@ -441,7 +524,24 @@ def refine_relations_from_tree(
             continue
         if rel.get("manual_override"):
             if rel.get("link_only") and child not in cache:
-                cache[child] = uploader.find_part(child) is not None
+                verified = None
+                if design_cache is not None and hasattr(uploader, "verify_cached_part"):
+                    hits = design_cache.find_parts_by_identity(child)
+                    distinct_ids = {
+                        int(row.get("object_id") or 0)
+                        for row in hits
+                        if int(row.get("object_id") or 0) > 0
+                    }
+                    if len(distinct_ids) == 1:
+                        verified = uploader.verify_cached_part(next(iter(distinct_ids)), child)
+                        if verified is not None and cache_stats is not None:
+                            cache_stats["part_hits"] = (
+                                cache_stats.get("part_hits", 0) + 1
+                            )
+                if verified is not None:
+                    cache[child] = True
+                else:
+                    cache[child] = uploader.find_part(child) is not None
                 rel["tree_exists"] = cache[child]
             continue
         if rel.get("auto_decided") and not force:
@@ -458,7 +558,24 @@ def refine_relations_from_tree(
                 )
             )
         if rel.get("link_only") and child not in cache:
-            cache[child] = uploader.find_part(child) is not None
+            verified = None
+            if design_cache is not None and hasattr(uploader, "verify_cached_part"):
+                hits = design_cache.find_parts_by_identity(child)
+                distinct_ids = {
+                    int(row.get("object_id") or 0)
+                    for row in hits
+                    if int(row.get("object_id") or 0) > 0
+                }
+                if len(distinct_ids) == 1:
+                    verified = uploader.verify_cached_part(next(iter(distinct_ids)), child)
+                    if verified is not None and cache_stats is not None:
+                        cache_stats["part_hits"] = (
+                            cache_stats.get("part_hits", 0) + 1
+                        )
+            if verified is not None:
+                cache[child] = True
+            else:
+                cache[child] = uploader.find_part(child) is not None
             rel["tree_exists"] = cache[child]
         rel["auto_decided"] = True
     return cache
@@ -631,6 +748,8 @@ def discover_existing_original_parts(
             duplicate_codes.append(code)
         if candidates:
             found[code] = dict(candidates[0])
+            if len(candidates) == 1 and hasattr(uploader, "_part_cache"):
+                uploader._part_cache[code] = dict(candidates[0])
     return found
 
 
@@ -2238,11 +2357,117 @@ def preview_bundle(manifest: dict) -> dict:
     }
 
 
+def _resolve_series_folder_with_cache(
+    uploader: CaxaUploader,
+    design_cache: design_tree.DesignTreeCache | None,
+    machine_code: str,
+    requested_folder: str = "",
+    *,
+    log=print,
+    cache_stats: dict[str, int] | None = None,
+) -> str:
+    """Resolve 03 series folder using SQLite cache + single exact verification first."""
+    fallback = relations_module.series_product_folder(machine_code)
+    clean_req = str(requested_folder or "").strip().replace("\\", "/").strip("/")
+    manual = bool(
+        clean_req
+        and clean_req.casefold() not in {fallback.casefold(), "未指定系列".casefold()}
+    )
+    if not manual and design_cache is not None:
+        try:
+            cached_folders = design_cache.all_folders()
+        except Exception:
+            cached_folders = []
+        if cached_folders:
+            matched = relations_module.match_series_product_folder(
+                machine_code, cached_folders
+            )
+            if matched and matched.get("path"):
+                candidate_path = str(matched["path"]).strip()
+                live_folder = uploader.find_product_folder(candidate_path)
+                if live_folder is not None:
+                    verified_path = str(
+                        live_folder.get("path") or candidate_path
+                    ).strip()
+                    if cache_stats is not None:
+                        cache_stats["folder_hits"] = (
+                            cache_stats.get("folder_hits", 0) + 1
+                        )
+                    log("预检缓存命中并确认目录：%s → %s" % (machine_code, verified_path))
+                    return verified_path
+                if cache_stats is not None:
+                    cache_stats["fallbacks"] = cache_stats.get("fallbacks", 0) + 1
+    return resolve_series_product_folder(
+        uploader, machine_code, requested_folder=requested_folder
+    )
+
+
+def _find_machine_product_with_cache(
+    uploader: CaxaUploader,
+    design_cache: design_tree.DesignTreeCache | None,
+    machine_code: str,
+    *,
+    product_name: str = "",
+    product_folder: str = "",
+    log=print,
+    cache_stats: dict[str, int] | None = None,
+):
+    """Try SQLite cached product_id + exact live verification before full index scan."""
+    if design_cache is not None:
+        try:
+            cached = design_cache.find_cached_product_for_machine(
+                machine_code, product_name
+            )
+        except Exception:
+            cached = None
+        if cached and int(cached.get("product_id") or 0) > 0:
+            pid = int(cached["product_id"])
+            try:
+                folder_info = uploader.product_folder_paths(pid)
+                live_paths = list(folder_info.get("paths") or [])
+            except Exception:
+                live_paths = []
+            if live_paths:
+                req_norm = str(product_folder or "").strip().casefold()
+                if not req_norm or any(
+                    req_norm == str(p or "").strip().casefold()
+                    for p in live_paths
+                ):
+                    if cache_stats is not None:
+                        cache_stats["product_hits"] = (
+                            cache_stats.get("product_hits", 0) + 1
+                        )
+                    log(
+                        "预检缓存命中并确认产品：%s（ID=%d）" % (machine_code, pid)
+                    )
+                    return {
+                        "object_id": pid,
+                        "identity": str(
+                            cached.get("product_identity") or machine_code
+                        ).strip(),
+                        "name": str(
+                            cached.get("product_name") or product_name or ""
+                        ).strip(),
+                        "folder_paths": live_paths,
+                        "folder_path": live_paths[0],
+                        "from_design_cache": True,
+                    }
+            if cache_stats is not None:
+                cache_stats["fallbacks"] = cache_stats.get("fallbacks", 0) + 1
+    return find_machine_product(
+        uploader,
+        machine_code,
+        product_name=product_name,
+        product_folder=product_folder,
+    )
+
+
 def precheck_with_caxa(
     manifest: dict,
     account: dict,
     log=print,
     journal_path: str | None = None,
+    design_cache: design_tree.DesignTreeCache | None = None,
 ) -> dict:
     """Calibrate own/borrow against the live tree (explicit user action)."""
     relations = drawing_bundle.normalize_manifest_relations(manifest)
@@ -2250,6 +2475,14 @@ def precheck_with_caxa(
     uploader = None
     state_journal = None
     device_registration = None
+    active_cache = design_cache if design_cache is not None else _open_existing_design_cache(account)
+    cache_stats = {
+        "folder_hits": 0,
+        "product_hits": 0,
+        "relation_hits": 0,
+        "part_hits": 0,
+        "fallbacks": 0,
+    }
     try:
         bridge = CaxaBridge()
         state_journal = journal_module.TaskJournal(journal_path)
@@ -2277,6 +2510,8 @@ def precheck_with_caxa(
             log=log,
             force=True,
             existing_original_codes=existing_codes,
+            design_cache=active_cache,
+            cache_stats=cache_stats,
         )
         original_rules = apply_existing_original_rules(
             selected, relations, existing_parts
@@ -2326,14 +2561,34 @@ def precheck_with_caxa(
                 str(target.get("series_product_folder") or "").strip()
                 or drawing_bundle.series_product_folder(machine_code)
             )
-            requested_folder = resolve_series_product_folder(
+            requested_folder = _resolve_series_folder_with_cache(
                 uploader,
+                active_cache,
                 machine_code,
                 requested_folder=requested_folder,
+                log=log,
+                cache_stats=cache_stats,
             )
-            existing_part = find_existing_machine_part(
-                uploader, machine_code
-            )
+            existing_part = existing_parts.get(machine_code)
+            if existing_part is None and active_cache is not None and hasattr(uploader, "verify_cached_part"):
+                hits = active_cache.find_parts_by_identity(machine_code)
+                distinct_ids = {
+                    int(row.get("object_id") or 0)
+                    for row in hits
+                    if int(row.get("object_id") or 0) > 0
+                }
+                if len(distinct_ids) == 1:
+                    existing_part = uploader.verify_cached_part(
+                        next(iter(distinct_ids)), machine_code
+                    )
+                    if existing_part is not None:
+                        cache_stats["part_hits"] += 1
+                    else:
+                        cache_stats["fallbacks"] += 1
+            if existing_part is None:
+                existing_part = find_existing_machine_part(
+                    uploader, machine_code
+                )
             if existing_part is not None:
                 for item in target["members"]:
                     item["series_product_folder"] = requested_folder
@@ -2374,11 +2629,14 @@ def precheck_with_caxa(
                 target.get("series_product_name") or ""
             ).strip()
             product = (
-                find_machine_product(
+                _find_machine_product_with_cache(
                     uploader,
+                    active_cache,
                     machine_code,
                     product_name=requested_name,
                     product_folder=requested_folder,
+                    log=log,
+                    cache_stats=cache_stats,
                 )
                 if requested_name
                 else None
@@ -2504,6 +2762,7 @@ def precheck_with_caxa(
                 for key, value in original_rules.items()
                 if key != "existing_codes"
             },
+            "cache_stats": cache_stats,
             "device_registration": device_registration or {},
         }
     finally:

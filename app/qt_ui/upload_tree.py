@@ -118,12 +118,15 @@ class UploadTreeWidget(QTreeWidget):
     undoBatchBorrowRequested = Signal(object)
     normalizeRequested = Signal()
     deleteDrawingsRequested = Signal(list)
+    locateInQueryRequested = Signal(str)
+    removeExternalNodeRequested = Signal(str)
     warningRequested = Signal(str, str)
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self._items: list[dict] = []
         self._relations: list[dict] = []
+        self._external_nodes: dict[str, dict] = {}
         self._node_meta: dict[int, dict] = {}
         self._next_node_id = 0
         self._busy = False
@@ -281,9 +284,15 @@ class UploadTreeWidget(QTreeWidget):
         relations: list[dict],
         *,
         series_product_required_codes: set[str] | None = None,
+        external_nodes: dict[str, dict] | None = None,
     ) -> None:
         self._items = items
         self._relations = relations
+        self._external_nodes = {
+            drawing_bundle.normalize_code(k): dict(v)
+            for k, v in (external_nodes or {}).items()
+            if drawing_bundle.normalize_code(k) and isinstance(v, dict)
+        }
         required_codes = set(series_product_required_codes or ())
 
         selected_codes: set[str] = set()
@@ -368,11 +377,12 @@ class UploadTreeWidget(QTreeWidget):
                     if drawing_bundle.normalize_code(item.get("code")) not in child_codes
                 )
             )
-            root_codes.extend(
-                parent
-                for parent in sorted(grouped)
-                if parent not in batch and parent not in child_codes
-            )
+            for ext_code in self._external_nodes:
+                if ext_code not in batch and ext_code not in child_codes and ext_code not in root_codes:
+                    root_codes.append(ext_code)
+            for parent in sorted(grouped):
+                if parent not in batch and parent not in child_codes and parent not in root_codes:
+                    root_codes.append(parent)
 
             rendered_codes: set[str] = set()
             folder_groups: dict[str, QTreeWidgetItem] = {}
@@ -599,34 +609,58 @@ class UploadTreeWidget(QTreeWidget):
                         },
                     )
                 else:
+                    ext_info = self._external_nodes.get(code) or {}
                     link_type = str((relation or {}).get("link_type") or "borrow")
-                    relation_label = _format_relation_label(relation, has_children=False)
+                    relation_label = _format_relation_label(
+                        relation, has_children=bool(grouped.get(code))
+                    )
+                    ext_name = str(ext_info.get("name") or "").strip()
                     row_values[COL_CODE] = code
-                    row_values[COL_KIND] = "外部节点"
+                    row_values[COL_NAME] = ext_name
+                    row_values[COL_KIND] = "CAXA已有对象" if ext_info else "外部节点"
                     row_values[COL_RELATION] = relation_label
                     row_values[COL_SOURCE] = (
-                        _format_relation_source(relation) if relation else "设计树节点"
+                        _format_relation_source(relation)
+                        if relation
+                        else ("设计树" if ext_info else "设计树节点")
                     )
                     row_values[COL_PARENT] = (
                         str((relation or {}).get("parent_code") or "")
                         or (code if code.startswith("03.") else "")
                     )
                     row_values[COL_STATUS] = (
-                        str((relation or {}).get("link_status") or "") or "待处理"
+                        str((relation or {}).get("link_status") or "")
+                        or ("仅关联（不传图）" if ext_info else "待处理")
                     )
-                    row_values[COL_TARGET] = str((relation or {}).get("note") or "")
+                    ext_folder = str(ext_info.get("series_product_folder") or "").strip()
+                    row_values[COL_TARGET] = (
+                        str((relation or {}).get("note") or "")
+                        or (("目录：" + ext_folder) if ext_folder else "仅建立关系，不传图")
+                    )
                     row_values[COL_UPLOAD] = "—"
                     tw_item = QTreeWidgetItem(row_values)
-                    tw_item.setForeground(COL_CODE, muted_brush)
+                    if not ext_info:
+                        tw_item.setForeground(COL_CODE, muted_brush)
                     tw_item.setForeground(COL_KIND, muted_brush)
                     if link_type == "borrow" and row_values[COL_STATUS] == "待核实":
                         tw_item.setForeground(COL_STATUS, warning_brush)
+                    if ext_info:
+                        tip_parts = ["CAXA 已有对象：%s %s" % (code, ext_name)]
+                        if ext_info.get("series_product_name"):
+                            tip_parts.append("产品名称：%s" % ext_info["series_product_name"])
+                        if ext_folder:
+                            tip_parts.append("系列目录：%s" % ext_folder)
+                        tip_parts.append("可直接拖拽到其他节点下借用，或接收其他图纸拖入。")
+                        tip_text = "\n".join(tip_parts)
+                        for col in (COL_CODE, COL_NAME, COL_TARGET):
+                            tw_item.setToolTip(col, tip_text)
                     self._set_node_meta(
                         tw_item,
                         {
                             "kind": "external",
                             "code": code,
                             "item": None,
+                            "external_node": ext_info or None,
                             "relation": relation,
                             "product_code": "",
                             "series_path": "",
@@ -1014,6 +1048,16 @@ class UploadTreeWidget(QTreeWidget):
                 "借用已有零件…",
                 lambda c=code: self.addRelationRequested.emit(c),
             )
+            menu.addAction(
+                "在设计树中定位 / 查看现网图纸",
+                lambda c=code: self.locateInQueryRequested.emit(c),
+            )
+
+        if meta.get("kind") == "external" and code and code in self._external_nodes:
+            menu.addAction(
+                "从列表移除此外部对象",
+                lambda c=code: self.removeExternalNodeRequested.emit(c),
+            )
 
         if item_dict is not None:
             menu.addAction("规范文件名", self.normalizeRequested.emit)
@@ -1081,12 +1125,18 @@ class UploadTreeWidget(QTreeWidget):
                 pass
         self._drop_target_item = tree_item
         if tree_item is not None:
-            highlight = QBrush(QColor("#d4effb"))
+            highlight = QBrush(QColor(PALETTE["drop_target_bg"]))
             try:
                 for col in range(len(HEADERS)):
                     tree_item.setBackground(col, highlight)
             except RuntimeError:
                 self._drop_target_item = None
+
+    def apply_theme(self) -> None:
+        if self._drop_target_item is not None:
+            current = self._drop_target_item
+            self._drop_target_item = None
+            self.set_drop_target_item(current)
 
     def _is_descendant_code(self, code: str, ancestor: str) -> bool:
         current = drawing_bundle.normalize_code(code)
@@ -1111,12 +1161,14 @@ class UploadTreeWidget(QTreeWidget):
             stack.extend(parents_by_child.get(node, ()))
         return False
 
-    def _drag_badge_pixmap(self, codes: list[str], first_name: str) -> QPixmap:
+    def _drag_badge_pixmap(
+        self, codes: list[str], first_name: str, *, prefix: str = "PDF"
+    ) -> QPixmap:
         if len(codes) > 1:
-            text = "PDF × %d  %s 等" % (len(codes), codes[0])
+            text = "%s × %d  %s 等" % (prefix, len(codes), codes[0])
         else:
             label = " ".join(v for v in (codes[0], first_name) if v)
-            text = "PDF  " + label
+            text = "%s  %s" % (prefix, label)
         metrics = self.fontMetrics()
         width = min(320, max(120, metrics.horizontalAdvance(text) + 24))
         height = metrics.height() + 14
@@ -1126,10 +1178,10 @@ class UploadTreeWidget(QTreeWidget):
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         path = QPainterPath()
         path.addRoundedRect(1, 1, width - 2, height - 2, 5, 5)
-        painter.fillPath(path, QColor("#eef7ff"))
-        painter.setPen(QPen(QColor("#00668a"), 1))
+        painter.fillPath(path, QColor(PALETTE["drag_badge_bg"]))
+        painter.setPen(QPen(QColor(PALETTE["drag_badge_border"]), 1))
         painter.drawPath(path)
-        painter.setPen(QColor("#17324d"))
+        painter.setPen(QColor(PALETTE["drag_badge_fg"]))
         font = QFont(self.font())
         font.setBold(True)
         painter.setFont(font)
@@ -1146,23 +1198,36 @@ class UploadTreeWidget(QTreeWidget):
             return
         codes: list[str] = []
         first_name = ""
+        has_local_item = False
         for tw_item in self.selectedItems():
             meta = self.node_meta(tw_item)
             item_dict = meta.get("item")
+            ext_dict = meta.get("external_node")
+            is_external = meta.get("kind") == "external"
             code = drawing_bundle.normalize_code(meta.get("code"))
-            if item_dict is None or not code:
+            if (item_dict is None and not is_external) or not code:
                 continue
+            if item_dict is not None:
+                has_local_item = True
             if code not in codes:
                 codes.append(code)
                 if not first_name:
-                    first_name = str(item_dict.get("name") or "")
+                    first_name = str(
+                        (item_dict or ext_dict or {}).get("name") or ""
+                    )
         if not codes:
             return
         mime = QMimeData()
         mime.setData(INTERNAL_ROW_MIME, json.dumps(codes).encode("utf-8"))
         drag = QDrag(self)
         drag.setMimeData(mime)
-        drag.setPixmap(self._drag_badge_pixmap(codes, first_name))
+        drag.setPixmap(
+            self._drag_badge_pixmap(
+                codes,
+                first_name,
+                prefix="PDF" if has_local_item else "CAXA",
+            )
+        )
         drag.exec(Qt.DropAction.CopyAction)
 
     @staticmethod

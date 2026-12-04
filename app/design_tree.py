@@ -221,6 +221,8 @@ class DesignTreeCache:
                     ON nodes(parent_id, kind, sort_key);
                 CREATE INDEX IF NOT EXISTS idx_nodes_kind_object
                     ON nodes(kind, object_id);
+                CREATE INDEX IF NOT EXISTS idx_nodes_kind_identity
+                    ON nodes(kind, identity COLLATE NOCASE);
                 """
             )
             columns = {
@@ -1009,3 +1011,231 @@ class DesignTreeCache:
                 connection.rollback()
                 raise
         return {"children": len(child_rows)}
+
+    def find_parts_by_identity(self, identity: str) -> list[dict]:
+        """Find cached part nodes matching exact identity (case-insensitive)."""
+        code = _text(identity)
+        if not code:
+            return []
+        with self._connection() as connection:
+            rows = connection.execute(
+                "SELECT * FROM nodes WHERE kind='part' AND LOWER(identity)=LOWER(?) "
+                "ORDER BY reference ASC, updated_at DESC, node_id ASC",
+                (code,),
+            ).fetchall()
+        return [
+            value
+            for value in (self._row_to_node(row) for row in rows)
+            if value is not None
+        ]
+
+    def all_folders(self) -> list[dict]:
+        """Return all cached ProductFolder entries for fast offline path matching."""
+        with self._connection() as connection:
+            rows = connection.execute(
+                "SELECT * FROM nodes WHERE kind='folder' ORDER BY sort_key, name"
+            ).fetchall()
+        folders: list[dict] = []
+        for row in rows:
+            node = self._row_to_node(row)
+            if node is None:
+                continue
+            data = node.get("data") or {}
+            path = _normalize_folder_path(data.get("path") or node.get("identity") or node.get("name"))
+            if not path:
+                continue
+            folders.append(
+                {
+                    "node_id": node["node_id"],
+                    "object_id": int(node.get("object_id") or 0),
+                    "path": path,
+                    "name": _text(node.get("name") or path.rsplit("/", 1)[-1]),
+                }
+            )
+        return folders
+
+    def find_product_context_for_node(self, node_id: str) -> dict:
+        """Resolve ancestor folder path, product id/name/code for any cached node."""
+        ancestors = self.ancestor_path(node_id)
+        folder_path = ""
+        product_id = 0
+        product_identity = ""
+        product_name = ""
+        machine_code = ""
+        for anc in ancestors:
+            kind = str(anc.get("kind") or "")
+            data = anc.get("data") or {}
+            if kind == "folder":
+                candidate_path = _normalize_folder_path(
+                    data.get("path") or anc.get("identity") or anc.get("name")
+                )
+                if candidate_path:
+                    folder_path = candidate_path
+            elif kind == "product":
+                product_id = int(data.get("product_id") or anc.get("object_id") or 0)
+                product_identity = _text(data.get("product_identity") or anc.get("identity"))
+                product_name = _text(data.get("product_name") or anc.get("name"))
+                if not folder_path:
+                    paths = data.get("folder_paths") or []
+                    if paths:
+                        folder_path = _normalize_folder_path(paths[0])
+            elif kind == "part":
+                ident = _text(anc.get("identity")).upper()
+                if ident.startswith("03.") and not machine_code:
+                    machine_code = ident
+        return {
+            "folder_path": folder_path,
+            "product_id": product_id,
+            "product_identity": product_identity,
+            "product_name": product_name,
+            "machine_code": machine_code,
+        }
+
+    def cached_direct_relation(
+        self, parent_identity: str, child_identity: str
+    ) -> dict | None:
+        """Look up a cached direct parent->child part relation by identity."""
+        parent_code = _text(parent_identity)
+        child_code = _text(child_identity)
+        if not parent_code or not child_code:
+            return None
+        with self._connection() as connection:
+            row = connection.execute(
+                "SELECT p.node_id AS parent_node_id, p.object_id AS parent_id, "
+                "p.identity AS parent_identity, c.node_id AS child_node_id, "
+                "c.object_id AS child_id, c.identity AS child_identity, "
+                "c.reference AS reference "
+                "FROM nodes p INNER JOIN nodes c ON c.parent_id = p.node_id "
+                "WHERE p.kind='part' AND c.kind='part' "
+                "AND LOWER(p.identity)=LOWER(?) AND LOWER(c.identity)=LOWER(?) "
+                "ORDER BY c.updated_at DESC LIMIT 1",
+                (parent_code, child_code),
+            ).fetchone()
+        if row is None:
+            return None
+        parent_id = int(row["parent_id"] or 0)
+        child_id = int(row["child_id"] or 0)
+        if parent_id <= 0 or child_id <= 0:
+            return None
+        reference = bool(row["reference"])
+        return {
+            "parent_node_id": str(row["parent_node_id"] or ""),
+            "child_node_id": str(row["child_node_id"] or ""),
+            "parent_id": parent_id,
+            "child_id": child_id,
+            "parent_identity": _text(row["parent_identity"]),
+            "child_identity": _text(row["child_identity"]),
+            "reference": reference,
+            "link_type": "borrow" if reference else "own",
+        }
+
+    def find_cached_product_for_machine(
+        self, machine_code: str, product_name: str = ""
+    ) -> dict | None:
+        """Locate cached product metadata for an 03 machine from parts or product nodes."""
+        code = _text(machine_code)
+        pname = _text(product_name)
+        for part in self.find_parts_by_identity(code):
+            ctx = self.find_product_context_for_node(part["node_id"])
+            if int(ctx.get("product_id") or 0) > 0:
+                return {
+                    **ctx,
+                    "part_id": int(part.get("object_id") or 0),
+                    "part_node_id": part["node_id"],
+                }
+        with self._connection() as connection:
+            rows = []
+            if code:
+                rows = connection.execute(
+                    "SELECT * FROM nodes WHERE kind='product' AND LOWER(identity)=LOWER(?) "
+                    "ORDER BY updated_at DESC",
+                    (code,),
+                ).fetchall()
+            if not rows and pname:
+                rows = connection.execute(
+                    "SELECT * FROM nodes WHERE kind='product' AND LOWER(name)=LOWER(?) "
+                    "ORDER BY updated_at DESC",
+                    (pname,),
+                ).fetchall()
+        for row in rows:
+            node = self._row_to_node(row)
+            if node is None:
+                continue
+            ctx = self.find_product_context_for_node(node["node_id"])
+            if int(ctx.get("product_id") or 0) > 0:
+                return {
+                    **ctx,
+                    "part_id": 0,
+                    "part_node_id": "",
+                }
+        return None
+
+    def mark_stale_for_write(
+        self,
+        part_identities: Iterable[str] = (),
+        folder_paths: Iterable[str] = (),
+    ) -> list[str]:
+        """Mark cached subtrees stale after a CAXA write and return affected node IDs."""
+        codes = {
+            _text(val).upper()
+            for val in (part_identities or ())
+            if _text(val)
+        }
+        folders = {
+            _normalize_folder_path(val)
+            for val in (folder_paths or ())
+            if _normalize_folder_path(val)
+        }
+        if not codes and not folders:
+            return []
+        affected: list[str] = []
+        seen: set[str] = set()
+        with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                if codes:
+                    code_list = sorted(codes)
+                    for start in range(0, len(code_list), _SQL_CHUNK_SIZE):
+                        chunk = code_list[start : start + _SQL_CHUNK_SIZE]
+                        placeholders = ",".join("?" for _ in chunk)
+                        rows = connection.execute(
+                            "SELECT node_id, parent_id, kind FROM nodes "
+                            "WHERE UPPER(identity) IN (%s)" % placeholders,
+                            chunk,
+                        ).fetchall()
+                        for r in rows:
+                            nid = str(r["node_id"] or "")
+                            pid = str(r["parent_id"] or "")
+                            if nid and nid not in seen:
+                                seen.add(nid)
+                                affected.append(nid)
+                            if pid and str(r["kind"] or "") in ("product", "part") and pid not in seen:
+                                seen.add(pid)
+                                affected.append(pid)
+                for fpath in folders:
+                    fid = folder_node_id(fpath)
+                    row = connection.execute(
+                        "SELECT node_id FROM nodes WHERE node_id=?",
+                        (fid,),
+                    ).fetchone()
+                    if row is not None and fid not in seen:
+                        seen.add(fid)
+                        affected.append(fid)
+                    connection.execute(
+                        "DELETE FROM meta WHERE key=?",
+                        ("folder_products_loaded:" + fid,),
+                    )
+                if affected:
+                    for start in range(0, len(affected), _SQL_CHUNK_SIZE):
+                        chunk = affected[start : start + _SQL_CHUNK_SIZE]
+                        placeholders = ",".join("?" for _ in chunk)
+                        connection.execute(
+                            "UPDATE nodes SET children_state='unknown' "
+                            "WHERE node_id IN (%s)" % placeholders,
+                            chunk,
+                        )
+                connection.commit()
+            except Exception:
+                connection.rollback()
+                raise
+        return affected

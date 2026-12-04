@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import os
+import shutil
+import tempfile
 import threading
 from collections.abc import Callable
 from typing import Any
@@ -27,14 +29,17 @@ from PySide6.QtWidgets import (
     QProgressBar,
     QPushButton,
     QRadioButton,
+    QSplitter,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
     QWidget,
 )
 
-import query_logic
 import config
+import drawing_bundle
+import query_logic
+from qt_ui.query_preview import QtPdfPreviewWidget
 from qt_ui.workers import run_in_daemon
 from query_service import CaxaQueryService
 
@@ -591,6 +596,9 @@ class QtExportDrawingsDialog(QDialog):
         root_identity: str = "",
         root_name: str = "",
         settings: dict[str, Any],
+        initial_code_list: list[str] | None = None,
+        activate_code_list: bool = False,
+        on_clear_staged: Callable[[], None] | None = None,
     ):
         super().__init__(parent)
         self._service_provider = service_provider
@@ -598,6 +606,13 @@ class QtExportDrawingsDialog(QDialog):
         self.root_identity = str(root_identity or "").strip()
         self.root_name = str(root_name or "").strip()
         self.settings = dict(settings or {})
+        self._initial_code_list = [
+            str(code or "").strip()
+            for code in (initial_code_list or [])
+            if str(code or "").strip()
+        ]
+        self._activate_code_list = bool(activate_code_list)
+        self._on_clear_staged = on_clear_staged
 
         self._cancel_event = threading.Event()
         self._running = False
@@ -605,7 +620,9 @@ class QtExportDrawingsDialog(QDialog):
         self._last_zip_path = ""
         self._option_widgets: list[QWidget] = []
 
-        self.setWindowTitle("打包导出图纸 · %s" % self.root_identity)
+        self.setWindowTitle(
+            "打包导出图纸 · %s" % (self.root_identity or "按图号清单")
+        )
         self.resize(660, 620)
         self.setMinimumSize(560, 520)
 
@@ -669,7 +686,7 @@ class QtExportDrawingsDialog(QDialog):
         code_radio = QRadioButton(
             "按图号清单导出（粘贴 ERP / Excel 列）", opts_card
         )
-        code_radio.setChecked(not bool(self.root_identity))
+        code_radio.setChecked(self._activate_code_list or (not bool(self.root_identity)))
         self.scope_group.addButton(code_radio)
         self._scope_radios["code_list"] = code_radio
         self._option_widgets.append(code_radio)
@@ -720,11 +737,15 @@ class QtExportDrawingsDialog(QDialog):
         self.clear_codes_button = QPushButton("清空", self.code_list_panel)
         self.clear_codes_button.setProperty("mini", "true")
         self.clear_codes_button.clicked.connect(
-            lambda _checked=False: self.code_list_edit.clear()
+            lambda _checked=False: self._clear_code_list_text()
         )
         self._option_widgets.append(self.clear_codes_button)
         code_tools.addWidget(self.clear_codes_button)
         code_panel_layout.addLayout(code_tools)
+
+        if self._initial_code_list:
+            self.code_list_edit.setPlainText("\n".join(self._initial_code_list))
+            self._update_code_list_count()
 
         self.code_list_panel.setVisible(code_radio.isChecked())
         for r in self._scope_radios.values():
@@ -1192,4 +1213,395 @@ class QtExportDrawingsDialog(QDialog):
             self.progress_label.setText("正在取消当前导出，请稍候…")
             event.ignore()
             return
+        super().closeEvent(event)
+
+    def _clear_code_list_text(self) -> None:
+        self.code_list_edit.clear()
+        if callable(self._on_clear_staged):
+            self._on_clear_staged()
+
+
+class QtUpgradeDrawingDialog(QDialog):
+    """Single-drawing upgrade dialog with target info + local PDF preview."""
+
+    def __init__(
+        self,
+        parent: QWidget | None = None,
+        *,
+        target_code: str,
+        target_name: str = "",
+        target_kind: str = "",
+        target_machine: str = "",
+        series_product_name: str = "",
+        series_product_folder: str = "",
+        local_pdf_path: str,
+        upload_settings: dict[str, Any],
+    ):
+        super().__init__(parent)
+        self._target_code = drawing_bundle.normalize_code(target_code)
+        inferred_kind, inferred_machine = drawing_bundle.infer_kind(self._target_code)
+        self._target_kind = target_kind or inferred_kind
+        self._target_machine = (
+            drawing_bundle.normalize_code(target_machine)
+            or inferred_machine
+            or ""
+        )
+        self._target_name = (
+            ""
+            if drawing_bundle.is_single_letter_process_code(self._target_code)
+            else str(target_name or "").strip()
+        )
+        self._series_product_name = str(series_product_name or "").strip()
+        self._series_product_folder = str(series_product_folder or "").strip()
+        self._local_pdf_path = str(local_pdf_path or "")
+        self._upload_settings = dict(upload_settings or {})
+
+        self._temp_dir = tempfile.mkdtemp(prefix="caxa_upgrade_preview_")
+        self._render_request = 0
+        self._closed = False
+        self._result_item: dict[str, Any] | None = None
+
+        self.setWindowTitle("为此图纸升版 · %s" % self._target_code)
+        self.resize(1040, 680)
+        self.setMinimumSize(820, 520)
+
+        self._build_ui()
+        self._refresh_target_summary()
+        self._load_local_pdf(self._local_pdf_path)
+
+    def _build_ui(self) -> None:
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(12, 12, 12, 12)
+        outer.setSpacing(8)
+
+        splitter = QSplitter(Qt.Orientation.Horizontal, self)
+
+        # Left pane: code, name, expected filename, upload config summary
+        left_widget = QFrame(splitter)
+        left_widget.setObjectName("CardPanel")
+        left_layout = QVBoxLayout(left_widget)
+        left_layout.setContentsMargins(14, 12, 14, 12)
+        left_layout.setSpacing(10)
+
+        title = QLabel("单图升版确认", left_widget)
+        title.setObjectName("TitleLabel")
+        left_layout.addWidget(title)
+
+        info_grid = QGridLayout()
+        info_grid.setHorizontalSpacing(10)
+        info_grid.setVerticalSpacing(8)
+        info_grid.setColumnStretch(1, 1)
+
+        info_grid.addWidget(self._section_label("目标图号", left_widget), 0, 0)
+        self.code_edit = QLineEdit(self._target_code, left_widget)
+        self.code_edit.setReadOnly(True)
+        info_grid.addWidget(self.code_edit, 0, 1)
+
+        info_grid.addWidget(self._section_label("图样名称", left_widget), 1, 0)
+        self.name_edit = QLineEdit(self._target_name, left_widget)
+        if drawing_bundle.is_single_letter_process_code(self._target_code):
+            self.name_edit.setReadOnly(True)
+            self.name_edit.setPlaceholderText("单字母工艺文档不带名称")
+        else:
+            self.name_edit.textChanged.connect(self._refresh_target_summary)
+        info_grid.addWidget(self.name_edit, 1, 1)
+
+        info_grid.addWidget(self._section_label("文档类型", left_widget), 2, 0)
+        kind_text = drawing_bundle.ITEM_KIND_LABELS.get(
+            self._target_kind, self._target_kind
+        )
+        self.kind_label = QLabel(kind_text, left_widget)
+        info_grid.addWidget(self.kind_label, 2, 1)
+
+        info_grid.addWidget(self._section_label("写入文件名", left_widget), 3, 0)
+        self.expected_filename_edit = QLineEdit("", left_widget)
+        self.expected_filename_edit.setReadOnly(True)
+        info_grid.addWidget(self.expected_filename_edit, 3, 1)
+
+        info_grid.addWidget(self._section_label("本地文件", left_widget), 4, 0)
+        file_row = QHBoxLayout()
+        file_row.setSpacing(6)
+        self.local_file_edit = QLineEdit(self._local_pdf_path, left_widget)
+        self.local_file_edit.setReadOnly(True)
+        file_row.addWidget(self.local_file_edit, 1)
+        self.rechoose_button = QPushButton("重选…", left_widget)
+        self.rechoose_button.setProperty("mini", "true")
+        self.rechoose_button.clicked.connect(self._rechoose_file)
+        file_row.addWidget(self.rechoose_button)
+        info_grid.addLayout(file_row, 4, 1)
+
+        left_layout.addLayout(info_grid)
+
+        self.mismatch_badge = QLabel("", left_widget)
+        self.mismatch_badge.setObjectName("BadgeWarn")
+        self.mismatch_badge.setWordWrap(True)
+        self.mismatch_badge.setVisible(False)
+        left_layout.addWidget(self.mismatch_badge)
+
+        cfg_frame = QFrame(left_widget)
+        cfg_frame.setObjectName("CardPanel")
+        cfg_layout = QVBoxLayout(cfg_frame)
+        cfg_layout.setContentsMargins(10, 8, 10, 8)
+        cfg_layout.setSpacing(4)
+        cfg_title = QLabel("将沿用上传页配置发起升版", cfg_frame)
+        cfg_title.setObjectName("SectionLabel")
+        cfg_layout.addWidget(cfg_title)
+
+        ip = str(self._upload_settings.get("ip") or "")
+        port = str(self._upload_settings.get("port") or "")
+        user = str(self._upload_settings.get("user") or "")
+        start_wf = bool(self._upload_settings.get("start_workflow"))
+        performer = str(self._upload_settings.get("performer") or "").strip()
+        wf_text = (
+            "是（审核人：%s）" % (performer or "未填写！")
+            if start_wf
+            else "否（仅升版上传，不发起流程）"
+        )
+        cfg_lines = [
+            "CAXA 服务器：%s@%s:%s" % (user or "-", ip or "-", port or "-"),
+            "处理策略：升版（为已有图纸追加版次，仅升版不改借用关系）",
+            "发起“审核打印”流程：%s" % wf_text,
+        ]
+        self.cfg_summary_label = QLabel("\n".join(cfg_lines), cfg_frame)
+        self.cfg_summary_label.setObjectName("MutedLabel")
+        self.cfg_summary_label.setWordWrap(True)
+        cfg_layout.addWidget(self.cfg_summary_label)
+        left_layout.addWidget(cfg_frame)
+
+        self.preview_status_label = QLabel("", left_widget)
+        self.preview_status_label.setObjectName("MutedLabel")
+        self.preview_status_label.setWordWrap(True)
+        left_layout.addWidget(self.preview_status_label)
+
+        left_layout.addStretch(1)
+
+        btn_row = QHBoxLayout()
+        btn_row.addStretch(1)
+        self.confirm_button = QPushButton("确认升版", left_widget)
+        self.confirm_button.setObjectName("PrimaryButton")
+        self.confirm_button.setDefault(True)
+        self.confirm_button.clicked.connect(self._confirm_upgrade)
+        btn_row.addWidget(self.confirm_button)
+
+        self.cancel_button = QPushButton("取消", left_widget)
+        self.cancel_button.clicked.connect(self.reject)
+        btn_row.addWidget(self.cancel_button)
+        left_layout.addLayout(btn_row)
+
+        # Right pane: PDF preview
+        right_widget = QFrame(splitter)
+        right_widget.setObjectName("CardPanel")
+        right_layout = QVBoxLayout(right_widget)
+        right_layout.setContentsMargins(10, 10, 10, 10)
+        right_layout.setSpacing(6)
+
+        preview_title = QLabel("待上传本地图纸预览", right_widget)
+        preview_title.setObjectName("SectionLabel")
+        right_layout.addWidget(preview_title)
+
+        self.preview_widget = QtPdfPreviewWidget(right_widget)
+        self.preview_widget.pageRequested.connect(self._render_pdf_page)
+        right_layout.addWidget(self.preview_widget, 1)
+
+        splitter.addWidget(left_widget)
+        splitter.addWidget(right_widget)
+        splitter.setStretchFactor(0, 2)
+        splitter.setStretchFactor(1, 3)
+        outer.addWidget(splitter, 1)
+
+    @staticmethod
+    def _section_label(text: str, parent: QWidget) -> QLabel:
+        lbl = QLabel(text, parent)
+        lbl.setObjectName("SectionLabel")
+        return lbl
+
+    def _current_name(self) -> str:
+        if drawing_bundle.is_single_letter_process_code(self._target_code):
+            return ""
+        return self.name_edit.text().strip()
+
+    def _refresh_target_summary(self) -> None:
+        name = self._current_name()
+        expected = drawing_bundle.expected_drawing_filename(
+            self._target_code, name
+        )
+        self.expected_filename_edit.setText(expected)
+        self.local_file_edit.setText(self._local_pdf_path)
+
+        base_name = os.path.basename(self._local_pdf_path)
+        parsed_code, _parsed_name, _errs = drawing_bundle.parse_drawing_filename(
+            base_name
+        )
+        if parsed_code and parsed_code != self._target_code:
+            self.mismatch_badge.setText(
+                "注意：所选本地文件名识别为 %s，与目标图号 %s 不一致！"
+                "确认后将按 %s 覆盖升版，请对照右侧预览图仔细核对。"
+                % (parsed_code, self._target_code, expected)
+            )
+            self.mismatch_badge.setVisible(True)
+        elif not parsed_code:
+            self.mismatch_badge.setText(
+                "提示：本地文件名“%s”未按图号命名；确认后将自动按 %s 写入 CAXA 升版。"
+                % (base_name, expected)
+            )
+            self.mismatch_badge.setVisible(True)
+        else:
+            self.mismatch_badge.setVisible(False)
+
+    def _rechoose_file(self) -> None:
+        chosen, _ = QFileDialog.getOpenFileName(
+            self,
+            "选择用于升版的本地 PDF",
+            os.path.dirname(self._local_pdf_path) if self._local_pdf_path else "",
+            "PDF (*.pdf)",
+        )
+        if chosen:
+            self._local_pdf_path = chosen
+            self._refresh_target_summary()
+            self._load_local_pdf(chosen)
+
+    def _load_local_pdf(self, pdf_path: str) -> None:
+        self._render_pdf_page(0, pdf_path=pdf_path)
+
+    def _render_pdf_page(
+        self, page_index: int = 0, *, pdf_path: str | None = None
+    ) -> None:
+        target_pdf = pdf_path or self._local_pdf_path
+        if not target_pdf or not os.path.isfile(target_pdf):
+            self.preview_widget.clear_preview()
+            self.preview_status_label.setText("本地 PDF 文件不存在：%s" % target_pdf)
+            return
+        self._render_request += 1
+        request_id = self._render_request
+        self.preview_status_label.setText("正在渲染第 %d 页预览…" % (int(page_index) + 1))
+
+        def _worker():
+            import pypdfium2 as pdfium
+            from PIL import Image  # noqa: F401
+
+            out_png = os.path.join(
+                self._temp_dir, "req_%d_p%d.png" % (request_id, int(page_index))
+            )
+            document = pdfium.PdfDocument(target_pdf)
+            page = None
+            try:
+                total = max(1, int(len(document)))
+                idx = max(0, min(int(page_index), total - 1))
+                out_png = os.path.join(
+                    self._temp_dir, "req_%d_p%d.png" % (request_id, idx)
+                )
+                page = document[idx]
+                w, h = page.get_size()
+                scale = max(0.2, min(1600.0 / float(max(w, h, 1)), 2.5))
+                bitmap = page.render(scale=scale)
+                image = bitmap.to_pil().convert("RGB")
+                image.save(out_png, "PNG")
+                return (target_pdf, out_png, idx, total)
+            finally:
+                if page is not None:
+                    try:
+                        page.close()
+                    except Exception:
+                        pass
+                try:
+                    document.close()
+                except Exception:
+                    pass
+
+        def _done(res):
+            if self._closed or request_id != self._render_request:
+                return
+            r_pdf, out_png, idx, total = res
+            self.preview_widget.set_preview(
+                out_png,
+                pdf_path=r_pdf,
+                page_index=idx,
+                page_count=total,
+            )
+            self.preview_status_label.setText(
+                "预览就绪：共 %d 页（%s）" % (total, os.path.basename(r_pdf))
+            )
+
+        def _error(exc):
+            if self._closed or request_id != self._render_request:
+                return
+            self.preview_widget.clear_preview()
+            self.preview_status_label.setText("本地 PDF 渲染失败：%s" % exc)
+
+        run_in_daemon(
+            _worker,
+            on_result=_done,
+            on_error=_error,
+            parent=self,
+            name="caxa-qt-upgrade-preview",
+        )
+
+    def build_upgrade_item(self) -> dict[str, Any]:
+        """Build a validated manifest item representing this single-drawing upgrade."""
+        name = self._current_name()
+        expected = drawing_bundle.expected_drawing_filename(
+            self._target_code, name
+        )
+        digest, size = drawing_bundle.compute_fingerprint(self._local_pdf_path)
+        item: dict[str, Any] = {
+            "source": os.path.basename(self._local_pdf_path),
+            "file_path": self._local_pdf_path,
+            "code": self._target_code,
+            "name": name,
+            "kind": self._target_kind,
+            "machine": self._target_machine,
+            "target": expected,
+            "ok": True,
+            "upload_sel": True,
+            "existing_original": True,
+            "upgrade_only": self._target_kind == "component",
+            "series_product_name": self._series_product_name,
+            "series_product_folder": self._series_product_folder,
+            "sha256": digest,
+            "size": size,
+            "fingerprint_source": "single_upgrade",
+            "status": "待上传",
+        }
+        return item
+
+    def _confirm_upgrade(self) -> None:
+        if not self._local_pdf_path or not os.path.isfile(self._local_pdf_path):
+            QMessageBox.warning(self, "无法升版", "请选择有效的本地 PDF 文件。")
+            return
+        try:
+            candidate = self.build_upgrade_item()
+        except Exception as exc:
+            QMessageBox.warning(self, "读取本地文件失败", str(exc))
+            return
+        problems = drawing_bundle.item_problems(candidate, check_content=True)
+        if problems:
+            QMessageBox.warning(self, "参数校验未通过", "；".join(problems))
+            return
+        if self._upload_settings.get("start_workflow") and not str(
+            self._upload_settings.get("performer") or ""
+        ).strip():
+            QMessageBox.warning(
+                self,
+                "缺少流程审核人",
+                "上传页已勾选“上传成功后发起审核打印流程”，但未填写审核人姓名；"
+                "请先在上传页填写审核人或取消勾选流程后再升版。",
+            )
+            return
+        self._result_item = candidate
+        self.accept()
+
+    def upgrade_manifest_item(self) -> dict[str, Any] | None:
+        return dict(self._result_item) if self._result_item is not None else None
+
+    def _cleanup_temp(self) -> None:
+        self._closed = True
+        if self._temp_dir and os.path.isdir(self._temp_dir):
+            shutil.rmtree(self._temp_dir, ignore_errors=True)
+
+    def done(self, result: int) -> None:  # noqa: N802
+        self._cleanup_temp()
+        super().done(result)
+
+    def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802
+        self._cleanup_temp()
         super().closeEvent(event)

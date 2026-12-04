@@ -30,6 +30,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from qt_ui import PALETTE
+
 
 def _clamp(value: float, low: float, high: float) -> float:
     return max(low, min(high, value))
@@ -53,15 +55,20 @@ class _PreviewGraphicsView(QGraphicsView):
         self.setResizeAnchor(QGraphicsView.ViewportAnchor.AnchorViewCenter)
         self.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.setFrameShape(QFrame.Shape.StyledPanel)
-        self.setBackgroundBrush(QColor("#eef3f8"))
+        self.apply_theme()
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+
+    def apply_theme(self) -> None:
+        bg = PALETTE["preview_canvas_bg"]
+        border = PALETTE["border"]
+        self.setBackgroundBrush(QColor(bg))
         self.setStyleSheet(
             "QGraphicsView {"
-            "  background-color: #eef3f8;"
-            "  border: 1px solid #d6e0eb;"
+            f"  background-color: {bg};"
+            f"  border: 1px solid {border};"
             "  border-radius: 4px;"
             "}"
         )
-        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
 
     def wheelEvent(self, event: QWheelEvent) -> None:  # noqa: N802
         mods = event.modifiers()
@@ -542,3 +549,6 @@ class QtPdfPreviewWidget(QWidget):
 
         rot = self._rotation % 360
         self.rotation_label.setText(("旋转 %d°" % rot) if rot else "")
+
+    def apply_theme(self) -> None:
+        self.view.apply_theme()

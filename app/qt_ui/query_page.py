@@ -6,7 +6,7 @@ import os
 import threading
 from typing import Any
 
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import QItemSelectionModel, Qt, QTimer  # noqa: E402
 from PySide6.QtGui import QBrush, QColor, QFont, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -14,6 +14,7 @@ from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
     QDialog,
+    QFileDialog,
     QFrame,
     QGridLayout,
     QHBoxLayout,
@@ -39,10 +40,14 @@ from PySide6.QtWidgets import (
 import clipboard_files
 import config
 import design_tree
+import drawing_bundle
 import query_logic
+import upload_ui_logic as ui_logic
+from qt_ui import PALETTE
 from qt_ui.query_dialogs import (
     PartSearchChoiceDialog,
     QtExportDrawingsDialog,
+    QtUpgradeDrawingDialog,
     _SortableTableItem,
 )
 from qt_ui.query_preview import QtPdfPreviewWidget
@@ -54,6 +59,7 @@ from query_service import (
     fixture_root,
     fixture_settings,
 )
+from upload_core import upload_bundle
 
 
 def _repolish(widget: QWidget) -> None:
@@ -130,6 +136,9 @@ class QtQueryPage(QWidget):
         self._design_locating = False
         self._design_brushes: dict[str, QBrush] = {}
         self._design_fonts: dict[str, QFont] = {}
+        self._staged_export_codes: list[str] = []
+        self._pending_auto_locate_code: str = ""
+        self._single_upgrade_busy: bool = False
 
         self._recent_queries: list[str] = []
         self._history: list[str] = []
@@ -367,6 +376,18 @@ class QtQueryPage(QWidget):
         )
         design_header.addWidget(self.design_sort_combo)
 
+        self.staged_export_button = self._mini_button(
+            "导出清单(0)", parent=design_page
+        )
+        self.staged_export_button.setToolTip(
+            "打开打包导出对话框并带入已加入清单的图号（右键设计树零件可加入）"
+        )
+        self.staged_export_button.clicked.connect(
+            lambda _checked=False: self._open_staged_export_dialog()
+        )
+        self.staged_export_button.setVisible(False)
+        design_header.addWidget(self.staged_export_button)
+
         self.design_refresh_button = self._mini_button(
             "刷新设计树", parent=design_page
         )
@@ -394,7 +415,7 @@ class QtQueryPage(QWidget):
         self.design_tree.setColumnCount(2)
         self.design_tree.setHeaderLabels(["产品目录 / 产品 / 零件", "类型"])
         self.design_tree.setSelectionMode(
-            QAbstractItemView.SelectionMode.SingleSelection
+            QAbstractItemView.SelectionMode.ExtendedSelection
         )
         self.design_tree.setEditTriggers(
             QAbstractItemView.EditTrigger.NoEditTriggers
@@ -425,6 +446,19 @@ class QtQueryPage(QWidget):
         )
 
         self.design_menu = QMenu(self)
+        self._design_action_add_upload = self.design_menu.addAction(
+            "添加到上传页", self._add_selected_design_nodes_to_upload
+        )
+        self._design_action_set_series_folder = self.design_menu.addAction(
+            "设为上传页目标系列目录", self._apply_design_folder_to_upload
+        )
+        self._design_action_upgrade = self.design_menu.addAction(
+            "为此图纸升版…", self._upgrade_selected_design_node
+        )
+        self._design_action_stage_export = self.design_menu.addAction(
+            "加入打包导出清单", self._stage_selected_design_nodes_for_export
+        )
+        self.design_menu.addSeparator()
         self._design_action_refresh_node = self.design_menu.addAction(
             "刷新此节点", self._refresh_selected_design_node
         )
@@ -614,6 +648,14 @@ class QtQueryPage(QWidget):
         self._paste_borrow_action = self.document_menu.addAction(
             "粘贴",
             lambda: self._document_action("paste_borrow"),
+        )
+        self._doc_upgrade_action = (
+            self.document_menu.addAction(
+                "为此图纸升版…",
+                lambda: self._document_action("upgrade"),
+            )
+            if self._upload_page is not None
+            else None
         )
         self._doc_copy_action = self.document_menu.addAction(
             "复制图纸", self._copy_selected_document
@@ -920,12 +962,12 @@ class QtQueryPage(QWidget):
     def _ensure_design_brushes_and_fonts(self) -> None:
         if not self._design_brushes:
             self._design_brushes = {
-                "folder": QBrush(QColor("#52697d")),
-                "product": QBrush(QColor("#125c78")),
-                "part": QBrush(QColor("#245d36")),
-                "borrow": QBrush(QColor("#9a5b13")),
-                "cycle": QBrush(QColor("#b42318")),
-                "muted": QBrush(QColor("#7a8794")),
+                "folder": QBrush(QColor(PALETTE["tree_folder"])),
+                "product": QBrush(QColor(PALETTE["tree_product"])),
+                "part": QBrush(QColor(PALETTE["tree_part"])),
+                "borrow": QBrush(QColor(PALETTE["tree_borrow"])),
+                "cycle": QBrush(QColor(PALETTE["tree_cycle"])),
+                "muted": QBrush(QColor(PALETTE["tree_muted"])),
             }
         if not self._design_fonts:
             base = QFont(self.design_tree.font())
@@ -1524,10 +1566,78 @@ class QtQueryPage(QWidget):
         finally:
             self.design_tree.setUpdatesEnabled(True)
 
+    def _selected_design_items_and_rows(self) -> list[tuple[QTreeWidgetItem, dict[str, Any]]]:
+        pairs: list[tuple[QTreeWidgetItem, dict[str, Any]]] = []
+        for item in self.design_tree.selectedItems():
+            row = item.data(0, Qt.ItemDataRole.UserRole)
+            if (
+                not isinstance(row, dict)
+                or row.get("placeholder")
+                or row.get("load_more")
+            ):
+                continue
+            pairs.append((item, row))
+        if not pairs:
+            current = self.design_tree.currentItem()
+            if current is not None:
+                row = current.data(0, Qt.ItemDataRole.UserRole)
+                if (
+                    isinstance(row, dict)
+                    and not row.get("placeholder")
+                    and not row.get("load_more")
+                ):
+                    pairs.append((current, row))
+        return pairs
+
+    def _extract_uploadable_design_node(self, row: dict[str, Any]) -> dict[str, Any] | None:
+        kind = str(row.get("kind") or "")
+        if kind not in ("part", "product"):
+            return None
+        code = drawing_bundle.normalize_code(row.get("identity"))
+        name = str(row.get("name") or "").strip()
+        object_id = int(row.get("object_id") or 0)
+        node_id = str(row.get("node_id") or "")
+        ctx: dict[str, Any] = {}
+        if self._design_cache is not None and node_id:
+            try:
+                ctx = self._design_cache.find_product_context_for_node(node_id)
+            except Exception:
+                ctx = {}
+        if kind == "product" and not drawing_bundle.is_valid_code(code):
+            machine_code = drawing_bundle.normalize_code(ctx.get("machine_code"))
+            if drawing_bundle.is_valid_code(machine_code):
+                code = machine_code
+            elif self._design_cache is not None and node_id:
+                for child in self._design_cache.children(node_id):
+                    c_ident = drawing_bundle.normalize_code(child.get("identity"))
+                    if c_ident.startswith("03.") and drawing_bundle.is_valid_code(c_ident):
+                        code = c_ident
+                        name = str(child.get("name") or name).strip()
+                        object_id = int(child.get("object_id") or object_id)
+                        break
+        if not code or not drawing_bundle.is_valid_code(code):
+            return None
+        return {
+            "code": code,
+            "name": name,
+            "object_id": object_id,
+            "series_product_name": str(ctx.get("product_name") or (name if kind == "product" else "") or "").strip(),
+            "series_product_folder": str(ctx.get("folder_path") or "").strip(),
+        }
+
     def _show_design_menu(self, pos) -> None:
         item = self.design_tree.itemAt(pos)
         if item is not None:
-            self.design_tree.setCurrentItem(item)
+            if not item.isSelected():
+                self.design_tree.clearSelection()
+                item.setSelected(True)
+                self.design_tree.setCurrentItem(item)
+            else:
+                idx = self.design_tree.indexFromItem(item, 0)
+                if idx.isValid() and self.design_tree.selectionModel() is not None:
+                    self.design_tree.selectionModel().setCurrentIndex(
+                        idx, QItemSelectionModel.SelectionFlag.NoUpdate
+                    )
         else:
             item = self.design_tree.currentItem()
         if item is None:
@@ -1539,12 +1649,67 @@ class QtQueryPage(QWidget):
             or row.get("load_more")
         ):
             return
+        selected_pairs = self._selected_design_items_and_rows()
+        addable = []
+        seen_codes: set[str] = set()
+        for _ti, srow in selected_pairs:
+            payload = self._extract_uploadable_design_node(srow)
+            if payload and payload["code"] not in seen_codes:
+                seen_codes.add(payload["code"])
+                addable.append(payload)
+        part_rows = [
+            srow
+            for _ti, srow in selected_pairs
+            if str(srow.get("kind") or "") == "part"
+            and drawing_bundle.is_valid_code(srow.get("identity"))
+        ]
         kind = str(row.get("kind") or "")
         busy_any = (
             self._design_syncing
             or self._design_loading
             or self._design_locating
         )
+        has_upload_page = self._upload_page is not None
+        upload_busy = bool(has_upload_page and self._upload_page.is_busy())
+
+        self._design_action_add_upload.setVisible(has_upload_page)
+        self._design_action_add_upload.setEnabled(
+            has_upload_page and (not upload_busy) and bool(addable)
+        )
+        self._design_action_add_upload.setText(
+            ("添加到上传页（%d 项）" % len(addable))
+            if len(addable) > 1
+            else "添加到上传页"
+        )
+
+        is_single_folder = len(selected_pairs) == 1 and kind == "folder"
+        self._design_action_set_series_folder.setVisible(
+            has_upload_page and is_single_folder
+        )
+        self._design_action_set_series_folder.setEnabled(
+            has_upload_page and is_single_folder and not upload_busy
+        )
+
+        can_upgrade_single = (
+            has_upload_page
+            and len(selected_pairs) == 1
+            and kind == "part"
+            and drawing_bundle.is_valid_code(row.get("identity"))
+        )
+        self._design_action_upgrade.setVisible(has_upload_page)
+        self._design_action_upgrade.setEnabled(
+            can_upgrade_single
+            and (not upload_busy)
+            and (not self._single_upgrade_busy)
+        )
+
+        self._design_action_stage_export.setEnabled(bool(part_rows))
+        self._design_action_stage_export.setText(
+            ("加入打包导出清单（%d 项）" % len(part_rows))
+            if len(part_rows) > 1
+            else "加入打包导出清单"
+        )
+
         self._design_action_refresh_node.setEnabled(
             (not busy_any) and kind in ("folder", "product", "part") and not row.get("cycle")
         )
@@ -1554,6 +1719,193 @@ class QtQueryPage(QWidget):
             kind == "part" and bool(row.get("identity")) and not self._query_busy
         )
         self.design_menu.exec(self.design_tree.viewport().mapToGlobal(pos))
+
+    def _add_selected_design_nodes_to_upload(self) -> None:
+        if self._upload_page is None:
+            return
+        nodes = []
+        seen: set[str] = set()
+        for _ti, row in self._selected_design_items_and_rows():
+            payload = self._extract_uploadable_design_node(row)
+            if payload and payload["code"] not in seen:
+                seen.add(payload["code"])
+                nodes.append(payload)
+        if not nodes:
+            return
+        res = self._upload_page.add_external_nodes(nodes)
+        total = len(res.get("codes") or [])
+        if total:
+            self.design_status_label.setText(
+                "已添加 %d 项到上传页，可随时切到上传页自由拖拽建立归属/借用关系"
+                % total
+            )
+
+    def _apply_design_folder_to_upload(self) -> None:
+        if self._upload_page is None:
+            return
+        item = self.design_tree.currentItem()
+        if item is None:
+            return
+        row = item.data(0, Qt.ItemDataRole.UserRole)
+        if not isinstance(row, dict) or row.get("kind") != "folder":
+            return
+        data = row.get("data") or {}
+        folder_path = str(data.get("path") or row.get("identity") or row.get("name") or "").strip()
+        if not folder_path:
+            return
+        res = self._upload_page.apply_series_folder_from_design_tree(folder_path)
+        self.design_status_label.setText(
+            "已向上传页应用系列目录：%s（更新 %d 项）"
+            % (folder_path, int(res.get("updated") or 0))
+        )
+
+    def _stage_selected_design_nodes_for_export(self) -> None:
+        added = 0
+        for _ti, row in self._selected_design_items_and_rows():
+            if str(row.get("kind") or "") != "part":
+                continue
+            code = drawing_bundle.normalize_code(row.get("identity"))
+            if not code or code in self._staged_export_codes:
+                continue
+            self._staged_export_codes.append(code)
+            added += 1
+        self._update_staged_export_button()
+        self.design_status_label.setText(
+            "已加入打包导出清单：新增 %d 项，当前共 %d 项"
+            % (added, len(self._staged_export_codes))
+        )
+
+    def _clear_staged_export_codes(self) -> None:
+        self._staged_export_codes.clear()
+        self._update_staged_export_button()
+
+    def _update_staged_export_button(self) -> None:
+        count = len(self._staged_export_codes)
+        self.staged_export_button.setText("导出清单(%d)" % count)
+        self.staged_export_button.setVisible(count > 0)
+        self.staged_export_button.setProperty("active", "true" if count > 0 else "false")
+        _repolish(self.staged_export_button)
+
+    def _open_staged_export_dialog(self) -> None:
+        self._open_export_dialog("", "", activate_code_list=True)
+
+    def _upgrade_selected_design_node(self) -> None:
+        item = self.design_tree.currentItem()
+        if item is None:
+            return
+        row = item.data(0, Qt.ItemDataRole.UserRole)
+        if not isinstance(row, dict) or row.get("kind") != "part":
+            return
+        code = drawing_bundle.normalize_code(row.get("identity"))
+        if not drawing_bundle.is_valid_code(code):
+            return
+        ctx = (
+            self._design_cache.find_product_context_for_node(str(row.get("node_id") or ""))
+            if self._design_cache is not None
+            else {}
+        )
+        inferred_kind, inferred_machine = drawing_bundle.infer_kind(code)
+        self._upgrade_selected_drawing(
+            target_code=code,
+            target_name=str(row.get("name") or "").strip(),
+            target_kind=inferred_kind,
+            target_machine=inferred_machine or str(ctx.get("machine_code") or "").strip(),
+            series_product_name=str(ctx.get("product_name") or "").strip(),
+            series_product_folder=str(ctx.get("folder_path") or "").strip(),
+        )
+
+    def locate_and_view_code(self, code: str) -> None:
+        """Jump to the design tree and document preview for a drawing code."""
+        norm_code = drawing_bundle.normalize_code(code) or str(code or "").strip()
+        if not norm_code:
+            return
+        self.left_tabs.setCurrentIndex(0)
+        self.identity_combo.setEditText(norm_code)
+        try:
+            settings = self._settings()
+        except QueryServiceError as exc:
+            self.design_status_label.setText(str(exc))
+            self.status_label.setText(str(exc))
+            return
+        self._ensure_design_cache(settings)
+        cache = self._design_cache
+        if cache is not None:
+            with cache.batch():
+                matches = cache.find_parts_by_identity(norm_code)
+                for candidate in matches:
+                    ancestors = cache.ancestor_path(candidate["node_id"])
+                    if ancestors and ancestors[0].get("node_id") == design_tree.ROOT_NODE_ID:
+                        target_nid = candidate["node_id"]
+                        prev_item = self.design_tree.currentItem()
+                        prev_nid = (
+                            str((prev_item.data(0, Qt.ItemDataRole.UserRole) or {}).get("node_id") or "")
+                            if prev_item is not None
+                            else ""
+                        )
+                        self._expand_design_node(target_nid)
+                        if prev_nid == target_nid:
+                            part_id = int(candidate.get("object_id") or 0)
+                            if part_id > 0:
+                                self._activate_part_identity(part_id, norm_code)
+                        return
+        self._pending_auto_locate_code = norm_code
+        self._start_search(norm_code, push_history=True)
+
+    def sync_after_caxa_write(self, payload: dict[str, Any] | None = None) -> None:
+        """Invalidate/refresh cached design tree nodes & current docs after CAXA writes."""
+        info = payload if isinstance(payload, dict) else {}
+        all_codes: list[str] = []
+        for key in ("codes", "parent_codes"):
+            for value in info.get(key) or []:
+                norm = drawing_bundle.normalize_code(value)
+                if norm and norm not in all_codes:
+                    all_codes.append(norm)
+        folder_paths = [
+            str(p or "").strip()
+            for p in (info.get("folder_paths") or [])
+            if str(p or "").strip()
+        ]
+        affected_ids: list[str] = []
+        if self._design_cache is not None and (all_codes or folder_paths):
+            try:
+                affected_ids = self._design_cache.mark_stale_for_write(
+                    part_identities=all_codes,
+                    folder_paths=folder_paths,
+                )
+            except Exception:
+                affected_ids = []
+        code_set = {c.casefold() for c in all_codes}
+        for key in list(self._nav_cache.keys()):
+            if key[0] == "code" and str(key[1] or "").casefold() in code_set:
+                self._nav_cache.pop(key, None)
+        if self._navigation is not None:
+            nav_part = self._navigation.get("part") or {}
+            nav_code = str(nav_part.get("identity") or "").strip()
+            nav_id = int(nav_part.get("object_id") or 0)
+            if nav_code and nav_code.casefold() in code_set and nav_id > 0:
+                self._nav_cache.pop(("id", nav_id), None)
+                self._activate_part_identity(nav_id, nav_code)
+        busy_any = (
+            self._design_syncing
+            or self._design_loading
+            or self._design_locating
+        )
+        if not busy_any and affected_ids:
+            for nid in affected_ids:
+                tree_item = self._design_nodes.get(nid)
+                if tree_item is not None and tree_item.isExpanded():
+                    row = tree_item.data(0, Qt.ItemDataRole.UserRole)
+                    if (
+                        isinstance(row, dict)
+                        and row.get("kind") in ("folder", "product", "part")
+                        and not row.get("cycle")
+                    ):
+                        self._load_design_network_children(tree_item)
+                        break
+        if affected_ids:
+            self.design_status_label.setText(
+                "已同步 CAXA 变更：%d 处设计树缓存已刷新/待更新。" % len(affected_ids)
+            )
 
     def _refresh_selected_design_node(self) -> None:
         item = self.design_tree.currentItem()
@@ -1599,6 +1951,166 @@ class QtQueryPage(QWidget):
         name = str(row.get("name") or "").strip()
         if identity:
             self._open_export_dialog(identity, name)
+
+    def _upgrade_selected_drawing(
+        self,
+        *,
+        target_code: str,
+        target_name: str = "",
+        target_kind: str = "",
+        target_machine: str = "",
+        series_product_name: str = "",
+        series_product_folder: str = "",
+    ) -> None:
+        if self._upload_page is None:
+            return
+        if self._upload_page.is_busy() or self._single_upgrade_busy:
+            QMessageBox.warning(
+                self, "正在处理", "上传页当前有任务在执行，请等待完成后再发起升版。"
+            )
+            return
+        try:
+            settings, wf_options = self._upload_page.current_upgrade_config()
+        except ui_logic.SettingsError as exc:
+            QMessageBox.warning(
+                self,
+                "上传页配置不完整",
+                "%s\n请先在上传页填写完整的 CAXA 服务器与账号配置。" % exc,
+            )
+            return
+        local_pdf, _ = QFileDialog.getOpenFileName(
+            self,
+            "选择用于升版 %s 的本地 PDF 图纸" % target_code,
+            "",
+            "PDF (*.pdf)",
+        )
+        if not local_pdf:
+            return
+        dlg = QtUpgradeDrawingDialog(
+            self,
+            target_code=target_code,
+            target_name=target_name,
+            target_kind=target_kind,
+            target_machine=target_machine,
+            series_product_name=series_product_name,
+            series_product_folder=series_product_folder,
+            local_pdf_path=local_pdf,
+            upload_settings=settings,
+        )
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        item = dlg.upgrade_manifest_item()
+        if not item:
+            return
+        manifest = {
+            "schema": "caxa-drawing-upload-bundle",
+            "schema_version": 1,
+            "batch_id": "UPG-%s" % target_code,
+            "items": [item],
+            "assemblies": [],
+            "manual_borrows": [],
+            "relations": [],
+            "warnings": [],
+        }
+        snapshot = ui_logic.snapshot_manifest(manifest)
+        snapshot["force_new_task"] = True
+        self._launch_single_upgrade(snapshot, settings, wf_options, item)
+
+    def _launch_single_upgrade(
+        self,
+        snapshot: dict[str, Any],
+        settings: dict[str, Any],
+        wf_options: dict[str, Any],
+        item: dict[str, Any],
+    ) -> None:
+        code = str(item.get("code") or "")
+        self._single_upgrade_busy = True
+        if self._upload_page is not None:
+            self._upload_page.set_busy(True)
+            self._upload_page.log(
+                "从图纸查询发起单图升版：%s（%s）"
+                % (code, item.get("target") or item.get("source") or "")
+            )
+        self.status_label.setText("正在升版 %s…" % code)
+
+        def _worker():
+            log_fn = (
+                self._upload_page.log
+                if self._upload_page is not None
+                else print
+            )
+            return upload_bundle(
+                snapshot,
+                ui_logic.account_from(settings),
+                on_duplicate="append_iteration",
+                borrow_missing=True,
+                start_workflow=bool(settings.get("start_workflow")),
+                workflow_only=False,
+                workflow_template_id=int(wf_options.get("template_id", 1)),
+                workflow_template_instance_id=int(
+                    wf_options.get("template_instance_id", 31)
+                ),
+                workflow_process_def_id=str(
+                    wf_options.get("process_def_id", "2")
+                ),
+                workflow_activity_def_id=str(
+                    wf_options.get("activity_def_id", "4")
+                ),
+                performer_name=(
+                    str(settings.get("performer") or "")
+                    or str(wf_options.get("default_performer") or "")
+                ),
+                log=log_fn,
+                force_new_task=True,
+                auto_confirm="yes",
+            )
+
+        def _done(result: dict[str, Any]) -> None:
+            if self._closed:
+                return
+            self._single_upgrade_busy = False
+            if self._upload_page is not None:
+                self._upload_page.set_busy(False)
+            summary = ui_logic.summary_message(result)
+            if result.get("ok"):
+                self.status_label.setText("升版完成：%s" % code)
+                QMessageBox.information(self, "升版完成", summary)
+            else:
+                self.status_label.setText("升版未全部成功：%s" % code)
+                QMessageBox.warning(self, "升版结果（需人工确认）", summary)
+            self.sync_after_caxa_write(
+                {
+                    "codes": [code],
+                    "folder_paths": (
+                        [str(item.get("series_product_folder") or "")]
+                        if item.get("series_product_folder")
+                        else []
+                    ),
+                    "reason": "single_upgrade",
+                }
+            )
+
+        def _error(exc: Exception) -> None:
+            if self._closed:
+                return
+            self._single_upgrade_busy = False
+            if self._upload_page is not None:
+                self._upload_page.set_busy(False)
+                self._upload_page.log(
+                    "单图升版失败 %s：%s: %s" % (code, type(exc).__name__, exc)
+                )
+            self.status_label.setText("升版失败：%s" % exc)
+            QMessageBox.critical(
+                self, "升版失败", "%s: %s" % (type(exc).__name__, exc)
+            )
+
+        run_in_daemon(
+            _worker,
+            on_result=_done,
+            on_error=_error,
+            parent=self,
+            name="caxa-qt-single-upgrade",
+        )
 
     def _load_design_network_children(
         self,
@@ -3042,6 +3554,21 @@ class QtQueryPage(QWidget):
 
         self._start_document_sizes_if_needed(documents)
 
+        pending_locate = self._pending_auto_locate_code
+        if pending_locate:
+            self._pending_auto_locate_code = ""
+            if resolved_code.casefold() == pending_locate.casefold():
+                root_item = self.nav_tree.topLevelItem(0)
+                for row_idx in range(self.nav_tree.topLevelItemCount()):
+                    candidate = self.nav_tree.topLevelItem(row_idx)
+                    crow = candidate.data(0, Qt.ItemDataRole.UserRole)
+                    if isinstance(crow, dict) and crow.get("kind") == "part":
+                        root_item = candidate
+                        break
+                if root_item is not None:
+                    self.nav_tree.setCurrentItem(root_item)
+                self._locate_nav_in_design_tree()
+
     # ------------------------------------------------------------------
     # Navigation Tree & Caching
     # ------------------------------------------------------------------
@@ -3084,12 +3611,12 @@ class QtQueryPage(QWidget):
                 "child_borrow": "借用子项",
             }
             color_map = {
-                "folder": "#53697d",
-                "product": "#125c78",
-                "part": "#005775",
-                "parent": "#4d6072",
-                "child_own": "#1d6f42",
-                "child_borrow": "#9a5b13",
+                "folder": PALETTE["tree_folder"],
+                "product": PALETTE["tree_product"],
+                "part": PALETTE["tree_nav_part"],
+                "parent": PALETTE["tree_parent"],
+                "child_own": PALETTE["success"],
+                "child_borrow": PALETTE["tree_borrow"],
             }
 
             rows = query_logic.build_navigation_rows(navigation)
@@ -3115,7 +3642,7 @@ class QtQueryPage(QWidget):
                     item.setFont(0, bold_font)
                     item.setFont(1, bold_font)
                 if kind == "part":
-                    bg_brush = QBrush(QColor("#eaf5fa"))
+                    bg_brush = QBrush(QColor(PALETTE["tree_highlight_bg"]))
                     item.setBackground(0, bg_brush)
                     item.setBackground(1, bg_brush)
 
@@ -3427,11 +3954,11 @@ class QtQueryPage(QWidget):
     def _document_state_color(self, state_text: str) -> str:
         text = str(state_text or "").strip()
         if "发布" in text:
-            return "#1d6f42"
+            return PALETTE["success"]
         if "设计" in text:
-            return "#0b5ea8"
+            return PALETTE["info_blue"]
         if any(token in text for token in ("审", "校", "签", "批")):
-            return "#9a5b13"
+            return PALETTE["warning"]
         return ""
 
     def _fill_documents(self, documents: list[dict[str, Any]]) -> None:
@@ -3511,7 +4038,11 @@ class QtQueryPage(QWidget):
                         creator_item,
                     )
                     is_borrowed = bool(document.get("reference"))
-                    fg_hex = query_logic.document_relation_color(document)
+                    fg_hex = (
+                        PALETTE["tree_borrow"]
+                        if is_borrowed
+                        else PALETTE["success"]
+                    )
                     fg_brush = QBrush(QColor(fg_hex)) if fg_hex else None
                     relation_tip = (
                         "借用关系（Reference=True）"
@@ -3765,6 +4296,22 @@ class QtQueryPage(QWidget):
             if pending_count > 1
             else "粘贴"
         )
+        can_upgrade_doc = (
+            has_doc
+            and len(selected_docs) == 1
+            and self._upload_page is not None
+            and self._navigation is not None
+            and drawing_bundle.is_valid_code(
+                (self._navigation.get("part") or {}).get("identity")
+            )
+        )
+        if self._doc_upgrade_action is not None:
+            self._doc_upgrade_action.setVisible(can_upgrade_doc)
+            self._doc_upgrade_action.setEnabled(
+                can_upgrade_doc
+                and (not self._upload_page.is_busy())
+                and (not self._single_upgrade_busy)
+            )
         if not any(
             action.isVisible() for action in self.document_menu.actions()
         ):
@@ -3782,6 +4329,36 @@ class QtQueryPage(QWidget):
         doc = self._current_document or self._document_from_table()
         if doc is None:
             QMessageBox.warning(self, "图纸查询", "请先选择一条文档。")
+            return
+        if action == "upgrade":
+            nav = self._navigation or {}
+            part = nav.get("part") or {}
+            part_code = drawing_bundle.normalize_code(part.get("identity"))
+            if not drawing_bundle.is_valid_code(part_code):
+                return
+            is_process = query_logic.is_process_document(doc)
+            if is_process:
+                doc_code = drawing_bundle.normalize_code(
+                    doc.get("draw_no") or doc.get("name")
+                )
+                inferred_kind, inferred_machine = drawing_bundle.infer_kind(doc_code)
+                target_code = doc_code if drawing_bundle.is_valid_code(doc_code) else part_code
+                target_kind = "process_doc"
+                target_machine = part_code or inferred_machine or ""
+            else:
+                target_code = part_code
+                target_kind, target_machine = drawing_bundle.infer_kind(part_code)
+            products = nav.get("products") or []
+            p0 = products[0] if products else {}
+            paths = p0.get("folder_paths") or []
+            self._upgrade_selected_drawing(
+                target_code=target_code,
+                target_name=str(part.get("name") or "").strip(),
+                target_kind=target_kind,
+                target_machine=target_machine or "",
+                series_product_name=str(p0.get("product_name") or "").strip(),
+                series_product_folder=str(paths[0] if paths else "").strip(),
+            )
             return
         self._current_document = doc
         self._update_doc_action_buttons()
@@ -4007,6 +4584,13 @@ class QtQueryPage(QWidget):
             QMessageBox.warning(self, "粘贴", message)
         else:
             QMessageBox.information(self, "粘贴", message)
+        if succeeded:
+            self.sync_after_caxa_write(
+                {
+                    "codes": [str(result.get("target_identity") or "")],
+                    "reason": "paste_borrow_process",
+                }
+            )
 
     def _on_paste_borrow_error(self, exc: Exception) -> None:
         if self._closed:
@@ -4244,8 +4828,9 @@ class QtQueryPage(QWidget):
                 )
                 editor.setStyleSheet(
                     "QLineEdit { border: 0; background: transparent; "
-                    "padding: 0 4px; selection-background-color: #7cc4df; "
-                    "selection-color: #102331; }"
+                    f"color: {PALETTE['text_primary']}; "
+                    f"padding: 0 4px; selection-background-color: {PALETTE['inline_sel_bg']}; "
+                    f"selection-color: {PALETTE['inline_sel_fg']}; }}"
                 )
                 copy_sc = QShortcut(
                     QKeySequence.StandardKey.Copy,
@@ -4714,9 +5299,9 @@ class QtQueryPage(QWidget):
 
             fg_hex = ""
             if "运行" in state_label:
-                fg_hex = "#9a5b13"
+                fg_hex = PALETTE["warning"]
             elif "完成" in state_label:
-                fg_hex = "#1d6f42"
+                fg_hex = PALETTE["success"]
             fg_brush = QBrush(QColor(fg_hex)) if fg_hex else None
 
             for col_idx, cell in enumerate(
@@ -4821,7 +5406,11 @@ class QtQueryPage(QWidget):
             self._open_export_dialog(identity, name)
 
     def _open_export_dialog(
-        self, root_identity: str, root_name: str = ""
+        self,
+        root_identity: str,
+        root_name: str = "",
+        *,
+        activate_code_list: bool = False,
     ) -> None:
         try:
             settings = self._settings()
@@ -4834,5 +5423,87 @@ class QtQueryPage(QWidget):
             root_identity=root_identity,
             root_name=root_name,
             settings=settings,
+            initial_code_list=self._staged_export_codes,
+            activate_code_list=activate_code_list,
+            on_clear_staged=self._clear_staged_export_codes,
         )
         dlg.exec()
+
+    def apply_theme(self) -> None:
+        """Refresh tree item brushes and child widget colors after theme switch."""
+        self._design_brushes = {}
+        self._ensure_design_brushes_and_fonts()
+
+        def _restyle_design(tree_item: QTreeWidgetItem) -> None:
+            row = tree_item.data(0, Qt.ItemDataRole.UserRole)
+            if isinstance(row, dict):
+                if row.get("placeholder") or row.get("load_more"):
+                    muted = self._design_brushes["muted"]
+                    tree_item.setForeground(0, muted)
+                    tree_item.setForeground(1, muted)
+                else:
+                    self._style_design_item(
+                        tree_item, row, cycle=bool(row.get("cycle"))
+                    )
+            for idx in range(tree_item.childCount()):
+                _restyle_design(tree_item.child(idx))
+
+        for idx in range(self.design_tree.topLevelItemCount()):
+            _restyle_design(self.design_tree.topLevelItem(idx))
+
+        nav_color_map = {
+            "folder": PALETTE["tree_folder"],
+            "product": PALETTE["tree_product"],
+            "part": PALETTE["tree_nav_part"],
+            "parent": PALETTE["tree_parent"],
+            "child_own": PALETTE["success"],
+            "child_borrow": PALETTE["tree_borrow"],
+        }
+
+        def _restyle_nav(tree_item: QTreeWidgetItem) -> None:
+            row = tree_item.data(0, Qt.ItemDataRole.UserRole)
+            if isinstance(row, dict):
+                kind = str(row.get("kind") or "")
+                fg_hex = nav_color_map.get(kind)
+                if fg_hex:
+                    brush = QBrush(QColor(fg_hex))
+                    tree_item.setForeground(0, brush)
+                    tree_item.setForeground(1, brush)
+                if kind == "part":
+                    bg_brush = QBrush(QColor(PALETTE["tree_highlight_bg"]))
+                    tree_item.setBackground(0, bg_brush)
+                    tree_item.setBackground(1, bg_brush)
+            for idx in range(tree_item.childCount()):
+                _restyle_nav(tree_item.child(idx))
+
+        for idx in range(self.nav_tree.topLevelItemCount()):
+            _restyle_nav(self.nav_tree.topLevelItem(idx))
+
+        for table in self._doc_tables.values():
+            for row_idx in range(table.rowCount()):
+                first = table.item(row_idx, 0)
+                doc = first.data(Qt.ItemDataRole.UserRole) if first else None
+                if isinstance(doc, dict):
+                    fg_hex = (
+                        PALETTE["tree_borrow"]
+                        if bool(doc.get("reference"))
+                        else PALETTE["success"]
+                    )
+                    brush = QBrush(QColor(fg_hex))
+                    for col_idx in range(table.columnCount()):
+                        cell = table.item(row_idx, col_idx)
+                        if cell is not None:
+                            cell.setForeground(brush)
+
+        for row_idx in range(self.props_table.rowCount()):
+            for col_idx in range(self.props_table.columnCount()):
+                editor = self.props_table.cellWidget(row_idx, col_idx)
+                if isinstance(editor, QLineEdit):
+                    editor.setStyleSheet(
+                        "QLineEdit { border: 0; background: transparent; "
+                        f"color: {PALETTE['text_primary']}; "
+                        f"padding: 0 4px; selection-background-color: {PALETTE['inline_sel_bg']}; "
+                        f"selection-color: {PALETTE['inline_sel_fg']}; }}"
+                    )
+
+        self.preview_widget.apply_theme()
