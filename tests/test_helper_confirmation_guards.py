@@ -30,10 +30,12 @@ class HelperConfirmationGuardTests(unittest.TestCase):
         )
         result = subprocess.run(
             [CSC, "/nologo", "/platform:x86", "/out:" + cls.exe, str(source_file)],
-            capture_output=True, text=True,
+            capture_output=True,
         )
         if result.returncode:
-            raise AssertionError(result.stdout + result.stderr)
+            raise AssertionError(
+                (result.stdout + result.stderr).decode("gbk", errors="replace")
+            )
 
     def test_repeated_window_always_verifies_before_click(self):
         result = subprocess.run([self.exe, "dialog"], capture_output=True)
@@ -51,9 +53,27 @@ class HelperConfirmationGuardTests(unittest.TestCase):
         ).read_text(encoding="utf-8")
         self.assertIn('EntryPoint = "SendMessageTimeoutW"', source)
         self.assertIn("MaxJsonLength = int.MaxValue", source)
+        self.assertIn("ShowWindowAsync", source)
+        self.assertIn("SetForegroundWindow", source)
+        confirmation_start = source.index("if (dup != lastDup)")
+        confirmation_end = source.index("// 2)", confirmation_start)
+        confirmation = source[confirmation_start:confirmation_end]
+        self.assertIn("ActivateAutoDialog(dup)", confirmation)
         click_start = source.index("static bool ClickChildContaining(")
         click_end = source.index("static readonly object _logLock", click_start)
         self.assertIn("IsButtonControl(h)", source[click_start:click_end])
+
+    def test_low_level_import_uses_only_one_expected_class(self):
+        source = Path(
+            _support.APP_DIR, "caxa", "caxa_helper", "caxa_helper.cs"
+        ).read_text(encoding="utf-8")
+        start = source.index("string[] classes = new[] { targetClass };")
+        end = source.index("if (dr == null && lowMaster != null)", start)
+        low_import = source[start:end]
+        self.assertIn("low_attempt_count", low_import)
+        self.assertNotIn('classList.Add("Document")', low_import)
+        self.assertNotIn('classList.Add("Drawing")', low_import)
+        self.assertNotIn('classList.Add("CappDocument")', low_import)
 
     def test_helper_unlink_enforces_require_reference_and_link_returns_class_id(self):
         source = Path(
@@ -85,6 +105,7 @@ class Harness {
     static int selectionChecks, checkboxes, clicks;
     static void ConfirmLog(string message) { }
     static string SafeWindowTitle(IntPtr window) { return "duplicate"; }
+    static string ActivateAutoDialog(IntPtr window) { return "activated"; }
     static bool IsAutoTargetAllowed(uint pid) { return _autoEnabled && pid == 1; }
     static IntPtr FindDupDialog(out string text, out uint pid) {
         text = "dup";

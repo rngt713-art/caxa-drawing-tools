@@ -236,6 +236,7 @@ def export_diagnostic_bundle(
     journal_path: str | os.PathLike | None = None,
     design_tree_dir: str | os.PathLike | None = None,
     update_dir: str | os.PathLike | None = None,
+    auto_confirm_log: str | os.PathLike | None = None,
 ) -> dict[str, Any]:
     """Export a sanitized ZIP bundle containing logs, config, journal, and caches."""
     dest = Path(output_zip_path).expanduser().resolve()
@@ -403,6 +404,40 @@ def export_diagnostic_bundle(
                                     % (type(exc).__name__, exc),
                                 }
                             )
+
+                confirm_log = Path(
+                    auto_confirm_log
+                    if auto_confirm_log is not None
+                    else Path(tempfile.gettempdir()) / "caxa_autoconfirmer.log"
+                )
+                if confirm_log.is_file():
+                    try:
+                        data, truncated = _read_capped_bytes(confirm_log)
+                        arcname = "logs/caxa_autoconfirmer.log"
+                        add_bytes(archive, arcname, data)
+                        if truncated:
+                            skipped.append(
+                                {
+                                    "item": arcname,
+                                    "reason": "truncated to last %d bytes"
+                                    % _MAX_LOG_BYTES,
+                                }
+                            )
+                    except Exception as exc:
+                        skipped.append(
+                            {
+                                "item": "logs/caxa_autoconfirmer.log",
+                                "reason": "%s: %s"
+                                % (type(exc).__name__, exc),
+                            }
+                        )
+                else:
+                    skipped.append(
+                        {
+                            "item": "logs/caxa_autoconfirmer.log",
+                            "reason": "file not found",
+                        }
+                    )
 
                 ui_log_text = str(ui_upload_log or "").strip()
                 if ui_log_text:

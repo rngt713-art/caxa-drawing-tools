@@ -4169,12 +4169,21 @@ class CaxaHelper
                             var dm = session.DocumentManager;
                             string targetClass = GetClassNameByID(session,
                                 drawingType == (int)DrawingType.DrawingCAPP ? (short)1003 : (short)1002);
-                            var classList = new List<string>();
-                            if (!string.IsNullOrEmpty(targetClass)) classList.Add(targetClass);
-                            classList.Add("Document");
-                            classList.Add("Drawing");
-                            classList.Add("CappDocument");
-                            string[] classes = classList.ToArray();
+                            // InputFileToPart is a write.  A null/exception does
+                            // not prove that the first class failed before
+                            // creating an object.  Retrying other classes can
+                            // therefore import the same PDF several times and
+                            // create a, a.1, a.2, a.3 ... versions.  Low-level
+                            // import must use exactly the expected class once;
+                            // an ambiguous result is returned as uncertain.
+                            if (string.IsNullOrEmpty(targetClass))
+                            {
+                                targetClass =
+                                    drawingType == (int)DrawingType.DrawingCAPP
+                                    ? "CappDocument" : "Drawing";
+                            }
+                            string[] classes = new[] { targetClass };
+                            diag["low_import_classes"] = string.Join(",", classes);
                             foreach (var cls in classes)
                             {
                                 try
@@ -4185,15 +4194,20 @@ class CaxaHelper
                                     if (master != null)
                                     {
                                         diag["low_ok_class"] = cls;
+                                        diag["low_attempt_count"] = 1;
                                         attachMethod = "low:" + cls;
                                         lowMaster = master as CAXA.A5.EAP.CommonLibrary.Session.ObjectStore.ICaxObjectBase;
                                         if (lowMaster != null) _uploadCurrentObjectId = lowMaster.ObjectId;
                                         break;
                                     }
+                                    diag["low_empty_class"] = cls;
+                                    diag["low_attempt_count"] = 1;
                                 }
                                 catch (Exception ex)
                                 {
                                     diag["low_" + cls + "_err"] = ex.Message;
+                                    diag["low_error_class"] = cls;
+                                    diag["low_attempt_count"] = 1;
                                 }
                             }
                         }
@@ -6674,8 +6688,21 @@ class CaxaHelper
     [System.Runtime.InteropServices.DllImport("user32.dll")]
     static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
     [System.Runtime.InteropServices.DllImport("user32.dll")]
+    static extern bool ShowWindowAsync(IntPtr hWnd, int nCmdShow);
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    static extern bool BringWindowToTop(IntPtr hWnd);
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    static extern bool SetForegroundWindow(IntPtr hWnd);
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    static extern IntPtr SetFocus(IntPtr hWnd);
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    static extern bool IsWindowVisible(IntPtr hWnd);
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    static extern IntPtr GetForegroundWindow();
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
     static extern int GetDlgCtrlID(IntPtr hWnd);
     const uint BM_GETCHECK = 0x00F0;
+    const int SW_RESTORE = 9;
 
     static readonly object _autoLock = new object();
     static volatile bool _autoEnabled = false;
@@ -6764,6 +6791,31 @@ class CaxaHelper
     static string SafeWindowTitle(IntPtr hWnd)
     {
         return SafeWindowText(hWnd, 300);
+    }
+
+    // 唯一命中且通过上传作用域校验后，先恢复并激活对话框。CAXA 在某些机器
+    // 上会让模态框留在后台或最小化；未渲染的 UIA 子树可能读取不到控件。
+    static string ActivateAutoDialog(IntPtr hWnd)
+    {
+        bool visibleBefore = false;
+        try { visibleBefore = IsWindowVisible(hWnd); } catch { }
+
+        bool restored = ShowWindowAsync(hWnd, SW_RESTORE);
+        bool raised = BringWindowToTop(hWnd);
+        bool foreground = SetForegroundWindow(hWnd);
+        try { SetFocus(hWnd); } catch { }
+        System.Threading.Thread.Sleep(200);
+
+        bool visibleAfter = false;
+        bool isForeground = false;
+        try { visibleAfter = IsWindowVisible(hWnd); } catch { }
+        try { isForeground = GetForegroundWindow() == hWnd; } catch { }
+        return "visible_before=" + visibleBefore
+            + " restored=" + restored
+            + " raised=" + raised
+            + " foreground_call=" + foreground
+            + " visible_after=" + visibleAfter
+            + " is_foreground=" + isForeground;
     }
 
     static IntPtr FindOwnedWindowByTitle(string title)
@@ -6958,6 +7010,8 @@ class CaxaHelper
                         {
                             lastDup = dup;
                             dupCheckboxHandled = false;
+                            ConfirmLog("激活重复对象对话框 hwnd=" + dup
+                                       + " " + ActivateAutoDialog(dup));
                             ConfirmLog("发现重复对象对话框 hwnd=" + dup + " pid=" + dupPid
                                        + " 标题=" + SafeWindowTitle(dup) + " 控件=" + dupTexts);
                         }
@@ -7084,6 +7138,7 @@ class CaxaHelper
                     SelectionItemPattern.Pattern) as SelectionItemPattern;
                 if (selection != null)
                 {
+                    try { radio.SetFocus(); } catch { }
                     if (!selection.Current.IsSelected) selection.Select();
                     System.Threading.Thread.Sleep(100);
                     if (selection.Current.IsSelected) return true;
