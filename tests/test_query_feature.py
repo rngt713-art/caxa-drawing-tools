@@ -309,6 +309,7 @@ class FakeBridge:
         self.login_calls = []
         self.calls = []
         self.stopped = False
+        self.pdf_body = b"%PDF-query"
 
     def login(self, server_ip, server_port, user, password):
         self.login_calls.append((server_ip, server_port, user, password))
@@ -364,7 +365,7 @@ class FakeBridge:
             output = command["output_dir"]
             path = os.path.join(output, "测试图纸.PDF")
             with open(path, "wb") as handle:
-                handle.write(b"%PDF-query")
+                handle.write(self.pdf_body)
             return {
                 "ok": True,
                 "file_path": path,
@@ -537,6 +538,29 @@ class QueryServiceTests(unittest.TestCase):
             )
             service.close()
             self.assertTrue(bridge.stopped)
+
+    def test_current_download_refreshes_when_new_pdf_has_same_size(self):
+        with _support.temp_dir("query_replaced_") as cache_root:
+            bridge = FakeBridge()
+            service = CaxaQueryService(
+                bridge_factory=lambda: bridge, cache_root=cache_root
+            )
+            service.connect(
+                {"server_ip": "offline.invalid", "server_port": 8900, "user": "tester"}
+            )
+            doc = {"object_id": 22869, "class_id": 1002, "name": "A.PDF"}
+            old_path = service.download_version(doc)
+            old_body = bridge.pdf_body
+            bridge.pdf_body = b"%PDF-fresh"
+            new_path = service.download_version(doc)
+            self.assertEqual(len(old_body), len(bridge.pdf_body))
+            self.assertNotEqual(old_path, new_path)
+            self.assertEqual(service.download_version(doc), new_path)
+            with open(old_path, "rb") as old_file:
+                self.assertEqual(old_file.read(), old_body)
+            with open(new_path, "rb") as new_file:
+                self.assertEqual(new_file.read(), bridge.pdf_body)
+            service.close()
 
     def test_borrow_process_document_is_non_idempotent_eap_write(self):
         with _support.temp_dir("query_borrow_") as cache_root:

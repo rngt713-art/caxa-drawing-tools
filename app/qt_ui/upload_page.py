@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import os
+import sqlite3
 import sys
 import time
 import uuid
@@ -37,6 +39,7 @@ from recovery_verifier import (
     RecoveryEvidenceError,
     RecoveryVerifier,
     recovery_evidence_summary,
+    upload_part_locator,
 )
 from upload_core import (
     PendingVerificationError,
@@ -862,6 +865,7 @@ class QtUploadPage(QWidget):
             external_nodes=self.external_nodes,
         )
         self._sync_side_design_tree_plan()
+        self._sync_side_design_tree_selection()
 
     def set_design_tree_visible(self, visible: bool) -> None:
         show = bool(visible)
@@ -911,20 +915,21 @@ class QtUploadPage(QWidget):
         )
 
     def _selected_target_code_for_tree(self) -> str:
+        selected = self.tree.selectedItems()
+        if not selected:
+            return ""
         cur = self.tree.currentItem()
-        if cur is not None:
-            meta = self.tree.node_meta(cur)
-            if meta.get("relation") and isinstance(meta.get("relation"), dict):
-                rel_child = drawing_bundle.normalize_code(
-                    meta["relation"].get("child_code")
-                )
-                if rel_child:
-                    return rel_child
-            for key in ("code", "product_code"):
-                val = drawing_bundle.normalize_code(meta.get(key))
-                if val:
-                    return val
-        return drawing_bundle.normalize_code(self.tree.selected_code())
+        meta = self.tree.node_meta(cur if cur in selected else selected[0])
+        relation = meta.get("relation")
+        if isinstance(relation, dict):
+            rel_child = drawing_bundle.normalize_code(relation.get("child_code"))
+            if rel_child:
+                return rel_child
+        for key in ("code", "product_code"):
+            code = drawing_bundle.normalize_code(meta.get(key))
+            if code:
+                return code
+        return ""
 
     def _batch_codes(self) -> set[str]:
         return {
@@ -2666,6 +2671,22 @@ class QtUploadPage(QWidget):
         if same_identity:
             ui_logic.apply_upload_result(self.items, snapshot)
             ui_logic.apply_relation_result(self.relations, snapshot)
+            if not workflow_only and result.get("task_id"):
+                completed_codes = {
+                    drawing_bundle.normalize_code(row.get("code"))
+                    for row in result.get("results") or []
+                    if row.get("status") == ui_logic.ITEM_DONE
+                }
+                origin = {
+                    "task_id": result["task_id"],
+                    "server": task_settings["ip"],
+                    "port": task_settings["port"],
+                    "login_user": task_settings["user"],
+                    "digest": content_digest(snapshot, task_settings),
+                }
+                for item in self.items:
+                    if drawing_bundle.normalize_code(item.get("code")) in completed_codes:
+                        item["_upload_origin"] = origin
         else:
             ui_logic.invalidate_successes(
                 self.items, "上传期间账号/服务器已变更，结果未合并"
@@ -3236,95 +3257,103 @@ class QtUploadPage(QWidget):
             )
         return key
 
+    def _active_journal_tasks(self, journal, settings: dict) -> list[dict]:
+        if self.bundle is None:
+            return []
+        return journal.tasks_for_digest(
+            digest=content_digest(self.bundle, settings),
+            server=settings["ip"],
+            port=settings["port"],
+            user=settings["user"],
+        )
+
+    @staticmethod
+    def _record_matches_upload_item(operation: dict, item: dict) -> bool:
+        """Reject journal evidence for a different known source PDF."""
+        try:
+            detail = json.loads(operation.get("detail") or "{}")
+        except (TypeError, ValueError):
+            return True
+        if not isinstance(detail, dict):
+            return True
+        recorded_hash = str(detail.get("sha256") or "").strip().casefold()
+        current_hash = str(item.get("sha256") or "").strip().casefold()
+        return not recorded_hash or not current_hash or recorded_hash == current_hash
+
     def _resolve_uploaded_version_payload(self, item: dict) -> dict:
-        """Build payload to locate exact uploaded iteration, hydrating from journal."""
+        """Locate the upload record within its own task or the current batch."""
+        def positive_id(value):
+            try:
+                number = int(value or 0)
+            except (TypeError, ValueError):
+                return None
+            return number if number > 0 else None
+
         code = drawing_bundle.normalize_code(item.get("code"))
-        part_code = code[1:] if (item.get("kind") == "process_doc" and len(code) > 1) else code
-        drawing_id = item.get("drawing_id")
-        class_id = item.get("class_id")
-        class_name = str(item.get("class_name") or "").strip()
+        drawing_id = positive_id(item.get("drawing_id"))
+        class_id = positive_id(item.get("class_id"))
         iterator_no = str(item.get("iterator_no") or "").strip()
-
-        if code and (not drawing_id or not iterator_no or class_id in (None, "")):
-            settings: dict = {}
-            try:
-                settings = self._build_settings()
-            except ui_logic.SettingsError:
-                settings = {}
-            journal = None
-            try:
-                journal = journal_module.TaskJournal()
-                candidates: list[dict] = []
-                if self.bundle is not None and settings:
-                    try:
-                        digest = content_digest(self.bundle, settings)
-                        candidates.extend(
-                            journal.tasks_for_digest(
-                                digest=digest,
-                                server=str(settings.get("ip") or ""),
-                                port=int(settings.get("port") or 0),
-                                user=str(settings.get("user") or ""),
-                            )
-                        )
-                    except Exception:
-                        pass
-                if not candidates:
-                    candidates.extend(journal.list_tasks(limit=80))
-                matched_op = None
-                for task in candidates:
-                    if settings and (
-                        (task.get("server") and task.get("server") != settings.get("ip"))
-                        or (task.get("login_user") and task.get("login_user") != settings.get("user"))
-                    ):
-                        continue
-                    op = journal.confirmed_uploads(task["task_id"]).get(code)
-                    if op:
-                        matched_op = op
-                        break
-                if matched_op is not None:
-                    if not drawing_id and matched_op.get("remote_id"):
-                        drawing_id = matched_op.get("remote_id")
-                    if class_id in (None, "") and matched_op.get("class_id") not in (None, ""):
-                        class_id = matched_op.get("class_id")
-                    if not class_name and matched_op.get("class_name"):
-                        class_name = str(matched_op.get("class_name") or "").strip()
-                    if not iterator_no and matched_op.get("iterator_no"):
-                        iterator_no = str(matched_op.get("iterator_no") or "").strip()
-            except Exception:
-                pass
-            finally:
-                if journal is not None:
-                    journal.close()
-
+        origin = dict(item.get("_upload_origin") or {})
+        matched_op = None
+        journal = None
         try:
-            drawing_id_int = int(drawing_id or 0) or None
-        except (TypeError, ValueError):
-            drawing_id_int = None
-        try:
-            class_id_int = int(class_id) if class_id not in (None, "") else None
-        except (TypeError, ValueError):
-            class_id_int = None
+            journal = journal_module.TaskJournal()
+            if origin.get("task_id"):
+                task = journal.get_task(origin["task_id"])
+                tasks = [task] if task and all(
+                    task.get(key) == origin.get(key)
+                    for key in ("digest", "server", "port", "login_user")
+                ) else []
+            else:
+                tasks = self._active_journal_tasks(journal, self._build_settings())
+            matches = []
+            for task in tasks:
+                operation = journal.confirmed_uploads(task["task_id"]).get(code)
+                if not operation or not self._record_matches_upload_item(operation, item):
+                    continue
+                recorded_id = positive_id(operation.get("remote_id"))
+                recorded_class = positive_id(operation.get("class_id"))
+                recorded_iterator = str(operation.get("iterator_no") or "").strip()
+                if (
+                    (drawing_id and drawing_id != recorded_id)
+                    or (class_id and recorded_class and class_id != recorded_class)
+                    or (iterator_no and recorded_iterator and iterator_no.casefold() != recorded_iterator.casefold())
+                ):
+                    continue
+                matches.append((task, operation))
+            if len(matches) == 1:
+                origin, matched_op = matches[0]
+                drawing_id = drawing_id or positive_id(matched_op.get("remote_id"))
+                class_id = class_id or positive_id(matched_op.get("class_id"))
+                if "iterator_no" not in item:
+                    iterator_no = str(matched_op.get("iterator_no") or "").strip()
+        except (ui_logic.SettingsError, OSError, sqlite3.Error):
+            pass
+        finally:
+            if journal is not None:
+                journal.close()
 
+        part_code, part_id = upload_part_locator(code, item, matched_op)
         return {
             "code": code,
             "part_code": part_code,
-            "name": str(item.get("name") or "").strip(),
-            "target": str(item.get("target") or "").strip(),
-            "drawing_id": drawing_id_int,
-            "class_id": class_id_int,
-            "class_name": class_name,
+            "part_id": part_id,
+            "drawing_id": drawing_id,
+            "class_id": class_id,
             "iterator_no": iterator_no,
+            "server": str(origin.get("server") or ""),
+            "port": positive_id(origin.get("port")),
         }
 
     def view_uploaded_version(self, item: dict | None = None) -> None:
         if not isinstance(item, dict):
             return
         payload = self._resolve_uploaded_version_payload(item)
-        if not payload.get("drawing_id") and not payload.get("code"):
+        if not payload.get("drawing_id"):
             QMessageBox.warning(
                 self,
                 "查看本次上传",
-                "未找到该图纸的已确认上传记录或图号。",
+                "当前批次没有可定位的已确认上传记录。可在图纸查询页按图号查看现网文档。",
             )
             return
         self.viewUploadedVersionRequested.emit(payload)
@@ -3333,94 +3362,59 @@ class QtUploadPage(QWidget):
         self, target: dict
     ) -> tuple[dict, dict] | None:
         kind = str(target.get("kind") or "").strip()
-        code = drawing_bundle.normalize_code(
-            target.get("code") or (target.get("item") or {}).get("code")
-        )
-        parent_code = drawing_bundle.normalize_code(
-            target.get("parent_code")
-            or (target.get("relation") or {}).get("parent_code")
-        )
-        child_code = drawing_bundle.normalize_code(
-            target.get("child_code")
-            or (target.get("relation") or {}).get("child_code")
-        )
-
-        active_digest = None
-        if self.bundle is not None:
-            try:
-                active_digest = content_digest(self.bundle, self._build_settings())
-            except Exception:
-                active_digest = None
+        item = target.get("item") or {}
+        relation = target.get("relation") or {}
+        if kind == "upload":
+            key = drawing_bundle.normalize_code(target.get("code") or item.get("code"))
+            task_id = ""
+        elif kind == "relation":
+            parent = drawing_bundle.normalize_code(target.get("parent_code") or relation.get("parent_code"))
+            child = drawing_bundle.normalize_code(target.get("child_code") or relation.get("child_code"))
+            link_type = str(relation.get("link_type") or "")
+            if not parent or not child or link_type not in ("own", "borrow"):
+                return None
+            key = journal_module.relation_key(parent, child)
+            task_id = str(relation.get("batch_task_id") or "")
+        else:
+            return None
+        if not key or self.bundle is None:
+            return None
 
         journal = None
         try:
+            settings = self._build_settings()
             journal = journal_module.TaskJournal()
-            tasks = journal.list_tasks_with_pending_operations()
-            if active_digest:
-                tasks.sort(
-                    key=lambda t: 0 if t.get("digest") == active_digest else 1
-                )
-            for task in tasks:
-                for op in journal.pending_operations(task["task_id"]):
-                    op_kind = str(op.get("kind") or "").strip()
-                    if kind == "upload" and op_kind == "upload":
-                        op_code = drawing_bundle.normalize_code(
-                            op.get("item_code") or op.get("key")
-                        )
-                        if code and op_code == code:
-                            return task, op
-                    elif kind == "relation" and op_kind == "relation":
-                        op_p = drawing_bundle.normalize_code(op.get("parent_code"))
-                        op_c = drawing_bundle.normalize_code(op.get("child_code"))
-                        if parent_code and child_code and (op_p, op_c) == (parent_code, child_code):
-                            return task, op
-        except Exception:
+            matches = []
+            for task in self._active_journal_tasks(journal, settings):
+                if task_id and task["task_id"] != task_id:
+                    continue
+                operation = journal.get_operation(task["task_id"], kind, key)
+                if not operation or operation.get("status") not in journal_module.PENDING_STATUSES:
+                    continue
+                if kind == "relation" and operation.get("link_type") != link_type:
+                    continue
+                if kind == "upload" and not self._record_matches_upload_item(operation, item):
+                    continue
+                matches.append((task, operation))
+            return matches[0] if len(matches) == 1 else None
+        except (ui_logic.SettingsError, OSError, sqlite3.Error):
             return None
         finally:
             if journal is not None:
                 journal.close()
-        return None
 
     def view_pending_evidence(self, target: dict | None = None) -> PendingEvidenceDialog | None:
         if not isinstance(target, dict):
             return None
         found = self._find_pending_operation_for_target(target)
-        if found is not None:
-            task, operation = found
-        else:
-            kind = str(target.get("kind") or "upload").strip()
-            code = drawing_bundle.normalize_code(
-                target.get("code") or (target.get("item") or {}).get("code")
+        if found is None:
+            QMessageBox.warning(
+                self,
+                "查看现网证据",
+                "当前批次和账号下没有唯一匹配的待核实日志。可在「核实待定结果」中选择具体历史任务。",
             )
-            parent_code = drawing_bundle.normalize_code(
-                target.get("parent_code")
-                or (target.get("relation") or {}).get("parent_code")
-            )
-            child_code = drawing_bundle.normalize_code(
-                target.get("child_code")
-                or (target.get("relation") or {}).get("child_code")
-            )
-            task = {"task_id": "(当前视图)", "server": "", "port": "", "login_user": ""}
-            if kind == "relation":
-                rel = target.get("relation") or {}
-                operation = {
-                    "kind": "relation",
-                    "key": "%s->%s" % (parent_code, child_code),
-                    "parent_code": parent_code,
-                    "child_code": child_code,
-                    "link_type": str(rel.get("link_type") or ""),
-                    "status": str(rel.get("link_status") or "待核实"),
-                    "error": str(rel.get("note") or ""),
-                }
-            else:
-                it = target.get("item") or {}
-                operation = {
-                    "kind": "upload",
-                    "key": code,
-                    "item_code": code,
-                    "status": str(it.get("status") or "待核实"),
-                    "error": str(it.get("note") or ""),
-                }
+            return None
+        task, operation = found
         return self._open_pending_evidence_for_operation(
             task, operation, item_hint=target.get("item")
         )
@@ -3441,19 +3435,7 @@ class QtUploadPage(QWidget):
         except (ui_logic.SettingsError, RecoveryEvidenceError) as exc:
             account_error = str(exc)
 
-        current_item = item_hint if isinstance(item_hint, dict) else None
-        if current_item is None and str(operation.get("kind") or "") == "upload":
-            op_code = drawing_bundle.normalize_code(
-                operation.get("item_code") or operation.get("key")
-            )
-            current_item = next(
-                (
-                    dict(row)
-                    for row in self.items
-                    if drawing_bundle.normalize_code(row.get("code")) == op_code
-                ),
-                None,
-            )
+        current_item = dict(item_hint) if isinstance(item_hint, dict) else None
 
         def _inspect() -> dict:
             assert settings is not None

@@ -738,12 +738,15 @@ class CaxaQueryService:
             size = raw_path.stat().st_size
             if size <= 0:
                 raise QueryServiceError("下载文件为空")
+            with raw_path.open("rb") as downloaded:
+                content_hash = hashlib.file_digest(downloaded, "sha256").hexdigest()
             final_dir = (
                 cache_root
                 / "documents"
                 / ("%s_%s" % (class_id, drawing_id))
                 / ("v%s" % version_key)
                 / str(size)
+                / content_hash
             )
             final_dir.mkdir(parents=True, exist_ok=True)
             final_path = final_dir / display_filename(document, extension)

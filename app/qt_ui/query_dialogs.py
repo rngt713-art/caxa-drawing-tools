@@ -1717,58 +1717,21 @@ class QtUpgradeDrawingDialog(QDialog):
         return drawing_bundle.ITEM_KIND_LABELS.get(target_kind, target_kind or "Drawing")
 
     @staticmethod
-    def _pick_caxa_document(
-        documents: list[dict[str, Any]],
-        target_code: str,
-        target_kind: str,
-        preferred_doc: dict[str, Any] | None,
+    def _find_selected_document(
+        documents: list[dict[str, Any]], selected: dict[str, Any]
     ) -> dict[str, Any] | None:
-        pref_id = int((preferred_doc or {}).get("object_id") or 0)
-        if pref_id > 0:
-            for row in documents:
-                if int(row.get("object_id") or 0) == pref_id:
-                    return dict(row)
-            return dict(preferred_doc or {})
-        candidates = [row for row in documents if isinstance(row, dict) and int(row.get("object_id") or 0) > 0]
-        if not candidates:
+        object_id = int(selected.get("object_id") or 0)
+        class_id = int(selected.get("class_id") or 0)
+        if not object_id or not class_id:
             return None
-        want_process = target_kind == "process_doc"
-        norm_code = drawing_bundle.normalize_code(target_code)
-
-        def _score(doc: dict[str, Any]) -> tuple[int, int, int, int]:
-            is_proc = query_logic.is_process_document(doc)
-            kind_mismatch = 0 if is_proc == want_process else 1
-            ref_rank = 1 if bool(doc.get("reference")) else 0
-            pdf_rank = 0 if query_logic.is_pdf_document(doc) else 1
-            doc_code = drawing_bundle.normalize_code(
-                doc.get("draw_no") or doc.get("name") or doc.get("file_name")
-            )
-            code_mismatch = 0 if (norm_code and doc_code == norm_code) else 1
-            return (kind_mismatch, pdf_rank, ref_rank, code_mismatch)
-
-        candidates.sort(key=_score)
-        return dict(candidates[0])
-
-    @staticmethod
-    def _extract_latest_iterator(history: list[dict[str, Any]], explicit_itr: str = "") -> str:
-        text = str(explicit_itr or "").strip()
-        if text:
-            return text
-        best_itr = ""
-        best_rank: tuple[int, tuple[str, int] | tuple[str, int], int] | None = None
-        for idx, row in enumerate(history):
-            itr = str(row.get("iterator_no") or "").strip()
-            if not itr:
-                continue
-            parts = itr.split(".")
-            if len(parts) == 2 and parts[1].isdigit():
-                rank = (1, (parts[0].upper(), int(parts[1])), idx)
-            else:
-                rank = (0, (itr.upper(), 0), idx)
-            if best_rank is None or rank > best_rank:
-                best_rank = rank
-                best_itr = itr
-        return best_itr
+        return next(
+            (
+                row for row in documents
+                if int(row.get("object_id") or 0) == object_id
+                and int(row.get("class_id") or 0) == class_id
+            ),
+            None,
+        )
 
     def _update_caxa_meta_label(self) -> None:
         if not hasattr(self, "caxa_meta_label"):
@@ -1776,9 +1739,9 @@ class QtUpgradeDrawingDialog(QDialog):
         doc_type = self._caxa_doc_type_text or self._format_doc_type_label(
             self._current_document or self._caxa_doc, self._target_kind
         )
-        itr = self._caxa_iterator_no or (
-            str((self._current_document or {}).get("iterator_no") or "").strip()
-        )
+        itr = self._caxa_iterator_no
+        if not itr and self._caxa_loaded_token == self._target_token:
+            itr = "未能精确确认"
         self.caxa_meta_label.setText(
             "图号：%s ｜ 文档类型：%s ｜ 版次：%s"
             % (self._target_code or "-", doc_type or "-", itr or "待读取")
@@ -1873,9 +1836,7 @@ class QtUpgradeDrawingDialog(QDialog):
         self._caxa_request_id += 1
         request_id = self._caxa_request_id
         token = self._target_token
-        target_code = self._target_code
         target_kind = self._target_kind
-        target_machine = self._target_machine
         part_id_hint = int(self._target_part_id or 0)
         preferred_doc = dict(self._current_document) if self._current_document else None
         cached_doc = dict(self._caxa_doc) if self._caxa_doc else None
@@ -1896,46 +1857,36 @@ class QtUpgradeDrawingDialog(QDialog):
             service = service_provider()
             service.connect(query_settings)
 
-            doc = cached_doc if (existing_pdf_path and cached_doc) else None
-            part_id = part_id_hint
-            if doc is None:
-                if part_id <= 0:
-                    lookup_code = (
-                        target_machine
-                        if (target_kind == "process_doc" and target_machine)
-                        else target_code
-                    )
-                    if target_kind == "process_doc" and not target_machine and len(target_code) > 1:
-                        lookup_code = target_code[1:]
-                    nav = service.navigate(lookup_code)
-                    part_id = int(((nav or {}).get("part") or {}).get("object_id") or 0)
-                docs = service.documents(part_id) if part_id > 0 else []
-                doc = self._pick_caxa_document(
-                    docs, target_code, target_kind, preferred_doc
+            if existing_pdf_path and cached_doc:
+                doc = cached_doc
+            elif part_id_hint > 0 and preferred_doc:
+                doc = self._find_selected_document(
+                    service.documents(part_id_hint), preferred_doc
                 )
+            else:
+                doc = None
             if doc is None:
                 return {
                     "found": False,
-                    "doc": None,
-                    "iterator_no": "",
                     "doc_type": self._format_doc_type_label(preferred_doc, target_kind),
-                    "is_pdf": False,
-                    "pdf_path": "",
-                    "preview_path": "",
-                    "page_index": 0,
-                    "page_count": 0,
                 }
 
-            itr = cached_itr if (existing_pdf_path and cached_itr) else str(doc.get("iterator_no") or "").strip()
-            if not itr:
-                try:
-                    info = service.drawing_history_info(part_id, doc)
-                    itr = self._extract_latest_iterator(
-                        list(info.get("history") or []),
-                        str(info.get("iterator_no") or ""),
-                    )
-                except Exception:
-                    itr = ""
+            version_id = None
+            itr = cached_itr if existing_pdf_path else ""
+            if not existing_pdf_path:
+                info = service.drawing_history_info(part_id_hint, doc)
+                current_itr = str(info.get("iterator_no") or "").strip()
+                if current_itr:
+                    version_ids = {
+                        int(row["object_id"])
+                        for row in (info.get("history") or [])
+                        if str(row.get("iterator_no") or "").strip().casefold()
+                        == current_itr.casefold()
+                        and int(row.get("object_id") or 0) > 0
+                    }
+                    if len(version_ids) == 1:
+                        version_id = version_ids.pop()
+                        itr = current_itr
 
             doc_type = self._format_doc_type_label(doc, target_kind)
             is_pdf = query_logic.is_pdf_document(doc)
@@ -1955,7 +1906,7 @@ class QtUpgradeDrawingDialog(QDialog):
             pdf_path = (
                 existing_pdf_path
                 if (existing_pdf_path and os.path.isfile(existing_pdf_path))
-                else service.download_version(doc, version_object_id=None)
+                else service.download_version(doc, version_object_id=version_id)
             )
             preview_path, actual_index, total_pages = service.render_pdf_page(
                 pdf_path, page_index=int(page_index)
@@ -1997,7 +1948,7 @@ class QtUpgradeDrawingDialog(QDialog):
             self._caxa_doc_type_text = str(payload.get("doc_type") or "")
             self.caxa_preview_widget.clear_preview()
             self._update_caxa_meta_label()
-            self.caxa_status_label.setText("CAXA 中未找到对应的现网当前文档。")
+            self.caxa_status_label.setText("CAXA 中未找到所选文档，请刷新文档列表后重试。")
             return
 
         doc = dict(payload.get("doc") or {})

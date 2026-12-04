@@ -142,8 +142,29 @@ def upload_part_code(code: str, item: dict | None = None) -> str:
     code = drawing_bundle.normalize_code(code)
     kind, _machine = drawing_bundle.infer_kind(code)
     if kind == "process_doc":
-        return code[1:]
+        return drawing_bundle.normalize_code((item or {}).get("machine")) or code[1:]
     return code
+
+
+def upload_part_locator(
+    code: str, item: dict | None = None, row: dict | None = None
+) -> tuple[str, int | None]:
+    """Use the original upload trace when it identifies the actual host Part."""
+    code = drawing_bundle.normalize_code(code)
+    part_code = upload_part_code(code, item)
+    part_id = None
+    process_doc = drawing_bundle.infer_kind(code)[0] == "process_doc"
+    for event in _detail(row or {}).get("upload_trace") or []:
+        if not isinstance(event, dict):
+            continue
+        stage = event.get("stage")
+        if stage == "item_start" and process_doc:
+            if drawing_bundle.normalize_code(event.get("code")) == code:
+                part_code = drawing_bundle.normalize_code(event.get("machine")) or part_code
+        elif stage == "helper_upload_start":
+            if drawing_bundle.normalize_code(event.get("draw_no")) == code:
+                part_id = _optional_nonnegative_int(event.get("part_id")) or None
+    return part_code, part_id
 
 
 def expected_target_filename(row: dict, item: dict | None = None) -> str:
@@ -269,15 +290,17 @@ class RecoveryVerifier:
         )
         if not drawing_bundle.is_valid_code(code):
             raise RecoveryEvidenceError("待核实记录缺少有效图号")
-        part_code = upload_part_code(code, item)
+        part_code, part_id = upload_part_locator(code, item, row)
         expected_class = expected_document_class(code, item)
-        part = self.uploader.find_part(part_code)
-        if not part or not part.get("object_id"):
+        if not part_id:
+            part = self.uploader.find_part(part_code)
+            part_id = int((part or {}).get("object_id") or 0)
+        if not part_id:
             raise RecoveryEvidenceError(
                 "CAXA 中未找到宿主零件 %s，不能确认图纸已上传" % part_code
             )
         drawings = self.uploader.part_drawings(
-            int(part["object_id"]), strict=True, refresh=True
+            part_id, strict=True, refresh=True
         )
         if drawings is None:
             raise RecoveryEvidenceError("CAXA 图纸列表回读失败，请保持待核实")
@@ -409,7 +432,7 @@ class RecoveryVerifier:
             row.get("item_code") or row.get("key")
         )
         pending_status = str(row.get("status") or "待核实").strip() or "待核实"
-        part_code = upload_part_code(code, item) if drawing_bundle.is_valid_code(code) else ""
+        part_code, part_id = upload_part_locator(code, item, row) if drawing_bundle.is_valid_code(code) else ("", None)
         target_name = expected_target_filename(row, item)
         expected_class = (
             expected_document_class(code, item)
@@ -425,11 +448,13 @@ class RecoveryVerifier:
 
         if drawing_bundle.is_valid_code(code):
             try:
-                part = self.uploader.find_part(part_code)
-                if part and part.get("object_id"):
+                if not part_id:
+                    part = self.uploader.find_part(part_code)
+                    part_id = int((part or {}).get("object_id") or 0)
+                if part_id:
                     part_found = True
                     drawings = self.uploader.part_drawings(
-                        int(part["object_id"]), strict=True, refresh=True
+                        part_id, strict=True, refresh=True
                     )
                     if drawings is None:
                         readback_error = "CAXA 图纸列表回读失败"
