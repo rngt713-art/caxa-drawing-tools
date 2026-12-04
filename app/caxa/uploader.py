@@ -167,6 +167,7 @@ class CaxaUploader:
         self._product_folder_paths_cache: dict[int, dict] = {}
         self._series_folder_index_cache: dict | None = None
         self._part_cache: dict[str, dict] = {}
+        self._part_info_cache: dict[int, dict] = {}
         self._machine_part_cache: dict[tuple[int, str], dict] = {}
         self._product_folder_links: set[tuple[int, str]] = set()
         self.last_upload_trace: list[dict] = []
@@ -1280,9 +1281,50 @@ class CaxaUploader:
             return [] if not strict else None
         return list(drawings)
 
-    def part_info(self, part_id: int) -> dict:
+    def _invalidate_part_info_cache(self, part_id: int | None = None) -> None:
+        if part_id is None:
+            self._part_info_cache.clear()
+        else:
+            self._part_info_cache.pop(int(part_id), None)
+
+    def part_info(self, part_id: int, *, use_cache: bool = False) -> dict:
         """Raw part_info; raises when the helper itself failed."""
-        return self.bridge.call({"cmd": "part_info", "part_id": int(part_id)})
+        pid = int(part_id)
+        if use_cache and pid in self._part_info_cache:
+            return dict(self._part_info_cache[pid])
+        info = self.bridge.call({"cmd": "part_info", "part_id": pid})
+        if isinstance(info, dict):
+            self._part_info_cache[pid] = dict(info)
+        return info
+
+    def verify_cached_part(
+        self, part_id: int, expected_identity: str
+    ) -> dict | None:
+        """Confirm a cached part_id still exists with the expected IdentityNo."""
+        expected = str(expected_identity or "").strip().upper()
+        try:
+            pid = int(part_id)
+        except (TypeError, ValueError):
+            return None
+        if pid <= 0 or not expected:
+            return None
+        try:
+            info = self.part_info(pid, use_cache=True)
+        except CaxaError:
+            return None
+        actual = str(
+            info.get("identity") or info.get("IdentityNo") or ""
+        ).strip().upper()
+        if actual != expected:
+            return None
+        part = {
+            "object_id": int(info.get("part_id") or info.get("object_id") or pid),
+            "part_id": int(info.get("part_id") or info.get("object_id") or pid),
+            "identity": actual,
+            "name": str(info.get("name") or "").strip(),
+        }
+        self._part_cache[expected] = dict(part)
+        return part
 
     def part_children(self, part_id: int) -> list[dict]:
         """Read child links (id, reference); raises when this is unknown."""
@@ -1307,6 +1349,7 @@ class CaxaUploader:
         r = self.bridge.call({"cmd": "create_part", "identity_no": identity, "name": name})
         part = {"object_id": r["object_id"], "identity": r["identity"]}
         self._part_cache[str(identity or "").strip().upper()] = dict(part)
+        self._invalidate_part_info_cache(int(r["object_id"]))
         return part
 
     def ensure_part_material_code(self, part_id: int, identity: str):
@@ -1540,6 +1583,8 @@ class CaxaUploader:
         return product, part
 
     def link_part(self, parent_id, child_id, reference: bool, product_link: bool = False):
+        self._invalidate_part_info_cache(int(parent_id))
+        self._invalidate_part_info_cache(int(child_id))
         return self.bridge.call({
             "cmd": "link_part",
             "parent_id": parent_id,
@@ -2536,11 +2581,20 @@ class CaxaUploader:
         error = info.get("children_error") or info.get("link_endpoints_error")
         return states, str(error or "子件列表缺失或含无法识别的关系端点")
 
-    def _child_link_state(self, parent_id, child_id) -> tuple[bool, bool | None]:
+    def _child_link_state(
+        self, parent_id, child_id, *, use_info_cache: bool = False
+    ) -> tuple[bool, bool | None]:
         """Return (exists, reference) or raise when absence cannot be confirmed."""
         parent_id = int(parent_id)
         child_id = int(child_id)
-        states, error = self._relation_children(parent_id, self.part_info(parent_id))
+        if use_info_cache:
+            try:
+                info = self.part_info(parent_id, use_cache=True)
+            except TypeError:
+                info = self.part_info(parent_id)
+        else:
+            info = self.part_info(parent_id)
+        states, error = self._relation_children(parent_id, info)
         if child_id in states:
             return True, states[child_id]
         if error:
@@ -2550,7 +2604,9 @@ class CaxaUploader:
             )
         return False, None
 
-    def existing_relation_type(self, parent_code: str, child_code: str) -> str:
+    def existing_relation_type(
+        self, parent_code: str, child_code: str, *, use_info_cache: bool = False
+    ) -> str:
         """Return the current direct relation type, or an empty/unknown marker."""
         parent = self.find_part(parent_code)
         child = self.find_part(child_code)
@@ -2560,7 +2616,9 @@ class CaxaUploader:
         child_id = child.get("object_id") or child.get("part_id")
         if not parent_id or not child_id:
             return "unknown"
-        exists, reference = self._child_link_state(parent_id, child_id)
+        exists, reference = self._child_link_state(
+            parent_id, child_id, use_info_cache=use_info_cache
+        )
         if not exists:
             return ""
         if reference is None:
@@ -2859,6 +2917,8 @@ class CaxaUploader:
                 "无法回读验证目标借用关系，未执行撤回",
                 stage="unlink_borrow_precheck",
             )
+        self._invalidate_part_info_cache(int(parent_id))
+        self._invalidate_part_info_cache(int(child_id))
         self.bridge.unlink_part_relation(
             parent_id,
             child_id,

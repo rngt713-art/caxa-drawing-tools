@@ -127,6 +127,7 @@ DEFAULTS = {
     "query_caxa_user": "",
     "query_caxa_password_enc": "",
     "design_tree_sort_mode": "ascii_asc",
+    "ui_theme": "light",
     "last_export_dir": "",
 }
 

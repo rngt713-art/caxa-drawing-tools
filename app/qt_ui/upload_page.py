@@ -70,6 +70,8 @@ class QtUploadPage(QWidget):
     """Main drawing upload tab for the Qt6 frontend."""
 
     _log_signal = Signal(str)
+    locateCodeRequested = Signal(str)
+    caxaWriteCompleted = Signal(dict)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -82,6 +84,7 @@ class QtUploadPage(QWidget):
         self.items: list[dict] = []
         self.manual_borrows: list[dict] = []
         self.relations: list[dict] = []
+        self.external_nodes: dict[str, dict] = {}
         self.busy = False
         self._closed = False
         self._last_identity: tuple[str, int, str] | None = None
@@ -364,6 +367,8 @@ class QtUploadPage(QWidget):
         self.tree.undoBatchBorrowRequested.connect(self.undo_selected_batch_borrow)
         self.tree.normalizeRequested.connect(lambda: self.normalize_filenames())
         self.tree.deleteDrawingsRequested.connect(self.delete_selected_drawings)
+        self.tree.locateInQueryRequested.connect(self.locateCodeRequested.emit)
+        self.tree.removeExternalNodeRequested.connect(self.remove_external_node)
         self.tree.warningRequested.connect(
             lambda title, msg: QMessageBox.warning(self, title, msg)
         )
@@ -794,12 +799,14 @@ class QtUploadPage(QWidget):
                 "assemblies": [],
                 "manual_borrows": self.manual_borrows,
                 "relations": self.relations,
+                "external_nodes": self.external_nodes,
                 "warnings": [],
             }
         else:
             self.bundle["items"] = self.items
             self.bundle["relations"] = self.relations
             self.bundle["manual_borrows"] = self.manual_borrows
+            self.bundle["external_nodes"] = self.external_nodes
         self._ensure_batch_id()
         return self.bundle
 
@@ -808,6 +815,7 @@ class QtUploadPage(QWidget):
             self.items,
             self.relations,
             series_product_required_codes=self._series_product_required_codes,
+            external_nodes=self.external_nodes,
         )
 
     def _batch_codes(self) -> set[str]:
@@ -816,6 +824,140 @@ class QtUploadPage(QWidget):
             for it in self.items
             if drawing_bundle.is_valid_code(it.get("code"))
         }
+
+    def add_external_nodes(self, nodes: list[dict]) -> dict:
+        """Add CAXA design-tree nodes to Upload Page as ordinary draggable objects."""
+        if self._blocked_by_busy():
+            return {"added": 0, "updated": 0, "codes": []}
+        self._ensure_bundle_container()
+        added = 0
+        updated = 0
+        codes: list[str] = []
+        batch_codes = self._batch_codes()
+        item_by_code = {
+            drawing_bundle.normalize_code(it.get("code")): it
+            for it in self.items
+            if drawing_bundle.normalize_code(it.get("code"))
+        }
+        for raw in nodes or []:
+            if not isinstance(raw, dict):
+                continue
+            code = drawing_bundle.normalize_code(raw.get("code") or raw.get("identity"))
+            if not code or not drawing_bundle.is_valid_code(code):
+                continue
+            name = str(raw.get("name") or "").strip()
+            object_id = int(raw.get("object_id") or 0)
+            series_name = str(raw.get("series_product_name") or "").strip()
+            series_folder = str(raw.get("series_product_folder") or "").strip()
+            if code in batch_codes:
+                item = item_by_code.get(code)
+                if item is not None:
+                    if series_name and not str(item.get("series_product_name") or "").strip():
+                        item["series_product_name"] = series_name
+                    if series_folder and not str(item.get("series_product_folder") or "").strip():
+                        item["series_product_folder"] = series_folder
+                updated += 1
+                codes.append(code)
+                continue
+            existed = code in self.external_nodes
+            entry = {
+                "code": code,
+                "name": name or str((self.external_nodes.get(code) or {}).get("name") or ""),
+                "object_id": object_id or int((self.external_nodes.get(code) or {}).get("object_id") or 0),
+                "series_product_name": series_name or str((self.external_nodes.get(code) or {}).get("series_product_name") or ""),
+                "series_product_folder": series_folder or str((self.external_nodes.get(code) or {}).get("series_product_folder") or ""),
+                "source": "design_tree",
+            }
+            self.external_nodes[code] = entry
+            if existed:
+                updated += 1
+            else:
+                added += 1
+            codes.append(code)
+        if codes:
+            if not self.manifest_path and not self.items:
+                self.bundle_label.setText(
+                    "设计树引用对象（%d 项），可自由拖拽建立归属/借用关系"
+                    % len(self.external_nodes)
+                )
+            self.refresh_tree()
+            self._set_status(
+                "已从设计树添加到上传页：新增 %d 项%s"
+                % (added, ("，更新 %d 项" % updated) if updated else "")
+            )
+            self.log("从设计树添加到上传页：%s" % "、".join(codes))
+        return {"added": added, "updated": updated, "codes": codes}
+
+    def remove_external_node(self, code: str) -> None:
+        if self._blocked_by_busy():
+            return
+        norm = drawing_bundle.normalize_code(code)
+        if not norm or norm not in self.external_nodes:
+            return
+        self.external_nodes.pop(norm, None)
+        to_remove = [
+            rel
+            for rel in self.relations
+            if drawing_bundle.normalize_code(rel.get("parent_code")) == norm
+            or drawing_bundle.normalize_code(rel.get("child_code")) == norm
+        ]
+        if to_remove:
+            self._remove_relations(to_remove)
+        if self.bundle is not None:
+            self.bundle["external_nodes"] = self.external_nodes
+        self.refresh_tree()
+        self._set_status("已从上传页移除外部对象：%s" % norm)
+
+    def apply_series_folder_from_design_tree(self, folder_path: str) -> dict:
+        """Apply a design-tree ProductFolder path to selected (or all) 03 targets."""
+        clean_path = "/".join(
+            part.strip()
+            for part in str(folder_path or "").replace("\\", "/").split("/")
+            if part.strip()
+        )
+        if not clean_path or self._blocked_by_busy():
+            return {"updated": 0}
+        selected_codes: set[str] = set()
+        for tw_item in self.tree.selectedItems():
+            meta = self.tree.node_meta(tw_item)
+            for candidate in (
+                meta.get("product_code"),
+                meta.get("code"),
+                (meta.get("item") or {}).get("machine") if isinstance(meta.get("item"), dict) else "",
+            ):
+                norm = drawing_bundle.normalize_code(candidate)
+                if norm.startswith("03."):
+                    selected_codes.add(norm)
+        updated = 0
+        for item in self.items:
+            kind = str(item.get("kind") or "")
+            if kind == "machine_drawing":
+                machine = drawing_bundle.normalize_code(item.get("code"))
+            elif kind == "process_doc":
+                machine = drawing_bundle.normalize_code(item.get("machine"))
+            else:
+                continue
+            if not machine.startswith("03."):
+                continue
+            if selected_codes and machine not in selected_codes:
+                continue
+            item["series_product_folder"] = clean_path
+            updated += 1
+        for ext_code, ext in self.external_nodes.items():
+            if not ext_code.startswith("03."):
+                continue
+            if selected_codes and ext_code not in selected_codes:
+                continue
+            ext["series_product_folder"] = clean_path
+            updated += 1
+        if updated:
+            self.refresh_tree()
+            msg = "已设为目标系列目录：%s（更新 %d 项）" % (clean_path, updated)
+            self._set_status(msg)
+            self.log(msg)
+        else:
+            self._set_status("当前上传页没有可应用的 03 整机条目（可先添加图纸或 03 整机）")
+        return {"updated": updated, "folder_path": clean_path}
 
     def _manual_only_borrow_relations(self) -> list[dict]:
         batch_codes = self._batch_codes()
@@ -975,6 +1117,11 @@ class QtUploadPage(QWidget):
             self.items = list(bundle.get("items") or [])
             self.manual_borrows = list(bundle.get("manual_borrows") or [])
             self.relations = drawing_bundle.normalize_manifest_relations(bundle)
+            self.external_nodes = {
+                drawing_bundle.normalize_code(k): dict(v)
+                for k, v in (bundle.get("external_nodes") or {}).items()
+                if drawing_bundle.normalize_code(k) and isinstance(v, dict)
+            }
             self._hydrate_batch_undoable_borrows()
             self._sync_relation_item_fields()
             self.bundle_label.setText(str(manifest_path.parent))
@@ -1166,14 +1313,46 @@ class QtUploadPage(QWidget):
     def _on_rows_reparented(self, source_codes: list[str], target_code: str) -> None:
         if self._blocked_by_busy():
             return
+        batch_codes = self._batch_codes()
+        item_by_code = {
+            drawing_bundle.normalize_code(it.get("code")): it
+            for it in self.items
+            if drawing_bundle.normalize_code(it.get("code"))
+        }
+        target_ext = self.external_nodes.get(
+            drawing_bundle.normalize_code(target_code)
+        ) or {}
         changed_codes: list[str] = []
         unchanged_codes: list[str] = []
         for child_code in source_codes:
             if not child_code or child_code == target_code:
                 continue
-            if self._add_relation(
-                target_code, child_code, source="drag", refresh=False
-            ):
+            is_external_child = child_code not in batch_codes
+            if is_external_child:
+                added_new = self._add_relation(
+                    target_code,
+                    child_code,
+                    link_type="borrow",
+                    source="drag",
+                    link_only=True,
+                    refresh=False,
+                )
+            else:
+                added_new = self._add_relation(
+                    target_code,
+                    child_code,
+                    source="drag",
+                    refresh=False,
+                )
+                if target_ext and child_code in item_by_code:
+                    child_item = item_by_code[child_code]
+                    ext_name = str(target_ext.get("series_product_name") or "").strip()
+                    ext_folder = str(target_ext.get("series_product_folder") or "").strip()
+                    if ext_name and not str(child_item.get("series_product_name") or "").strip():
+                        child_item["series_product_name"] = ext_name
+                    if ext_folder and not str(child_item.get("series_product_folder") or "").strip():
+                        child_item["series_product_folder"] = ext_folder
+            if added_new:
                 changed_codes.append(child_code)
             else:
                 unchanged_codes.append(child_code)
@@ -1651,6 +1830,48 @@ class QtUploadPage(QWidget):
                 )
                 self.refresh_tree()
         self._last_identity = key
+
+    def current_upgrade_config(self) -> tuple[dict, dict]:
+        """Return (settings, workflow_options) configured for single-drawing upgrade."""
+        settings = dict(self._build_settings())
+        settings["duplicate_policy"] = "append_iteration"
+        return settings, self._workflow_options()
+
+    def _emit_caxa_write_completed(
+        self,
+        *,
+        codes: list[str] | None = None,
+        parent_codes: list[str] | None = None,
+        folder_paths: list[str] | None = None,
+        reason: str = "",
+    ) -> None:
+        clean_codes = list(
+            dict.fromkeys(
+                drawing_bundle.normalize_code(c)
+                for c in (codes or [])
+                if drawing_bundle.normalize_code(c)
+            )
+        )
+        clean_parents = list(
+            dict.fromkeys(
+                drawing_bundle.normalize_code(c)
+                for c in (parent_codes or [])
+                if drawing_bundle.normalize_code(c)
+            )
+        )
+        clean_folders = list(
+            dict.fromkeys(str(p or "").strip() for p in (folder_paths or []) if str(p or "").strip())
+        )
+        if not clean_codes and not clean_parents and not clean_folders:
+            return
+        self.caxaWriteCompleted.emit(
+            {
+                "codes": clean_codes,
+                "parent_codes": clean_parents,
+                "folder_paths": clean_folders,
+                "reason": reason,
+            }
+        )
 
     def _workflow_options(self) -> dict:
         return {
@@ -2341,6 +2562,34 @@ class QtUploadPage(QWidget):
         self.set_busy(False)
         self.refresh_tree()
 
+        if same_identity and not workflow_only:
+            written_codes = [
+                str(row.get("code") or "")
+                for row in result.get("rows") or []
+                if row.get("status") in (ui_logic.ITEM_DONE, "已上传")
+            ]
+            written_parents = [
+                str(row.get("parent_code") or "")
+                for row in result.get("borrow_rows") or []
+                if row.get("status") in ("已借用", "已归属")
+            ]
+            written_children = [
+                str(row.get("child_code") or "")
+                for row in result.get("borrow_rows") or []
+                if row.get("status") in ("已借用", "已归属")
+            ]
+            folder_paths = [
+                str(it.get("series_product_folder") or "")
+                for it in self.items
+                if str(it.get("series_product_folder") or "").strip()
+            ]
+            self._emit_caxa_write_completed(
+                codes=written_codes + written_children,
+                parent_codes=written_parents,
+                folder_paths=folder_paths,
+                reason="upload",
+            )
+
         summary = ui_logic.summary_message(result)
         if result.get("ok"):
             self._set_status("完成")
@@ -2407,6 +2656,13 @@ class QtUploadPage(QWidget):
         ui_logic.apply_relation_result(self.relations, snapshot)
         self.set_busy(False)
         self.refresh_tree()
+        if int(result.get("borrowed") or 0) > 0:
+            rows = list(result.get("rows") or [])
+            self._emit_caxa_write_completed(
+                codes=[str(r.get("child_code") or "") for r in rows],
+                parent_codes=[str(r.get("parent_code") or "") for r in rows],
+                reason="manual_borrow",
+            )
         self._set_status(
             "手动关系：完成 %d，已存在 %d，缺失 %d，失败 %d"
             % (
@@ -2521,6 +2777,11 @@ class QtUploadPage(QWidget):
         self._sync_relation_item_fields()
         self.set_busy(False)
         self.refresh_tree()
+        self._emit_caxa_write_completed(
+            codes=[child_code],
+            parent_codes=[parent_code],
+            reason="undo_borrow",
+        )
         self._set_status("已撤回本批借用：%s ← %s" % (parent_code, child_code))
         QMessageBox.information(
             self,
@@ -2853,3 +3114,7 @@ class QtUploadPage(QWidget):
 
     def clear_log(self) -> None:
         self.log_edit.clear()
+
+    def apply_theme(self) -> None:
+        self.tree.apply_theme()
+        self.refresh_tree()

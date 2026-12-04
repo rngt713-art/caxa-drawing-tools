@@ -11,21 +11,30 @@ if APP_DIR not in sys.path:
     sys.path.insert(0, APP_DIR)
 
 from PySide6.QtCore import Qt, QTimer  # noqa: E402
+from PySide6.QtGui import QAction, QActionGroup  # noqa: E402
 from PySide6.QtWidgets import (  # noqa: E402
     QApplication,
     QFileDialog,
     QHBoxLayout,
     QMainWindow,
+    QMenu,
     QMessageBox,
     QPushButton,
     QTabWidget,
     QWidget,
 )
 
+import config  # noqa: E402
 import diagnostics  # noqa: E402
 import update_checker  # noqa: E402
 from qt_ui.query_page import QtQueryPage  # noqa: E402
-from qt_ui.theme import apply_qt_theme, load_app_icon  # noqa: E402
+from qt_ui.theme import (  # noqa: E402
+    THEME_MODES,
+    apply_qt_theme,
+    load_app_icon,
+    normalize_theme_mode,
+    theme_mode_label,
+)
 from qt_ui.upload_page import QtUploadPage  # noqa: E402
 from qt_ui.workers import run_in_daemon  # noqa: E402
 from version import __version__  # noqa: E402
@@ -52,11 +61,36 @@ class MainWindow(QMainWindow):
         self.tabs.addTab(self.upload_page, "上传")
         self.tabs.addTab(self.query_page, "图纸查询")
         self.tabs.currentChanged.connect(self._on_tab_changed)
+        self.upload_page.locateCodeRequested.connect(self._locate_code_in_query)
+        self.upload_page.caxaWriteCompleted.connect(
+            self.query_page.sync_after_caxa_write
+        )
 
         corner = QWidget(self.tabs)
         corner_layout = QHBoxLayout(corner)
         corner_layout.setContentsMargins(0, 2, 8, 2)
         corner_layout.setSpacing(6)
+
+        self._theme_mode = normalize_theme_mode(config.load().get("ui_theme"))
+        self.theme_button = QPushButton(corner)
+        self.theme_button.setProperty("mini", "true")
+        self.theme_button.setToolTip("切换界面主题（浅色 / 暗色 / 跟随系统）")
+        self._theme_menu = QMenu(self.theme_button)
+        self._theme_action_group = QActionGroup(self._theme_menu)
+        self._theme_action_group.setExclusive(True)
+        self._theme_actions: dict[str, QAction] = {}
+        for mode_key, mode_label in THEME_MODES:
+            action = self._theme_menu.addAction(mode_label)
+            action.setCheckable(True)
+            action.triggered.connect(
+                lambda _checked=False, m=mode_key: self.set_theme_mode(m)
+            )
+            self._theme_action_group.addAction(action)
+            self._theme_actions[mode_key] = action
+        self.theme_button.setMenu(self._theme_menu)
+        self._update_theme_button_ui()
+        corner_layout.addWidget(self.theme_button)
+
         self.diagnostics_button = QPushButton("导出诊断包…", corner)
         self.diagnostics_button.setProperty("mini", "true")
         self.diagnostics_button.setToolTip(
@@ -69,6 +103,34 @@ class MainWindow(QMainWindow):
         self.tabs.setCornerWidget(corner, Qt.Corner.TopRightCorner)
         self._diag_exporting = False
         self._closed = False
+
+        app = QApplication.instance()
+        if app is not None:
+            apply_qt_theme(app, self._theme_mode, window=self)
+
+    def _update_theme_button_ui(self) -> None:
+        self.theme_button.setText("主题：%s" % theme_mode_label(self._theme_mode))
+        for key, action in self._theme_actions.items():
+            action.setChecked(key == self._theme_mode)
+
+    def set_theme_mode(self, mode: str, *, persist: bool = True) -> str:
+        norm = normalize_theme_mode(mode)
+        self._theme_mode = norm
+        self._update_theme_button_ui()
+        if persist:
+            try:
+                latest = config.load()
+                latest["ui_theme"] = norm
+                config.save(latest)
+            except Exception:
+                pass
+        app = QApplication.instance()
+        resolved = "light"
+        if app is not None:
+            resolved = apply_qt_theme(app, norm, window=self)
+        self.upload_page.apply_theme()
+        self.query_page.apply_theme()
+        return resolved
 
     def export_diagnostics(self, output_path: str | None = None) -> None:
         if self._diag_exporting:
@@ -158,6 +220,10 @@ class MainWindow(QMainWindow):
         if self.tabs.widget(index) is self.query_page:
             self.query_page.on_tab_selected()
 
+    def _locate_code_in_query(self, code: str) -> None:
+        self.tabs.setCurrentWidget(self.query_page)
+        self.query_page.locate_and_view_code(code)
+
     def closeEvent(self, event) -> None:  # noqa: N802
         if self.upload_page.is_busy():
             answer = QMessageBox.question(
@@ -194,7 +260,8 @@ def main(argv: list[str] | None = None) -> int:
         app = QApplication(full_argv)
     else:
         app = QApplication.instance()
-    apply_qt_theme(app)
+    theme_mode = normalize_theme_mode(config.load().get("ui_theme"))
+    apply_qt_theme(app, theme_mode)
     icon = load_app_icon()
     if not icon.isNull():
         app.setWindowIcon(icon)
