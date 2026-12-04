@@ -1959,6 +1959,7 @@ class QtQueryPage(QWidget):
         target_name: str = "",
         target_kind: str = "",
         target_machine: str = "",
+        target_filename: str = "",
         series_product_name: str = "",
         series_product_folder: str = "",
     ) -> None:
@@ -1992,6 +1993,7 @@ class QtQueryPage(QWidget):
             target_name=target_name,
             target_kind=target_kind,
             target_machine=target_machine,
+            target_filename=target_filename,
             series_product_name=series_product_name,
             series_product_folder=series_product_folder,
             local_pdf_path=local_pdf,
@@ -4351,11 +4353,19 @@ class QtQueryPage(QWidget):
             products = nav.get("products") or []
             p0 = products[0] if products else {}
             paths = p0.get("folder_paths") or []
+            doc_filename = str(
+                doc.get("file_name") or doc.get("name") or ""
+            ).strip()
             self._upgrade_selected_drawing(
                 target_code=target_code,
                 target_name=str(part.get("name") or "").strip(),
                 target_kind=target_kind,
                 target_machine=target_machine or "",
+                target_filename=(
+                    doc_filename
+                    if doc_filename.lower().endswith(".pdf")
+                    else ""
+                ),
                 series_product_name=str(p0.get("product_name") or "").strip(),
                 series_product_folder=str(paths[0] if paths else "").strip(),
             )

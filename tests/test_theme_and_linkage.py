@@ -531,15 +531,15 @@ class QtThemeAndLinkageTests(unittest.TestCase):
 
     def test_single_upgrade_dialog_and_staged_export_list(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            # Local PDF named differently from target to trigger mismatch warning cleanly
-            local_pdf = Path(tmp) / "01.99.999 临时草图.pdf"
-            local_pdf.write_bytes(_MINIMAL_PDF)
+            # 1) Typical scanner filename (raw digits) -> calm BadgeInfo, no warning!
+            scanner_pdf = Path(tmp) / "20261204193055_001.pdf"
+            scanner_pdf.write_bytes(_MINIMAL_PDF)
 
             dlg = QtUpgradeDrawingDialog(
                 target_code="01.HX21.E20H-01",
                 target_name="部件A",
                 target_kind="component",
-                local_pdf_path=str(local_pdf),
+                local_pdf_path=str(scanner_pdf),
                 upload_settings={
                     "ip": "127.0.0.1",
                     "port": 8900,
@@ -551,12 +551,13 @@ class QtThemeAndLinkageTests(unittest.TestCase):
             try:
                 _pump(self.app)
                 self.assertEqual(dlg.code_edit.text(), "01.HX21.E20H-01")
+                self.assertTrue(dlg.name_edit.isReadOnly())
                 self.assertEqual(
                     dlg.expected_filename_edit.text(),
                     "01.HX21.E20H-01 部件A.pdf",
                 )
-                self.assertFalse(dlg.mismatch_badge.isHidden())
-                self.assertIn("01.99.999", dlg.mismatch_badge.text())
+                self.assertEqual(dlg.info_badge.objectName(), "BadgeInfo")
+                self.assertIn("免重命名直传", dlg.info_badge.text())
                 if HAS_PYPDFIUM2:
                     rendered = _wait_until(
                         self.app,
@@ -565,10 +566,24 @@ class QtThemeAndLinkageTests(unittest.TestCase):
                         timeout=4.0,
                     )
                     self.assertTrue(rendered)
+
+                # 2) Switching to another valid CAXA code triggers gentle BadgeWarn reminder
+                other_pdf = Path(tmp) / "01.99.999 另一个零件.pdf"
+                other_pdf.write_bytes(_MINIMAL_PDF)
+                dlg._local_pdf_path = str(other_pdf)
+                dlg._refresh_target_summary()
+                self.assertEqual(dlg.info_badge.objectName(), "BadgeWarn")
+                self.assertIn("01.99.999", dlg.info_badge.text())
+
+                # Back to scanner PDF and confirm upgrade item
+                dlg._local_pdf_path = str(scanner_pdf)
+                dlg._refresh_target_summary()
+                self.assertEqual(dlg.info_badge.objectName(), "BadgeInfo")
                 dlg._confirm_upgrade()
                 item = dlg.upgrade_manifest_item()
                 self.assertIsNotNone(item)
                 self.assertEqual(item["code"], "01.HX21.E20H-01")
+                self.assertEqual(item["target"], "01.HX21.E20H-01 部件A.pdf")
                 self.assertTrue(item["existing_original"])
                 self.assertTrue(item["upgrade_only"])
                 self.assertEqual(

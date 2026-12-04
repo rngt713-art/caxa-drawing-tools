@@ -1232,6 +1232,7 @@ class QtUpgradeDrawingDialog(QDialog):
         target_name: str = "",
         target_kind: str = "",
         target_machine: str = "",
+        target_filename: str = "",
         series_product_name: str = "",
         series_product_folder: str = "",
         local_pdf_path: str,
@@ -1251,6 +1252,7 @@ class QtUpgradeDrawingDialog(QDialog):
             if drawing_bundle.is_single_letter_process_code(self._target_code)
             else str(target_name or "").strip()
         )
+        self._fixed_target_filename = str(target_filename or "").strip()
         self._series_product_name = str(series_product_name or "").strip()
         self._series_product_folder = str(series_product_folder or "").strip()
         self._local_pdf_path = str(local_pdf_path or "")
@@ -1302,7 +1304,10 @@ class QtUpgradeDrawingDialog(QDialog):
         if drawing_bundle.is_single_letter_process_code(self._target_code):
             self.name_edit.setReadOnly(True)
             self.name_edit.setPlaceholderText("单字母工艺文档不带名称")
+        elif self._target_name:
+            self.name_edit.setReadOnly(True)
         else:
+            self.name_edit.setPlaceholderText("数字图号缺少名称，请补全以便写入规范文件名")
             self.name_edit.textChanged.connect(self._refresh_target_summary)
         info_grid.addWidget(self.name_edit, 1, 1)
 
@@ -1332,11 +1337,11 @@ class QtUpgradeDrawingDialog(QDialog):
 
         left_layout.addLayout(info_grid)
 
-        self.mismatch_badge = QLabel("", left_widget)
-        self.mismatch_badge.setObjectName("BadgeWarn")
-        self.mismatch_badge.setWordWrap(True)
-        self.mismatch_badge.setVisible(False)
-        left_layout.addWidget(self.mismatch_badge)
+        self.info_badge = QLabel("", left_widget)
+        self.info_badge.setObjectName("BadgeInfo")
+        self.info_badge.setWordWrap(True)
+        left_layout.addWidget(self.info_badge)
+        self.mismatch_badge = self.info_badge
 
         cfg_frame = QFrame(left_widget)
         cfg_frame.setObjectName("CardPanel")
@@ -1420,11 +1425,23 @@ class QtUpgradeDrawingDialog(QDialog):
             return ""
         return self.name_edit.text().strip()
 
-    def _refresh_target_summary(self) -> None:
-        name = self._current_name()
-        expected = drawing_bundle.expected_drawing_filename(
-            self._target_code, name
+    def _expected_target_filename(self) -> str:
+        if self._fixed_target_filename:
+            return self._fixed_target_filename
+        return drawing_bundle.expected_drawing_filename(
+            self._target_code, self._current_name()
         )
+
+    def _set_badge_style(self, object_name: str) -> None:
+        if self.info_badge.objectName() != object_name:
+            self.info_badge.setObjectName(object_name)
+            style = self.info_badge.style()
+            style.unpolish(self.info_badge)
+            style.polish(self.info_badge)
+            self.info_badge.update()
+
+    def _refresh_target_summary(self) -> None:
+        expected = self._expected_target_filename()
         self.expected_filename_edit.setText(expected)
         self.local_file_edit.setText(self._local_pdf_path)
 
@@ -1432,21 +1449,25 @@ class QtUpgradeDrawingDialog(QDialog):
         parsed_code, _parsed_name, _errs = drawing_bundle.parse_drawing_filename(
             base_name
         )
-        if parsed_code and parsed_code != self._target_code:
-            self.mismatch_badge.setText(
-                "注意：所选本地文件名识别为 %s，与目标图号 %s 不一致！"
-                "确认后将按 %s 覆盖升版，请对照右侧预览图仔细核对。"
-                % (parsed_code, self._target_code, expected)
+        if (
+            parsed_code
+            and drawing_bundle.is_valid_code(parsed_code)
+            and parsed_code != self._target_code
+        ):
+            self._set_badge_style("BadgeWarn")
+            self.info_badge.setText(
+                "提示：本地文件名中带有图号 %s，请对照右侧预览图确认未选错文件；"
+                "确认后仍将按「%s」升版。"
+                % (parsed_code, expected)
             )
-            self.mismatch_badge.setVisible(True)
-        elif not parsed_code:
-            self.mismatch_badge.setText(
-                "提示：本地文件名“%s”未按图号命名；确认后将自动按 %s 写入 CAXA 升版。"
-                % (base_name, expected)
-            )
-            self.mismatch_badge.setVisible(True)
         else:
-            self.mismatch_badge.setVisible(False)
+            self._set_badge_style("BadgeInfo")
+            self.info_badge.setText(
+                "免重命名直传：本地文件不会被改名，确认后将直接按「%s」写入 CAXA 升版，"
+                "请对照右侧预览图确认图纸内容无误。"
+                % expected
+            )
+        self.info_badge.setVisible(True)
 
     def _rechoose_file(self) -> None:
         chosen, _ = QFileDialog.getOpenFileName(
@@ -1539,9 +1560,7 @@ class QtUpgradeDrawingDialog(QDialog):
     def build_upgrade_item(self) -> dict[str, Any]:
         """Build a validated manifest item representing this single-drawing upgrade."""
         name = self._current_name()
-        expected = drawing_bundle.expected_drawing_filename(
-            self._target_code, name
-        )
+        expected = self._expected_target_filename()
         digest, size = drawing_bundle.compute_fingerprint(self._local_pdf_path)
         item: dict[str, Any] = {
             "source": os.path.basename(self._local_pdf_path),
