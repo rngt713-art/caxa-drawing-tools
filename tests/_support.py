@@ -101,6 +101,7 @@ class FakeBridge:
         self.calls = []
         self.workflows = []
         self.auto_confirm_calls = []
+        self.auto_confirm_details = []
         self.login_count = 0
         self.plm_registration_calls = 0
         self.stopped = 0
@@ -129,8 +130,24 @@ class FakeBridge:
     def stop(self):
         self.stopped += 1
 
-    def set_auto_confirm(self, enabled, mode="", request_id="", target_name=""):
+    def set_auto_confirm(
+        self,
+        enabled,
+        mode="",
+        request_id="",
+        target_name="",
+        allow_duplicate_append=True,
+    ):
         self.auto_confirm_calls.append((enabled, mode, request_id, target_name))
+        self.auto_confirm_details.append(
+            {
+                "enabled": enabled,
+                "mode": mode,
+                "request_id": request_id,
+                "target_name": target_name,
+                "allow_duplicate_append": bool(allow_duplicate_append),
+            }
+        )
         return {"ok": True, "enabled": enabled}
 
     def start_workflow(self, drawing_ids, ip, port, user_id, **kwargs):

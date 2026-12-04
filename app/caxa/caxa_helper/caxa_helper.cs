@@ -4102,6 +4102,7 @@ class CaxaHelper
             try { diag["allow_capp"] = part.AllowNewCAPPDrawing(); } catch { diag["allow_capp"] = "err"; }
             try { diag["has_children"] = (part.Children(null) ?? new IEAPPart2PartEntity[0]).Length; } catch { }
             try { diag["drawing_count"] = (part.GetAllMaterDrawing() ?? new CompositeEntity[0]).Length; } catch { }
+            bool skipLowImport = false;
             if (drawingType != (int)DrawingType.DrawingCAPP)
             {
                 try
@@ -4116,36 +4117,52 @@ class CaxaHelper
                 }
                 if (dr == null)
                 {
-                    try
+                    if (existingDuplicate != null)
                     {
-                        IEAPDrawingEntity nd = null;
-                        IEAPPart2PartEntity link = null;
-                        part.AttachFileAsChild((DrawingType)drawingType, filePath, false, false, out nd, out link);
-                        dr = nd;
-                        diag["attach_as_child"] = dr != null ? "ok" : "null";
-                        if (dr != null) { attachMethod = "attach_as_child"; _uploadCurrentObjectId = dr.ObjectID; }
+                        // Duplicate upgrade path must never fall back to low-level
+                        // InputFileToPart or AttachFile(Document), which can
+                        // import a second document or append multiple times.
+                        diag["skip_low_on_existing_duplicate"] = true;
+                        skipLowImport = true;
                     }
-                    catch (Exception ex)
+                    else
                     {
-                        diag["attach_as_child_err"] = ex.Message;
-                    }
-                }
-                if (dr == null && drawingType != (int)DrawingType.Document)
-                {
-                    try
-                    {
-                        dr = part.AttachFile(DrawingType.Document, filePath, false, true);
-                        diag["attach_doc"] = dr != null ? "ok" : "null";
-                        if (dr != null) { attachMethod = "attach_doc"; _uploadCurrentObjectId = dr.ObjectID; }
-                    }
-                    catch (Exception ex)
-                    {
-                        diag["attach_doc_err"] = ex.Message;
+                        // AttachFile can write the drawing and still return null.
+                        // Read back the part's drawings before deciding whether a
+                        // single low-level InputFileToPart fallback is safe.
+                        try
+                        {
+                            try { part.Refresh(); }
+                            catch { try { part.Retrieve(); } catch { } }
+                            foreach (var comp in part.GetAllMaterDrawing() ?? new CompositeEntity[0])
+                            {
+                                IEAPDrawingEntity de = comp.Entity as IEAPDrawingEntity;
+                                if (de == null) continue;
+                                bool nameHit = !string.IsNullOrEmpty(name) &&
+                                    string.Equals(de.Name, name, StringComparison.OrdinalIgnoreCase);
+                                bool drawNoHit = !string.IsNullOrEmpty(drawNo) &&
+                                    string.Equals(de.DrawNo, drawNo, StringComparison.OrdinalIgnoreCase);
+                                if (nameHit || drawNoHit)
+                                {
+                                    dr = de;
+                                    attachMethod = "attach_readback";
+                                    _uploadCurrentObjectId = de.ObjectID;
+                                    diag["attach_readback"] = "found";
+                                    break;
+                                }
+                            }
+                            if (dr == null) diag["attach_readback"] = "missing";
+                        }
+                        catch (Exception ex)
+                        {
+                            diag["attach_readback_err"] = ex.Message;
+                            skipLowImport = true;
+                        }
                     }
                 }
             }
             CAXA.A5.EAP.CommonLibrary.Session.ObjectStore.ICaxObjectBase lowMaster = null;
-            if (dr == null)
+            if (dr == null && !skipLowImport)
             {
                 try
                 {
@@ -6698,6 +6715,8 @@ class CaxaHelper
     [System.Runtime.InteropServices.DllImport("user32.dll")]
     static extern bool IsWindowVisible(IntPtr hWnd);
     [System.Runtime.InteropServices.DllImport("user32.dll")]
+    static extern bool IsWindowEnabled(IntPtr hWnd);
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
     static extern IntPtr GetForegroundWindow();
     [System.Runtime.InteropServices.DllImport("user32.dll")]
     static extern int GetDlgCtrlID(IntPtr hWnd);
@@ -6709,6 +6728,7 @@ class CaxaHelper
     static string _autoMode = "";
     static string _autoRequestId = "";
     static string _autoTargetName = "";
+    static bool _autoAllowDuplicateAppend = false;
     static DateTime _autoDeadline = DateTime.MinValue;
 
     static string GetAutoTargetName()
@@ -6736,6 +6756,7 @@ class CaxaHelper
                 _autoMode = "";
                 _autoRequestId = "";
                 _autoTargetName = "";
+                _autoAllowDuplicateAppend = false;
                 _autoDeadline = DateTime.MinValue;
             }
             ConfirmLog("auto-confirm disabled");
@@ -6752,16 +6773,22 @@ class CaxaHelper
         string targetName = a.ContainsKey("target_name")
             ? Convert.ToString(a["target_name"]).Trim()
             : "";
+        bool allowDuplicateAppend =
+            !a.ContainsKey("allow_duplicate_append")
+            || a["allow_duplicate_append"] == null
+            || Convert.ToBoolean(a["allow_duplicate_append"]);
         lock (_autoLock)
         {
             _autoMode = mode;
             _autoRequestId = reqId;
             _autoTargetName = targetName;
+            _autoAllowDuplicateAppend = allowDuplicateAppend;
             _autoDeadline = DateTime.Now.AddSeconds(120);
             _autoEnabled = true;
         }
         ConfirmLog("auto-confirm enable request=" + reqId
                    + " target=" + targetName
+                   + " allow_dup=" + allowDuplicateAppend
                    + " pid=" + CurrentProcessId());
         return Ok(new Dictionary<string, object>
         {
@@ -6769,6 +6796,7 @@ class CaxaHelper
             { "mode", mode },
             { "request_id", reqId },
             { "target_name", targetName },
+            { "allow_duplicate_append", allowDuplicateAppend },
             { "process_id", CurrentProcessId() },
             { "dialog_fingerprint_scoped", true }
         });
@@ -6786,6 +6814,15 @@ class CaxaHelper
             if (_autoMode != "append_iteration") return false;
         }
         return pid != 0 && pid == CurrentProcessId();
+    }
+
+    static bool IsDuplicateAppendAllowed(uint pid)
+    {
+        if (!IsAutoTargetAllowed(pid)) return false;
+        lock (_autoLock)
+        {
+            return _autoAllowDuplicateAppend;
+        }
     }
 
     static string SafeWindowTitle(IntPtr hWnd)
@@ -6838,34 +6875,88 @@ class CaxaHelper
         return found;
     }
 
+    static bool MatchesAutoTargetName(string joined, string targetName)
+    {
+        string target = (targetName ?? "").Trim();
+        if (target.Length == 0) return true;
+        if (string.IsNullOrEmpty(joined)) return false;
+        if (joined.IndexOf(target, StringComparison.OrdinalIgnoreCase) >= 0)
+            return true;
+        if (target.EndsWith(".pdf", StringComparison.OrdinalIgnoreCase))
+        {
+            string stem = target.Substring(0, target.Length - 4).Trim();
+            if (stem.Length > 0 &&
+                joined.IndexOf(stem, StringComparison.OrdinalIgnoreCase) >= 0)
+                return true;
+        }
+        return false;
+    }
+
     // 按子控件文本找“对象已经存在提示框”；多处命中或进程不符时一律不点。
-    static IntPtr FindDupDialog(out string childTexts, out uint ownerPid)
+    static IntPtr FindDupDialog(
+        out string childTexts,
+        out uint ownerPid,
+        out string skipReason)
     {
         IntPtr found = IntPtr.Zero;
         string texts = "";
         uint pid = 0;
         int matches = 0;
+        var skips = new List<string>();
         string targetName = GetAutoTargetName();
+        uint selfPid = CurrentProcessId();
         EnumWindows(delegate(IntPtr h, IntPtr l)
         {
             if (SafeWindowTitle(h).Trim() != "对象已经存在提示框") return true;
+            uint hpid = 0;
+            GetWindowThreadProcessId(h, out hpid);
+            bool visible = false;
+            bool enabled = false;
+            try { visible = IsWindowVisible(h); } catch { }
+            try { enabled = IsWindowEnabled(h); } catch { }
             var parts = new List<string>();
             EnumChildWindows(h, delegate(IntPtr c, IntPtr l2)
             {
-                string s = SafeWindowText(c, 200);
+                string s = SafeWindowText(c, 1000);
                 if (s.Length > 0) parts.Add(s.Trim());
                 return true;
             }, IntPtr.Zero);
             string joined = string.Join(" | ", parts.ToArray());
+            if (!visible || !enabled)
+            {
+                skips.Add("not_ready(hwnd=" + h + ",vis=" + visible
+                          + ",en=" + enabled + ",pid=" + hpid + ")");
+                return true;
+            }
             if (!joined.Contains("在数据库中已经存在") ||
                 !joined.Contains("追加新的版次"))
+            {
+                skips.Add("body_mismatch(hwnd=" + h + ",pid=" + hpid
+                          + ",text=" + joined + ")");
                 return true;
-            if (!string.IsNullOrWhiteSpace(targetName) &&
-                !joined.Contains(targetName))
+            }
+            if (!MatchesAutoTargetName(joined, targetName))
+            {
+                skips.Add("target_mismatch(hwnd=" + h + ",target=" + targetName
+                          + ",text=" + joined + ")");
                 return true;
-            uint hpid;
-            GetWindowThreadProcessId(h, out hpid);
-            if (!IsAutoTargetAllowed(hpid)) return true;
+            }
+            if (!IsDuplicateAppendAllowed(hpid))
+            {
+                bool allowDup;
+                bool enabledFlag;
+                lock (_autoLock)
+                {
+                    allowDup = _autoAllowDuplicateAppend;
+                    enabledFlag = _autoEnabled;
+                }
+                skips.Add("scope_denied(hwnd=" + h + ",pid=" + hpid
+                          + ",self=" + selfPid
+                          + ",upload=" + _uploadInProgress
+                          + ",auto=" + enabledFlag
+                          + ",allow_dup=" + allowDup + ")");
+                return true;
+            }
             matches++;
             if (matches == 1)
             {
@@ -6877,12 +6968,17 @@ class CaxaHelper
         }, IntPtr.Zero);
         if (matches != 1)
         {
+            if (matches > 1)
+            {
+                skips.Add("multiple_matches(" + matches + ")");
+                texts = "";
+            }
             found = IntPtr.Zero;
-            if (matches > 1) texts = "";
             pid = 0;
         }
         childTexts = texts;
         ownerPid = pid;
+        skipReason = skips.Count > 0 ? string.Join("; ", skips.ToArray()) : "";
         return found;
     }
 
@@ -6941,7 +7037,11 @@ class CaxaHelper
             ConfirmLog("auto-confirmer thread started（默认空闲，等待 set_auto_confirm）");
             IntPtr lastDel = IntPtr.Zero;
             IntPtr lastDup = IntPtr.Zero;
-            bool dupCheckboxHandled = false;
+            IntPtr dupOkClickedHwnd = IntPtr.Zero;
+            int dupOkClickedSeq = -1;
+            int dupClickFailCount = 0;
+            DateTime dupNextRetryAt = DateTime.MinValue;
+            string lastDupSkip = "";
             IntPtr lastImport = IntPtr.Zero;
             IntPtr lastSameUserLogin = IntPtr.Zero;
             int lastUploadSequence = -1;
@@ -6988,34 +7088,60 @@ class CaxaHelper
                     }
                     if (sameUser == IntPtr.Zero) lastSameUserLogin = IntPtr.Zero;
 
-                    // 1) 重复对象对话框：只在本次请求窗口内、且属于已锁定进程时处理
+                    // 1) 重复对象对话框：只在本次请求窗口内、且属于已锁定进程时处理，
+                    // 每次上传对同一重复框最多只触发一次“确定”，防止后台轮询连点刷出多版次。
                     int uploadSequence = _uploadSequence;
                     if (uploadSequence != lastUploadSequence)
                     {
                         lastUploadSequence = uploadSequence;
                         lastDup = IntPtr.Zero;
+                        dupOkClickedHwnd = IntPtr.Zero;
+                        dupOkClickedSeq = -1;
+                        dupClickFailCount = 0;
+                        dupNextRetryAt = DateTime.MinValue;
+                        lastDupSkip = "";
                     }
                     string dupTexts;
                     uint dupPid;
-                    IntPtr dup = FindDupDialog(out dupTexts, out dupPid);
+                    string dupSkip;
+                    IntPtr dup = FindDupDialog(out dupTexts, out dupPid, out dupSkip);
                     if (beat)
                     {
                         ConfirmLog("heartbeat ticks=" + ticks + " auto=" + _autoEnabled
                                    + " dup=" + dup
-                                   + (dup != IntPtr.Zero ? " pid=" + dupPid + " 控件=" + dupTexts : ""));
+                                   + (dup != IntPtr.Zero ? " pid=" + dupPid + " 控件=" + dupTexts : "")
+                                   + (!string.IsNullOrEmpty(dupSkip) ? " skip=" + dupSkip : ""));
+                    }
+                    if (dup == IntPtr.Zero && !string.IsNullOrEmpty(dupSkip) && dupSkip != lastDupSkip)
+                    {
+                        lastDupSkip = dupSkip;
+                        ConfirmLog("跳过重复对象对话框 " + dupSkip);
                     }
                     if (dup != IntPtr.Zero)
                     {
+                        lastDupSkip = "";
+                        if (dupOkClickedSeq == uploadSequence || dup == dupOkClickedHwnd)
+                        {
+                            if (beat)
+                            {
+                                ConfirmLog("重复对象对话框已点击过确定，等待关闭 hwnd=" + dup
+                                           + " seq=" + uploadSequence);
+                            }
+                            System.Threading.Thread.Sleep(250);
+                            continue;
+                        }
                         if (dup != lastDup)
                         {
                             lastDup = dup;
-                            dupCheckboxHandled = false;
+                            dupClickFailCount = 0;
+                            dupNextRetryAt = DateTime.MinValue;
                             ConfirmLog("激活重复对象对话框 hwnd=" + dup
                                        + " " + ActivateAutoDialog(dup));
                             ConfirmLog("发现重复对象对话框 hwnd=" + dup + " pid=" + dupPid
                                        + " 标题=" + SafeWindowTitle(dup) + " 控件=" + dupTexts);
                         }
-                        // 每次点击“确定”前都回读选项。同一窗口句柄也可能仍未选中。
+                        // 每次点击“确定”前都回读选项；单文件上传不勾选“应用到所有”，
+                        // 避免在同会话后续上传中静默跳过弹窗判定。
                         bool selected = SelectOptionAndVerify(dup, "追加新的版次");
                         ConfirmLog("“在现有版本上追加新的版次”选中=" + selected);
                         if (!selected)
@@ -7023,17 +7149,35 @@ class CaxaHelper
                             System.Threading.Thread.Sleep(300);
                             continue;
                         }
-                        if (!dupCheckboxHandled)
+                        if (DateTime.Now < dupNextRetryAt)
                         {
-                            System.Threading.Thread.Sleep(120);
-                            bool all = SetCheckBoxChecked(dup, "应用到所有");
-                            ConfirmLog("“应用到所有”点击=" + all);
-                            dupCheckboxHandled = true;
+                            System.Threading.Thread.Sleep(250);
+                            continue;
                         }
-                        if (uploadSequence == _uploadSequence && IsAutoTargetAllowed(dupPid))
+                        if (uploadSequence == _uploadSequence && IsDuplicateAppendAllowed(dupPid))
                         {
                             bool okBtn = ClickButton(dup, "确定");
-                            ConfirmLog("重复对象对话框“确定”点击=" + okBtn + " hwnd=" + dup);
+                            ConfirmLog("重复对象对话框“确定”点击=" + okBtn
+                                       + " hwnd=" + dup + " seq=" + uploadSequence);
+                            if (okBtn)
+                            {
+                                dupOkClickedHwnd = dup;
+                                dupOkClickedSeq = uploadSequence;
+                            }
+                            else
+                            {
+                                dupClickFailCount++;
+                                if (dupClickFailCount >= 3)
+                                {
+                                    dupOkClickedHwnd = dup;
+                                    dupOkClickedSeq = uploadSequence;
+                                    ConfirmLog("重复对象对话框“确定”连续点击失败 3 次，停止重试 hwnd=" + dup);
+                                }
+                                else
+                                {
+                                    dupNextRetryAt = DateTime.Now.AddMilliseconds(1500);
+                                }
+                            }
                         }
                     }
                     else
