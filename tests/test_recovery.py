@@ -28,6 +28,53 @@ class JournalSemanticsTests(unittest.TestCase):
         pending = self.journal.pending_operations(task["task_id"])
         self.assertEqual(len(pending), 1)
 
+    def test_dead_lock_converts_orphan_running_to_explicit_pending(self):
+        task = self.journal.create_task(digest="d")
+        self.journal.record_operation(
+            task["task_id"],
+            "upload",
+            "01.01",
+            status=journal.OP_RUNNING,
+            phase="upload",
+            item_code="01.01",
+        )
+        lock_file = self.journal.lock_path(task["task_id"])
+        with open(lock_file, "w", encoding="utf-8") as handle:
+            handle.write("999999999")
+
+        changed = self.journal.reconcile_orphan_running_operations()
+
+        self.assertEqual(changed, 1)
+        operation = self.journal.get_operation(
+            task["task_id"], "upload", "01.01"
+        )
+        self.assertEqual(operation["status"], journal.OP_PENDING)
+        self.assertEqual(operation["phase"], "upload")
+        self.assertIn("进程异常终止", operation["error"])
+        restored = self.journal.get_task(task["task_id"])
+        self.assertEqual(restored["status"], journal.TASK_PENDING)
+        self.assertEqual(restored["stage"], "aborted")
+        self.assertFalse(os.path.exists(lock_file))
+
+    def test_live_task_lock_keeps_running_operation_active(self):
+        task = self.journal.create_task(digest="d")
+        self.journal.record_operation(
+            task["task_id"],
+            "upload",
+            "01.01",
+            status=journal.OP_RUNNING,
+            phase="upload",
+            item_code="01.01",
+        )
+        with self.journal.run_lock(task["task_id"]):
+            with journal.TaskJournal(self.journal_file) as second:
+                operation = second.get_operation(
+                    task["task_id"], "upload", "01.01"
+                )
+                restored = second.get_task(task["task_id"])
+        self.assertEqual(operation["status"], journal.OP_RUNNING)
+        self.assertEqual(restored["status"], journal.TASK_RUNNING)
+
     def test_run_lock_is_exclusive(self):
         task = self.journal.create_task(digest="d")
         with self.journal.run_lock(task["task_id"]):

@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-import ctypes
 import sys
 import tempfile
+import ctypes
 from pathlib import Path
 
-from PySide6.QtCore import QPointF, QRectF, Qt
+from PySide6.QtCore import QEvent, QObject, QPointF, QRectF, Qt, QTimer
 from PySide6.QtGui import (
     QColor,
     QFont,
@@ -18,7 +18,7 @@ from PySide6.QtGui import (
     QPen,
     QPixmap,
 )
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QWidget
 
 from qt_ui import DARK_PALETTE, LIGHT_PALETTE, resource_path, set_active_palette
 
@@ -565,8 +565,14 @@ QScrollBar::add-page, QScrollBar::sub-page {{
 """
 
 
+def _colorref(color: str) -> int:
+    """Convert #RRGGBB to Windows COLORREF (0x00BBGGRR)."""
+    value = QColor(color)
+    return int(value.red()) | (int(value.green()) << 8) | (int(value.blue()) << 16)
+
+
 def apply_window_titlebar_theme(window, dark: bool) -> bool:
-    """Apply immersive dark mode to Windows 10/11 native title bar when available."""
+    """Apply dark native title-bar colors on Windows 10/11."""
     if sys.platform != "win32" or window is None:
         return False
     try:
@@ -574,8 +580,29 @@ def apply_window_titlebar_theme(window, dark: bool) -> bool:
         if hwnd <= 0:
             return False
         dwmapi = ctypes.windll.dwmapi
-        value = ctypes.c_int(1 if dark else 0)
+        dark_value = ctypes.c_int(1 if dark else 0)
+        applied = False
         for attr in (20, 19):  # DWMWA_USE_IMMERSIVE_DARK_MODE (Win11/Win10)
+            res = dwmapi.DwmSetWindowAttribute(
+                ctypes.c_void_p(hwnd),
+                ctypes.c_uint(attr),
+                ctypes.byref(dark_value),
+                ctypes.sizeof(dark_value),
+            )
+            if res == 0:
+                applied = True
+
+        # Windows 11 honors explicit caption colors even when the client
+        # application theme or DWM immersive setting leaves a light frame.
+        # Older Windows versions reject these attributes, which is harmless.
+        default_color = 0xFFFFFFFF
+        colors = (
+            (35, _colorref(DARK_PALETTE["workspace_bg"]) if dark else default_color),  # caption
+            (36, _colorref(DARK_PALETTE["text_primary"]) if dark else default_color),   # text
+            (34, _colorref(DARK_PALETTE["border"]) if dark else default_color),         # border
+        )
+        for attr, color in colors:
+            value = ctypes.c_int(color)
             res = dwmapi.DwmSetWindowAttribute(
                 ctypes.c_void_p(hwnd),
                 ctypes.c_uint(attr),
@@ -583,10 +610,74 @@ def apply_window_titlebar_theme(window, dark: bool) -> bool:
                 ctypes.sizeof(value),
             )
             if res == 0:
-                return True
+                applied = True
+
+        # Force a non-client frame repaint after changing caption attributes.
+        try:
+            SWP_NOSIZE = 0x0001
+            SWP_NOMOVE = 0x0002
+            SWP_NOZORDER = 0x0004
+            SWP_FRAMECHANGED = 0x0020
+            ctypes.windll.user32.SetWindowPos(
+                ctypes.c_void_p(hwnd),
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER | SWP_FRAMECHANGED,
+            )
+        except Exception:
+            pass
+        return applied
     except Exception:
         return False
-    return False
+
+
+class _NativeTitleBarFilter(QObject):
+    """Apply the active theme to native title bars of future top-level windows."""
+
+    def __init__(self, app: QApplication):
+        super().__init__(app)
+        self._dark = False
+
+    def set_dark(self, dark: bool) -> None:
+        self._dark = bool(dark)
+        app = QApplication.instance()
+        if app is None:
+            return
+        for widget in app.topLevelWidgets():
+            if widget.isWindow():
+                apply_window_titlebar_theme(widget, self._dark)
+
+    def eventFilter(self, watched, event):  # noqa: N802
+        if (
+            event.type() == QEvent.Type.Show
+            and isinstance(watched, QWidget)
+            and watched.isWindow()
+        ):
+            apply_window_titlebar_theme(watched, self._dark)
+            QTimer.singleShot(
+                0,
+                lambda window=watched, dark=self._dark: apply_window_titlebar_theme(
+                    window, dark
+                ),
+            )
+        return False
+
+
+_native_titlebar_filter: _NativeTitleBarFilter | None = None
+
+
+def apply_native_titlebar_theme(app: QApplication, dark: bool) -> None:
+    """Keep the DWM title-bar mode synchronized with the Qt theme."""
+    global _native_titlebar_filter
+    if sys.platform != "win32":
+        return
+    if _native_titlebar_filter is None:
+        _native_titlebar_filter = _NativeTitleBarFilter(app)
+        app.installEventFilter(_native_titlebar_filter)
+    _native_titlebar_filter.set_dark(dark)
 
 
 def apply_qt_theme(
@@ -604,6 +695,7 @@ def apply_qt_theme(
     app.setPalette(_build_qpalette(palette))
     assets = _ensure_checkbox_assets(resolved)
     app.setStyleSheet(build_stylesheet(assets, palette))
+    apply_native_titlebar_theme(app, resolved == "dark")
     if window is not None:
         apply_window_titlebar_theme(window, resolved == "dark")
     return resolved

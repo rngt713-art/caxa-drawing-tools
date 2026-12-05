@@ -90,6 +90,11 @@ app/
   - `operations`：按 `upload`、`relation`、`workflow` 分阶段记录 `status`、远端 `object_id`、`class_id`、`class_name`、`iterator_no`、`link_type`、`detail` JSON（含源文件 SHA-256、流程覆盖 `drawing_ids` 等）；
   - `device_state`：按主机 `MachineGuid + 计算机名` 哈希保存本机 `PlmComApi.dll` 注册标记。
 - **任务级独占锁**：`run_lock` 通过 PID 文件锁保护“查建任务 + 远端写操作”，并集成 Win32 `_pid_alive()` 存活性检测与 0 字节陈旧异常锁清理，避免多开并发写同时防止死锁卡死。
+- **异常退出残留状态收敛**：`TaskJournal` 初始化时调用
+  `reconcile_orphan_running_operations()`。任务锁 PID 仍存活时保持
+  `OP_RUNNING`；死锁、陈旧锁或超过保护期且锁已消失的 `OP_RUNNING` 会保留
+  原阶段和 `detail`，转换为 `OP_PENDING`，同时把任务标为 `TASK_PENDING /
+  aborted`。该转换只表示远端结果不明，不触发任何 CAXA 重放。
 
 ### 4.2 状态流转与后台自动核实
 
