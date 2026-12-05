@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import ctypes
 import importlib.util
 import os
+import sys
 import tempfile
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import _support  # noqa: F401
@@ -17,6 +20,7 @@ import drawing_bundle
 import upload_core
 from caxa.bridge import CaxaError
 from qt_ui import DARK_PALETTE, LIGHT_PALETTE, PALETTE, current_theme_name
+from qt_ui import theme as theme_module
 
 HAS_PYSIDE6 = importlib.util.find_spec("PySide6") is not None
 HAS_PYPDFIUM2 = importlib.util.find_spec("pypdfium2") is not None
@@ -29,7 +33,12 @@ if HAS_PYSIDE6:
     import qt_main
     from qt_ui.query_dialogs import QtExportDrawingsDialog, QtUpgradeDrawingDialog
     from qt_ui.query_page import QtQueryPage
-    from qt_ui.theme import _ensure_checkbox_assets, apply_qt_theme
+    from qt_ui.theme import (
+        _colorref,
+        _ensure_checkbox_assets,
+        apply_qt_theme,
+        apply_window_titlebar_theme,
+    )
     from qt_ui.upload_page import QtUploadPage
 
 
@@ -353,6 +362,49 @@ class QtThemeAndLinkageTests(unittest.TestCase):
 
     def tearDown(self) -> None:
         apply_qt_theme(self.app, "light")
+
+    def test_windows_titlebar_sets_dark_and_restores_light_colors(self) -> None:
+        class FakeDwm:
+            def __init__(self) -> None:
+                self.calls = []
+
+            def DwmSetWindowAttribute(self, _hwnd, attr, _value, _size):
+                self.calls.append(attr.value)
+                return 0
+
+        class FakeUser32:
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def SetWindowPos(self, *_args):
+                self.calls += 1
+                return 1
+
+        class FakeWindow:
+            @staticmethod
+            def winId():
+                return 12345
+
+        fake_dwm = FakeDwm()
+        fake_user32 = FakeUser32()
+        fake_windll = SimpleNamespace(dwmapi=fake_dwm, user32=fake_user32)
+        with patch.object(sys, "platform", "win32"), patch.object(
+            theme_module.ctypes, "windll", fake_windll
+        ):
+            self.assertTrue(apply_window_titlebar_theme(FakeWindow(), True))
+            self.assertEqual(fake_dwm.calls, [20, 19, 35, 36, 34])
+            self.assertEqual(
+                _colorref(DARK_PALETTE["workspace_bg"]), 0x1D1611
+            )
+            self.assertEqual(
+                _colorref(DARK_PALETTE["text_primary"]), 0xF0E8E2
+            )
+
+            fake_dwm.calls.clear()
+            self.assertTrue(apply_window_titlebar_theme(FakeWindow(), False))
+            self.assertEqual(fake_dwm.calls, [20, 19, 35, 36, 34])
+
+        self.assertEqual(fake_user32.calls, 2)
 
     def test_dark_theme_hot_switch_and_assets(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

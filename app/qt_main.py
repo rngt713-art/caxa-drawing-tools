@@ -30,6 +30,7 @@ import update_checker  # noqa: E402
 from qt_ui.query_page import QtQueryPage  # noqa: E402
 from qt_ui.theme import (  # noqa: E402
     THEME_MODES,
+    apply_window_titlebar_theme,
     apply_qt_theme,
     load_app_icon,
     normalize_theme_mode,
@@ -106,10 +107,13 @@ class MainWindow(QMainWindow):
         self.tabs.setCornerWidget(corner, Qt.Corner.TopRightCorner)
         self._diag_exporting = False
         self._closed = False
+        self._resolved_theme = "light"
 
         app = QApplication.instance()
         if app is not None:
-            apply_qt_theme(app, self._theme_mode, window=self)
+            self._resolved_theme = apply_qt_theme(
+                app, self._theme_mode, window=self
+            )
 
     def _update_theme_button_ui(self) -> None:
         self.theme_button.setText("主题：%s" % theme_mode_label(self._theme_mode))
@@ -131,6 +135,7 @@ class MainWindow(QMainWindow):
         resolved = "light"
         if app is not None:
             resolved = apply_qt_theme(app, norm, window=self)
+        self._resolved_theme = resolved
         self.upload_page.apply_theme()
         self.query_page.apply_theme()
         return resolved
@@ -222,6 +227,16 @@ class MainWindow(QMainWindow):
     def _on_tab_changed(self, index: int) -> None:
         if self.tabs.widget(index) is self.query_page:
             self.query_page.on_tab_selected()
+
+    def showEvent(self, event) -> None:  # noqa: N802
+        super().showEvent(event)
+        apply_window_titlebar_theme(self, self._resolved_theme == "dark")
+        QTimer.singleShot(
+            0,
+            lambda: apply_window_titlebar_theme(
+                self, self._resolved_theme == "dark"
+            ),
+        )
 
     def _locate_code_in_query(self, code: str) -> None:
         self.tabs.setCurrentWidget(self.query_page)

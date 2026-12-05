@@ -136,6 +136,7 @@ def current_device_id() -> str:
 
 
 _STALE_EMPTY_LOCK_SECONDS = 5.0
+_ORPHAN_RUNNING_GRACE_SECONDS = 10.0
 
 
 def _pid_alive(pid: int) -> bool:
@@ -227,6 +228,7 @@ class TaskJournal:
             self._conn.executescript(_SCHEMA)
             self._migrate_columns()
             self._conn.commit()
+        self.reconcile_orphan_running_operations()
 
     def _migrate_columns(self):
         """Keep older journal files usable after the schema grew."""
@@ -319,6 +321,85 @@ class TaskJournal:
             if _is_stale_lock(path) and _try_remove_stale_lock(path):
                 removed += 1
         return removed
+
+    def reconcile_orphan_running_operations(
+        self, *, now_epoch: float | None = None
+    ) -> int:
+        """Convert crash-orphaned RUNNING operations to explicit PENDING.
+
+        An active task lock belongs to a live process and is left untouched.
+        A dead lock, or a missing lock after a short grace period, means the
+        operation never got a chance to write its final status.  Its remote
+        effect is unknown, so the safe durable state is ``OP_PENDING``.
+        """
+        now_value = time.time() if now_epoch is None else float(now_epoch)
+        reconciled = 0
+        with self._lock:
+            task_rows = self._conn.execute(
+                "SELECT DISTINCT task_id FROM operations WHERE status=?",
+                (OP_RUNNING,),
+            ).fetchall()
+            for task_row in task_rows:
+                task_id = str(task_row["task_id"])
+                lock_path = self.lock_path(task_id)
+                lock_exists = os.path.exists(lock_path)
+                if lock_exists:
+                    if not _is_stale_lock(lock_path):
+                        continue
+                    _try_remove_stale_lock(lock_path)
+
+                running_rows = self._conn.execute(
+                    "SELECT * FROM operations WHERE task_id=? AND status=?",
+                    (task_id, OP_RUNNING),
+                ).fetchall()
+                if not running_rows:
+                    continue
+                if not lock_exists:
+                    newest = 0.0
+                    for row in running_rows:
+                        try:
+                            newest = max(
+                                newest,
+                                datetime.datetime.fromisoformat(
+                                    str(row["updated_at"] or "")
+                                ).timestamp(),
+                            )
+                        except (TypeError, ValueError):
+                            newest = 0.0
+                    if newest and now_value - newest < _ORPHAN_RUNNING_GRACE_SECONDS:
+                        continue
+
+                timestamp = datetime.datetime.fromtimestamp(now_value).isoformat(
+                    timespec="seconds"
+                )
+                message = (
+                    "进程异常终止，未写入最终状态；"
+                    "不能确认 CAXA 是否已完成本次写入，请核实。"
+                )
+                for row in running_rows:
+                    error = str(row["error"] or "").strip()
+                    combined = error or message
+                    self._conn.execute(
+                        "UPDATE operations SET status=?, error=?, updated_at=?"
+                        " WHERE task_id=? AND kind=? AND key=?",
+                        (
+                            OP_PENDING,
+                            combined,
+                            timestamp,
+                            task_id,
+                            row["kind"],
+                            row["key"],
+                        ),
+                    )
+                    reconciled += 1
+                self._conn.execute(
+                    "UPDATE tasks SET status=?, stage=?, note=?, updated_at=?"
+                    " WHERE task_id=?",
+                    (TASK_PENDING, "aborted", message, timestamp, task_id),
+                )
+            if reconciled:
+                self._conn.commit()
+        return reconciled
 
     # -- tasks -----------------------------------------------------------
     def create_task(self, *, digest: str, server: str = "", port: int = 0,
