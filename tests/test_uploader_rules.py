@@ -1,5 +1,6 @@
 """Upload/link rules: explicit parent, own vs borrow, partial completion, class."""
 
+import json
 import os
 import unittest
 import uuid
@@ -7,6 +8,7 @@ from unittest.mock import patch
 
 import _support
 import drawing_bundle
+import journal
 import staging
 import upload_core
 from caxa.bridge import CaxaError
@@ -2322,6 +2324,147 @@ class MachineAndClassTests(unittest.TestCase):
         enable_call = bridge.auto_confirm_details[0]
         self.assertTrue(enable_call["enabled"])
         self.assertTrue(enable_call["allow_duplicate_append"])
+
+    def test_safe_json_dumps_breaks_cycles_without_marking_shared_refs(self):
+        shared = {"tag": "shared"}
+        cyclic = {"ok": True, "shared_a": shared, "shared_b": shared}
+        cyclic["self"] = cyclic
+        raw = upload_core._safe_json_dumps(cyclic)
+        parsed = json.loads(raw)
+        self.assertTrue(parsed["ok"])
+        self.assertEqual(parsed["shared_a"], {"tag": "shared"})
+        self.assertEqual(parsed["shared_b"], {"tag": "shared"})
+        self.assertEqual(parsed["self"], "<circular-ref>")
+
+    def test_upload_bundle_with_real_diag_trace_succeeds_without_circular_ref(self):
+        for upgrade in (False, True):
+            with self.subTest(upgrade=upgrade), _support.temp_dir("diag_bundle_") as root:
+                item = _support.make_item(root, "01.02-01", "零件")
+                manifest = _support.make_manifest(
+                    [item],
+                    [_support.relation("01.02", "01.02-01", "own", manual_override=True)],
+                )
+                journal_file = os.path.join(root, "journal.sqlite3")
+                staging_root = os.path.join(root, "staging")
+
+                class DiagBridge(_support.FakeBridge):
+                    def __init__(self):
+                        super().__init__()
+                        self.drawing_reads = 0
+                        self.parent_children = []
+                        self.child_parents = []
+                        self.endpoints = []
+
+                    def call(self, cmd, timeout=240.0, idempotent=None):
+                        self.calls.append((cmd.get("cmd"), dict(cmd)))
+                        name = cmd.get("cmd")
+                        if name == "query_parts":
+                            kw = str(cmd.get("keyword") or "").strip().upper()
+                            if kw == "01.02":
+                                return {"ok": True, "items": [{"object_id": 12, "identity": "01.02", "name": "部件"}]}
+                            if kw == "01.02-01":
+                                return {"ok": True, "items": [{"object_id": 99, "identity": "01.02-01", "name": "零件"}]}
+                            return {"ok": True, "items": []}
+                        if name == "part_info":
+                            pid = int(cmd.get("part_id") or 0)
+                            if pid == 99:
+                                return {
+                                    "ok": True,
+                                    "children": [],
+                                    "parents": list(self.child_parents),
+                                    "link_endpoints": list(self.endpoints),
+                                }
+                            return {
+                                "ok": True,
+                                "children": list(self.parent_children),
+                                "link_endpoints": list(self.endpoints),
+                            }
+                        if name == "link_part":
+                            ref = bool(cmd.get("reference"))
+                            self.parent_children.append({"sub_id": 99, "reference": ref})
+                            self.child_parents.append({"parent_id": 12, "reference": ref})
+                            self.endpoints.append(
+                                {
+                                    "reference": ref,
+                                    "roleA": {"object_id": 12},
+                                    "roleB": {"object_id": 99},
+                                }
+                            )
+                            return {"ok": True, "link_id": 777, "link_class_id": 1037}
+                        if name == "part_drawings":
+                            if not upgrade:
+                                return {"ok": True, "drawings": []}
+                            self.drawing_reads += 1
+                            itr = "a.1" if self.drawing_reads == 1 else "a.2"
+                            cnt = 1 if self.drawing_reads == 1 else 2
+                            return {
+                                "ok": True,
+                                "drawings": [
+                                    {
+                                        "object_id": 801,
+                                        "name": "01.02-01 零件.pdf",
+                                        "file_name": "01.02-01 零件.pdf",
+                                        "draw_no": "01.02-01",
+                                        "class_id": 1002,
+                                        "class_name": "Drawing",
+                                        "iterator_no": itr,
+                                        "history_count": cnt,
+                                        "state": "设计",
+                                    }
+                                ],
+                            }
+                        if name == "upload":
+                            return {
+                                "ok": True,
+                                "attached": True,
+                                "new_version": upgrade,
+                                "object_id": 801 if upgrade else 501,
+                                "class_name": "Drawing",
+                                "class_id": 1002,
+                                "iterator_no": "a.2" if upgrade else "a.1",
+                                "method": "append_iteration" if upgrade else "attach",
+                                "diag": {
+                                    "path": "attach_file",
+                                    "append_iteration_requested": upgrade,
+                                    "low_attempt_count": 0,
+                                },
+                            }
+                        return super().call(cmd, timeout=timeout, idempotent=idempotent)
+
+                bridge = DiagBridge()
+                with _support.patch_core(fake_bridge=bridge, fake_uploader_cls=CaxaUploader):
+                    res = upload_core.upload_bundle(
+                        manifest,
+                        _support.ACCOUNT,
+                        on_duplicate="append_iteration",
+                        start_workflow=False,
+                        log=lambda *a: None,
+                        journal_path=journal_file,
+                        staging_root=staging_root,
+                    )
+
+                self.assertTrue(res["ok"], res)
+                self.assertEqual(res.get("relation_failures", 0), 0)
+                self.assertEqual(res.get("relation_pending", 0), 0)
+                # Ensure result itself can be serialized without circular reference errors.
+                json.dumps(res, ensure_ascii=False)
+
+                with journal.TaskJournal(journal_file) as state:
+                    op = state.get_operation(res["task_id"], "upload", "01.02-01")
+                    self.assertIsNotNone(op)
+                    self.assertEqual(op["status"], journal.OP_OK)
+                    detail = json.loads(op["detail"])
+                self.assertTrue(detail["upload_diag"])
+                self.assertTrue(detail["upload_trace"])
+                pre_done = next(
+                    event for event in detail["upload_trace"]
+                    if event.get("stage") == "pre_read_done"
+                )
+                self.assertIn("existing_drawings", pre_done)
+                if upgrade:
+                    self.assertEqual(pre_done["existing_drawings"][0]["object_id"], 801)
+                else:
+                    self.assertEqual(pre_done["existing_drawings"], [])
 
 
 if __name__ == "__main__":

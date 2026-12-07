@@ -472,6 +472,31 @@
 - 定向验证新增：死锁转换、活锁保护、原有孤儿运行态兼容；`test_recovery`
   共 `22` 项通过。
 
+### 2.20 2026-12-07 真实图纸测试：每图循环引用报错与升版框偶发不自动点
+
+- 现场诊断包：`CAXA-诊断包-20261207_170112.zip`，任务 `T20261207165400-54dc41`
+  （9 张图纸与关系最终全部经「核实待定结果」自动回读确认成功，并成功发起流程 `16480`）。
+- **每张图均弹出 `ValueError: Circular reference detected` 并中断任务（已定位根因）**：
+  - `app/caxa/uploader.py` 的 `attach_file()` 把 `r.get("diag")` 的直接引用写入
+    `self.last_upload_trace` 后，又将 `list(self.last_upload_trace)` 写回 `r["diag"]["upload_trace"]`，
+    形成字典自引用环；随后 `app/upload_core.py` 写成功或失败 journal `detail` 时调用
+    `json.dumps(...)` 连续触发 `ValueError: Circular reference detected` 逃出循环，导致已挂接成功的
+    图纸未能落库为 `OP_OK`。因既有离线 stub 未返回 `diag`，原有单测未覆盖到该路径。
+- **升版重复框“有时自动点、有时不点”的现场日志证据（`logs/caxa_autoconfirmer.log`）**：
+  1. `01.21.01.SFD2-17` 虽已有 1 份图纸但 `_find_matching_drawing` 未命中（`matched: false`），
+     按安全守卫下发 `allow_dup=False`，`scope_denied` 拦截不点属预期保护（等待 78.4s）；
+  2. `01.21.01.SFD2-17-06` 已激活且前台可见（`allow_dup=True`, `visible_after=True`），但
+     `SelectOptionAndVerify` 耗时 243ms 回读 `“在现有版本上追加新的版次”选中=False`；
+  3. `01.21.01.SFD2-17-01-02` / `-0702` 因导入确认框同步 `BM_CLICK`（`1000ms` 超时阻塞）
+     叠加 `250ms` + `200ms` 延迟约 1.1–1.5s，与人工点击发生竞态；而未抢点的 `-0801` / `-10` 均
+     正常自动选中并点击确定。
+- 当前状态：**已完成 P0/P1 修复、重编译 `caxa_helper.exe` 并完成全量离线验证（待工作机打包实测）**。
+  - [`app/caxa/uploader.py`](../app/caxa/uploader.py) 已引入祖先栈断环深拷贝 `_detach_trace_value` 切断 `last_upload_trace` 与 `r["diag"]` 的双向引用，并在 `pre_read_done` 补充最多 8 条已有图纸摘要；
+  - [`app/upload_core.py`](../app/upload_core.py) 已启用带断环容错的 `_safe_json_dumps` 保护所有 journal `detail` 序列化；
+  - [`app/caxa/caxa_helper/caxa_helper.cs`](../app/caxa/caxa_helper/caxa_helper.cs) 已加固 `SelectOptionAndVerify`（限定 `IsButtonControl`、增补 `WM_LBUTTONDOWN/UP` 回退、严格保留 `BM_GETCHECK == 1` 回读验真），改写 `ClickDialogPrimaryButton` 为异步 `PostMessageW` 消除 1s 同步导入阻塞，并在 `_autoEnabled` 期间缩至 80ms 轮询；
+  - 重新编译产物指纹：`caxa_helper.cs` SHA-256 `09eaac6ff4cb3f9c9955d4143330293e18847ed01a4e2024575ce230c9b779b1`，`caxa_helper.exe` SHA-256 `14f9126f5764d6bd0eb4fc3b025bbcf6b416026f868787a1d22443dd5df15da7`；
+  - 回归验证：`python -m compileall -q app tests` 通过；定向回归（含新增非空 `diag` 新图/升版端到端与助手确认守卫测试）`100` 项通过；全量离线单元测试 **`371` 项通过（`skipped=2`）**；4 套外部验收脚本 **`79` 项全部通过**（独立 `19`、纯工艺 `2`、UI `49`、边界/C# `9`）。工作机拉取更新并重打 EXE 后需实机复核批量升版弹窗。
+
 ## 3. 真机验证状态矩阵
 
 下表区分**历史版本已在工作机/抓包验证过的功能**与**在 `79e5c28` 修改后仍待工作机小批验证的内容**：

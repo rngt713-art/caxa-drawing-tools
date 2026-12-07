@@ -18,6 +18,7 @@ import json
 import os
 import time
 from datetime import datetime
+from typing import Any
 
 import drawing_bundle
 import relations
@@ -119,6 +120,48 @@ def normalize_class_name(value) -> str:
     return "".join(ch for ch in str(value or "").lower() if ch.isalnum())
 
 
+def _detach_trace_value(value: Any, _active: set[int] | None = None) -> Any:
+    """Return a cycle-free, detached JSON-friendly copy of a trace payload."""
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
+    if _active is None:
+        _active = set()
+    if isinstance(value, dict):
+        obj_id = id(value)
+        if obj_id in _active:
+            return "<circular-ref>"
+        _active.add(obj_id)
+        try:
+            return {
+                str(k): _detach_trace_value(v, _active)
+                for k, v in value.items()
+            }
+        finally:
+            _active.discard(obj_id)
+    if isinstance(value, (list, tuple)):
+        obj_id = id(value)
+        if obj_id in _active:
+            return "<circular-ref>"
+        _active.add(obj_id)
+        try:
+            return [_detach_trace_value(item, _active) for item in value]
+        finally:
+            _active.discard(obj_id)
+    if isinstance(value, set):
+        obj_id = id(value)
+        if obj_id in _active:
+            return "<circular-ref>"
+        _active.add(obj_id)
+        try:
+            return [
+                _detach_trace_value(item, _active)
+                for item in sorted(value, key=lambda x: str(x))
+            ]
+        finally:
+            _active.discard(obj_id)
+    return str(value)
+
+
 def classify_document(result: dict) -> tuple[int | None, bool]:
     """Return (class_id, verified) from a helper upload result."""
     class_id = result.get("class_id")
@@ -176,18 +219,19 @@ class CaxaUploader:
         self.last_upload_trace = []
 
     def _trace_upload(self, stage: str, **fields) -> None:
+        safe_fields = _detach_trace_value(fields)
         event = {
             "time": datetime.now().astimezone().isoformat(
                 timespec="milliseconds"
             ),
             "stage": stage,
         }
-        event.update(fields)
+        event.update(safe_fields)
         self.last_upload_trace.append(event)
         try:
-            detail = json.dumps(fields, ensure_ascii=False, default=str)
+            detail = json.dumps(safe_fields, ensure_ascii=False, default=str)
         except Exception:
-            detail = repr(fields)
+            detail = repr(safe_fields)
         if len(detail) > 2000:
             detail = detail[:2000] + "…"
         self.log("上传诊断 %s %s" % (stage, detail))
@@ -1685,6 +1729,19 @@ class CaxaUploader:
         )
         self._trace_upload("pre_read_start", part_id=int(part_id))
         before_drawings = self.part_drawings(part_id)
+        existing_summary = None
+        if before_drawings is not None:
+            existing_summary = [
+                {
+                    "object_id": row.get("object_id"),
+                    "name": str(row.get("name") or row.get("file_name") or "")[:120],
+                    "draw_no": str(row.get("draw_no") or "")[:80],
+                    "class_name": str(row.get("class_name") or ""),
+                    "iterator_no": str(row.get("iterator_no") or ""),
+                }
+                for row in list(before_drawings)[:8]
+                if isinstance(row, dict)
+            ]
         self._trace_upload(
             "pre_read_done",
             drawings_read=before_drawings is not None,
@@ -1693,6 +1750,7 @@ class CaxaUploader:
                 if before_drawings is not None
                 else None
             ),
+            existing_drawings=existing_summary,
             elapsed_ms=round((time.monotonic() - attach_started) * 1000, 1),
         )
         if before_drawings is None:
@@ -1827,7 +1885,11 @@ class CaxaUploader:
             iterator_no=r.get("iterator_no") or "",
             partial=bool(r.get("partial")),
             uncertain=bool(r.get("uncertain")),
-            diag=r.get("diag") or {},
+            diag={
+                k: v
+                for k, v in (r.get("diag") or {}).items()
+                if k != "upload_trace"
+            },
         )
         if not r.get("attached"):
             # The helper may have written before returning attached=false.
@@ -2006,7 +2068,7 @@ class CaxaUploader:
             iterator_no=r.get("iterator_no") or "",
         )
         r_diag = r.setdefault("diag", {})
-        r_diag["upload_trace"] = list(self.last_upload_trace)
+        r_diag["upload_trace"] = _detach_trace_value(self.last_upload_trace)
         return r
 
     # ---------- business orchestration ----------
