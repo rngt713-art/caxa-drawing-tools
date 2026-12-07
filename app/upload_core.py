@@ -22,6 +22,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+from typing import Any
 
 import design_tree
 import drawing_bundle
@@ -59,6 +60,62 @@ def _safe_json_dict(raw) -> dict:
     except (TypeError, ValueError):
         return {}
     return parsed if isinstance(parsed, dict) else {}
+
+
+def _sanitize_json_value(value: Any, _active: set[int] | None = None) -> Any:
+    """Recursively normalize a value into a cycle-free JSON-serializable structure."""
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
+    if _active is None:
+        _active = set()
+    if isinstance(value, dict):
+        obj_id = id(value)
+        if obj_id in _active:
+            return "<circular-ref>"
+        _active.add(obj_id)
+        try:
+            return {
+                str(k): _sanitize_json_value(v, _active)
+                for k, v in value.items()
+            }
+        finally:
+            _active.discard(obj_id)
+    if isinstance(value, (list, tuple)):
+        obj_id = id(value)
+        if obj_id in _active:
+            return "<circular-ref>"
+        _active.add(obj_id)
+        try:
+            return [_sanitize_json_value(item, _active) for item in value]
+        finally:
+            _active.discard(obj_id)
+    if isinstance(value, set):
+        obj_id = id(value)
+        if obj_id in _active:
+            return "<circular-ref>"
+        _active.add(obj_id)
+        try:
+            return [
+                _sanitize_json_value(item, _active)
+                for item in sorted(value, key=lambda x: str(x))
+            ]
+        finally:
+            _active.discard(obj_id)
+    return str(value)
+
+
+def _safe_json_dumps(payload: Any, *, sort_keys: bool = False) -> str:
+    """Serialize payload to JSON, guarding against circular references or bad objects."""
+    try:
+        return json.dumps(payload, ensure_ascii=False, sort_keys=sort_keys)
+    except (TypeError, ValueError):
+        sanitized = _sanitize_json_value(payload)
+        return json.dumps(
+            sanitized,
+            ensure_ascii=False,
+            sort_keys=sort_keys,
+            default=str,
+        )
 
 
 def _relation_record_payload(row: dict, status: str) -> tuple[str, str, str]:
@@ -1321,7 +1378,7 @@ def upload_bundle(manifest: dict, account: dict, *, on_duplicate: str = "append_
             detail["attach_attempt"] = baseline
             journal.record_operation(
                 task_id, "upload", code, status=journal_module.OP_RUNNING,
-                phase="upload", item_code=code, detail=json.dumps(detail, ensure_ascii=False),
+                phase="upload", item_code=code, detail=_safe_json_dumps(detail),
             )
 
         # 2) connect only when there is work (or classification needs the tree)
@@ -1629,11 +1686,11 @@ def upload_bundle(manifest: dict, account: dict, *, on_duplicate: str = "append_
             journal.record_operation(
                 task_id, "upload", code, status=journal_module.OP_RUNNING,
                 phase="upload", item_code=code,
-                detail=json.dumps({
+                detail=_safe_json_dumps({
                     "sha256": str(item.get("sha256") or "").lower(),
                     "size": item.get("size"),
                     "attach_attempt": None,
-                }, ensure_ascii=False),
+                }),
             )
             try:
                 explicit_parent = own_parent_map.get(code) or drawing_bundle.normalize_code(
@@ -1669,7 +1726,7 @@ def upload_bundle(manifest: dict, account: dict, *, on_duplicate: str = "append_
                     class_id=class_id if class_id is not None else "",
                     iterator_no=str(result.get("iterator_no") or ""),
                     class_name=result.get("class_name") or "",
-                    detail=json.dumps(
+                    detail=_safe_json_dumps(
                         {
                             "file_name": str(result.get("file_name") or ""),
                             "target": str(result.get("target") or ""),
@@ -1681,7 +1738,6 @@ def upload_bundle(manifest: dict, account: dict, *, on_duplicate: str = "append_
                                 or []
                             ),
                         },
-                        ensure_ascii=False,
                     ),
                 )
                 upload_results.append(
@@ -1760,14 +1816,14 @@ def upload_bundle(manifest: dict, account: dict, *, on_duplicate: str = "append_
                         or error_result.get("created_part_id") or "",
                         class_id=error_result.get("class_id") or "",
                         iterator_no=str(error_result.get("iterator_no") or ""),
-                        detail=json.dumps(attempt, ensure_ascii=False),
+                        detail=_safe_json_dumps(attempt),
                     )
                 else:
                     failures.append(item)
                     journal.record_operation(
                         task_id, "upload", code, status=journal_module.OP_FAILED,
                         phase="upload:%s" % stage, item_code=code, error=str(exc),
-                        detail=json.dumps(
+                        detail=_safe_json_dumps(
                             {
                                 "stage": stage,
                                 "result": error_result,
@@ -1776,7 +1832,6 @@ def upload_bundle(manifest: dict, account: dict, *, on_duplicate: str = "append_
                                     or []
                                 ),
                             },
-                            ensure_ascii=False,
                         ),
                     )
                 log("上传未完成 %s（%s）：%s" % (code, item["status"], exc))
@@ -2792,7 +2847,7 @@ def apply_manual_borrows(manifest: dict, account: dict, log=print,
         raise CaxaError("没有可执行的次级/借用条目")
 
     digest = hashlib.sha256(
-        json.dumps(
+        _safe_json_dumps(
             {
                 "server": str(account.get("ip") or ""),
                 "port": int(account.get("port") or 0),
@@ -2811,7 +2866,6 @@ def apply_manual_borrows(manifest: dict, account: dict, log=print,
                     key=lambda entry: (entry["parent"], entry["child"]),
                 ),
             },
-            ensure_ascii=False,
             sort_keys=True,
         ).encode("utf-8")
     ).hexdigest()
@@ -3277,7 +3331,7 @@ def undo_batch_borrow(
                     link_type="borrow",
                     remote_id=str(link_id),
                     class_id=str(link_class_id),
-                    detail=json.dumps(detail_payload, ensure_ascii=False),
+                    detail=_safe_json_dumps(detail_payload),
                     error=str(exc),
                 )
                 journal.set_task_status(
@@ -3312,7 +3366,7 @@ def undo_batch_borrow(
             link_type="borrow",
             remote_id=str(link_id),
             class_id=str(link_class_id),
-            detail=json.dumps(unlinked_payload, ensure_ascii=False),
+            detail=_safe_json_dumps(unlinked_payload),
             error="",
         )
         return {

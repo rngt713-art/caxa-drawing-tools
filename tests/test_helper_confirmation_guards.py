@@ -116,6 +116,25 @@ class HelperConfirmationGuardTests(unittest.TestCase):
         link_end = source.index("static int Main(", link_start)
         self.assertIn('"link_class_id"', source[link_start:link_end])
 
+    def test_select_option_and_click_primary_button_guards(self):
+        source = Path(
+            _support.APP_DIR, "caxa", "caxa_helper", "caxa_helper.cs"
+        ).read_text(encoding="utf-8")
+        sel_start = source.index("static bool SelectOptionAndVerify(")
+        sel_end = source.index("static bool ClickUniqueChild(", sel_start)
+        sel_body = source[sel_start:sel_end]
+        self.assertIn("IsButtonControl(h)", sel_body)
+        self.assertIn("BM_GETCHECK", sel_body)
+        self.assertIn("WM_LBUTTONDOWN", sel_body)
+        self.assertIn("WM_LBUTTONUP", sel_body)
+        self.assertNotIn("BM_SETCHECK", sel_body)
+
+        btn_start = source.index("static bool ClickDialogPrimaryButton(")
+        btn_end = source.index("static bool ClickChildContaining(", btn_start)
+        btn_body = source[btn_start:btn_end]
+        self.assertIn("PostMessageW", btn_body)
+        self.assertNotIn("SendMessageTimeoutPtr", btn_body)
+
 
 HARNESS = """
 using System;

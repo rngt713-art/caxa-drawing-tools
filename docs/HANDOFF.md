@@ -19,11 +19,34 @@
 
 > 继续改代码、重构或处理外部评审前，请先读 [`BUSINESS_REQUIREMENTS.md`](BUSINESS_REQUIREMENTS.md)、[`IMPLEMENTATION.md`](IMPLEMENTATION.md)，涉及 helper/CAXA 接口时加读 [`CAXA_INTERNALS.md`](CAXA_INTERNALS.md)。
 
-## 当前 Qt6 预览分支（2026-12-03）
+## 当前 Qt6 预览分支（2026-12-07 现场诊断修复与交接）
+
+- **工作区路径**：`C:\Users\Administrator\.gemini\antigravity\scratch\caxa-drawing-tools`
+- **当前分支与基线**：`feat/qt6-frontend`，基于 GitHub 最新提交 `f772707 fix: restore dark title bars and recover orphaned running state` 完成 P0/P1 修复并重编 `caxa_helper.exe`；`main` 仍停在 `0a26bd2`；未追踪/幽灵改动 `agent-mcp/requirements.txt` 未纳入提交。
+- **最新现场诊断包（2026-12-07）**：`CAXA-诊断包-20261207_170112.zip`，任务 `T20261207165400-54dc41`（9 张图最终均经「核实待定结果」回读确认完成，并成功发起流程 `16480`），客户端实测构建为 `1.4.0`（打包机旧 `helper.exe` SHA-256 `14ecdddb...`）。
+- **已修复核心问题（离线全量回归通过，`caxa_helper.exe` 已重编译提交，待工作机真机复核）**：
+  1. **【P0 必现，已修复】每上传一张图（升版与新图均必现）报 `ValueError: Circular reference detected` 并落入待核实**：
+     - **根因**：[`app/caxa/uploader.py`](../app/caxa/uploader.py) `attach_file` 把可变 `r.get("diag")` 的直接引用存入 `self.last_upload_trace` 后，又将 `list(self.last_upload_trace)` 写回 `r["diag"]["upload_trace"]`，形成自引用环；[`app/upload_core.py`](../app/upload_core.py) 写 `OP_OK` 及异常分支 `detail` 时调用 `json.dumps(...)` 连续触发未捕获 `ValueError`，中断整批任务并将已写入项留在 `OP_RUNNING`。
+     - **已完成修复**：
+       1. 在 [`app/caxa/uploader.py`](../app/caxa/uploader.py) 新增祖先栈无环深拷贝 `_detach_trace_value`，在 `_trace_upload`、`helper_upload_response`（排除嵌套 `upload_trace`）与收尾写回 `r_diag["upload_trace"]` 时彻底断链，同时在 `pre_read_done` 补充记录前 8 条已有图纸的 `object_id / name / draw_no / class_name / iterator_no` 摘要；
+       2. 在 [`app/upload_core.py`](../app/upload_core.py) 新增防环容错的 `_safe_json_dumps`，替换所有 journal `detail` 序列化调用；
+       3. 在 [`tests/test_uploader_rules.py`](../tests/test_uploader_rules.py) 新增 `_safe_json_dumps` 断环回归（区分真正自环与普通共享引用）以及真实 `CaxaUploader + upload_core.upload_bundle` 非空 `diag`（覆盖新图上传与已有图纸升版 `append_iteration`）回归测试。
+  2. **【P1 偶发，已修复】升版重复对象提示框“有时会自动点，有时又不会”**：
+     - **诊断日志实证与对应处理（`logs/caxa_autoconfirmer.log` & `logs/ui_upload_log.txt`）**：
+       - **情形 A（安全守卫拦截：`01.21.01.SFD2-17`）**：`drawing_count: 1` 但 `pre_read_match=false`，Python 按安全规则下发 `allow_dup=False`、`scope_denied` 拦截属预期保护；已在 `pre_read_done` 补充已有图纸摘要，便于后续直接核实名称/图号差异。
+       - **情形 B（已激活前台但回读 `选中=False`：`01.21.01.SFD2-17-06`）**：已在 [`app/caxa/caxa_helper/caxa_helper.cs`](../app/caxa/caxa_helper/caxa_helper.cs) `SelectOptionAndVerify` 严格保留 `IsButtonControl(h)` + `BM_GETCHECK == 1` 验真守卫，新增提前已选中检查及 `WM_LBUTTONDOWN` + `WM_LBUTTONUP` 回退（绝不强行 `BM_SETCHECK` 伪造选中态），并输出详细 UIA/控件诊断日志。
+       - **情形 C（导入确认框阻塞 1 秒引起的抢点竞态：`01.21.01.SFD2-17-01-02` / `-0702`）**：将 `ClickDialogPrimaryButton` 改为异步 `PostMessageW`（优先 `WM_COMMAND + ctrl_id`）避免在 `OnOK` 同步导入期间阻塞轮询线程；`ActivateAutoDialog` 已可见且前台时跳过多余 `ShowWindowAsync` 重绘，`StartDialogAutoConfirmer` 在 `_autoEnabled` 期间轮询间隔缩至 80ms；已在 [`tests/test_helper_confirmation_guards.py`](../tests/test_helper_confirmation_guards.py) 新增对应静态守卫断言。
+- **最新构建与测试基线（2026-12-07）**：
+  - `app/caxa/caxa_helper/caxa_helper.cs` SHA-256：`09eaac6ff4cb3f9c9955d4143330293e18847ed01a4e2024575ce230c9b779b1`
+  - `app/caxa/caxa_helper/caxa_helper.exe` SHA-256：`14f9126f5764d6bd0eb4fc3b025bbcf6b416026f868787a1d22443dd5df15da7`（本机已通过 `vendor/caxa-2011r3/` + `build_helper.ps1 -Force` 重新编译并入库）
+  - 离线验收：`compileall` 通过；全量离线单测 **371 项通过（`skipped=2`）**；4 套外部验收脚本 **79 项全部通过**（独立 `19`、纯工艺 `2`、UI `49`、边界/C# `9`）。
+  - 工作机验证重点：拉取最新 `feat/qt6-frontend` 重新打包 EXE（或直接使用随仓 `caxa_helper.exe`）实测新图上传与多张旧图批量升版，确认不再出现 `Circular reference detected` 报错，且重复对象提示框自动选中并确认稳定无滞后。
+
+## 当前 Qt6 预览分支历史记录（2026-12-03）
 
 - 分支：`feat/qt6-frontend`
-- 最新功能提交：
-  `ae9d643 feat(qt): add copyable properties and persist reused config`
+- 历史功能提交：
+  `ae9d643 feat(qt): add copyable properties and persist reused config`（此后已推进至 `71e9d34` → `c921da3` → `cd00fda` → `f772707`）
 - 状态：`1.4.0` 预发布审计完成，待工作机现场小批验收和正式 Release。
 - `VERSION` 与 `app/version.py` 均为 `1.4.0`。
 - `f27ac2c` 已将产品节点改为按显示名称排序；零件仍按图号排序。

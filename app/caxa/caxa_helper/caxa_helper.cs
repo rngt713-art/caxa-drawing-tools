@@ -6721,6 +6721,9 @@ class CaxaHelper
     [System.Runtime.InteropServices.DllImport("user32.dll")]
     static extern int GetDlgCtrlID(IntPtr hWnd);
     const uint BM_GETCHECK = 0x00F0;
+    const uint WM_LBUTTONDOWN = 0x0201;
+    const uint WM_LBUTTONUP = 0x0202;
+    const int MK_LBUTTON = 0x0001;
     const int SW_RESTORE = 9;
 
     static readonly object _autoLock = new object();
@@ -6835,13 +6838,30 @@ class CaxaHelper
     static string ActivateAutoDialog(IntPtr hWnd)
     {
         bool visibleBefore = false;
+        bool foregroundBefore = false;
         try { visibleBefore = IsWindowVisible(hWnd); } catch { }
+        try { foregroundBefore = GetForegroundWindow() == hWnd; } catch { }
+
+        if (visibleBefore && foregroundBefore)
+        {
+            System.Threading.Thread.Sleep(30);
+            bool visibleNow = false;
+            bool foregroundNow = false;
+            try { visibleNow = IsWindowVisible(hWnd); } catch { }
+            try { foregroundNow = GetForegroundWindow() == hWnd; } catch { }
+            return "visible_before=" + visibleBefore
+                + " restored=False"
+                + " raised=False"
+                + " foreground_call=True"
+                + " visible_after=" + visibleNow
+                + " is_foreground=" + foregroundNow;
+        }
 
         bool restored = ShowWindowAsync(hWnd, SW_RESTORE);
         bool raised = BringWindowToTop(hWnd);
         bool foreground = SetForegroundWindow(hWnd);
         try { SetFocus(hWnd); } catch { }
-        System.Threading.Thread.Sleep(200);
+        System.Threading.Thread.Sleep(120);
 
         bool visibleAfter = false;
         bool isForeground = false;
@@ -7127,7 +7147,7 @@ class CaxaHelper
                                 ConfirmLog("重复对象对话框已点击过确定，等待关闭 hwnd=" + dup
                                            + " seq=" + uploadSequence);
                             }
-                            System.Threading.Thread.Sleep(250);
+                            System.Threading.Thread.Sleep(120);
                             continue;
                         }
                         if (dup != lastDup)
@@ -7146,12 +7166,12 @@ class CaxaHelper
                         ConfirmLog("“在现有版本上追加新的版次”选中=" + selected);
                         if (!selected)
                         {
-                            System.Threading.Thread.Sleep(300);
+                            System.Threading.Thread.Sleep(150);
                             continue;
                         }
                         if (DateTime.Now < dupNextRetryAt)
                         {
-                            System.Threading.Thread.Sleep(250);
+                            System.Threading.Thread.Sleep(120);
                             continue;
                         }
                         if (uploadSequence == _uploadSequence && IsDuplicateAppendAllowed(dupPid))
@@ -7204,7 +7224,7 @@ class CaxaHelper
                     if (dlg == IntPtr.Zero) lastImport = IntPtr.Zero;
                 }
                 catch { }
-                System.Threading.Thread.Sleep(250);
+                System.Threading.Thread.Sleep(_autoEnabled ? 80 : 250);
             }
         });
         t.IsBackground = true;
@@ -7269,45 +7289,8 @@ class CaxaHelper
         catch { return false; }
     }
 
-    // 选中选项并回读勾选状态；返回 false 时调用方不得点“确定”。
-    static bool SelectOptionAndVerify(IntPtr parent, string fragment)
+    static bool IsButtonChecked(IntPtr target)
     {
-        AutomationElement radio = FindAutomationElement(
-            parent, ControlType.RadioButton, fragment);
-        if (radio != null)
-        {
-            try
-            {
-                var selection = radio.GetCurrentPattern(
-                    SelectionItemPattern.Pattern) as SelectionItemPattern;
-                if (selection != null)
-                {
-                    try { radio.SetFocus(); } catch { }
-                    if (!selection.Current.IsSelected) selection.Select();
-                    System.Threading.Thread.Sleep(100);
-                    if (selection.Current.IsSelected) return true;
-                }
-            }
-            catch { }
-        }
-        var matches = new List<IntPtr>();
-        EnumChildWindows(parent, (h, l) =>
-        {
-            string s = SafeWindowText(h, 300);
-            if (!string.IsNullOrEmpty(s) && s.Contains(fragment)) matches.Add(h);
-            return true;
-        }, IntPtr.Zero);
-        if (matches.Count != 1) return false;
-        IntPtr target = matches[0];
-        try
-        {
-            IntPtr res;
-            if (SendMessageTimeoutPtr(target, BM_CLICK, IntPtr.Zero, IntPtr.Zero,
-                                      SMTO_ABORTIFHUNG, 500, out res) == IntPtr.Zero)
-                return false;
-        }
-        catch { return false; }
-        System.Threading.Thread.Sleep(100);
         try
         {
             IntPtr state;
@@ -7317,6 +7300,94 @@ class CaxaHelper
             return state.ToInt64() == 1;
         }
         catch { return false; }
+    }
+
+    // 选中选项并回读勾选状态；返回 false 时调用方不得点“确定”。
+    static bool SelectOptionAndVerify(IntPtr parent, string fragment)
+    {
+        string uiaStatus = "not_found";
+        AutomationElement radio = FindAutomationElement(
+            parent, ControlType.RadioButton, fragment);
+        if (radio != null)
+        {
+            try
+            {
+                var selection = radio.GetCurrentPattern(
+                    SelectionItemPattern.Pattern) as SelectionItemPattern;
+                if (selection == null)
+                {
+                    uiaStatus = "no_selection_pattern";
+                }
+                else
+                {
+                    if (selection.Current.IsSelected) return true;
+                    try { radio.SetFocus(); } catch { }
+                    selection.Select();
+                    System.Threading.Thread.Sleep(80);
+                    if (selection.Current.IsSelected) return true;
+                    uiaStatus = "still_unselected";
+                }
+            }
+            catch (Exception ex)
+            {
+                uiaStatus = "uia_ex:" + ex.GetType().Name;
+            }
+        }
+
+        var matches = new List<IntPtr>();
+        EnumChildWindows(parent, (h, l) =>
+        {
+            if (!IsButtonControl(h)) return true;
+            string s = SafeWindowText(h, 300);
+            if (!string.IsNullOrEmpty(s) && s.Contains(fragment)) matches.Add(h);
+            return true;
+        }, IntPtr.Zero);
+        if (matches.Count != 1)
+        {
+            ConfirmLog("SelectOptionAndVerify failed fragment=" + fragment
+                       + " uia=" + uiaStatus
+                       + " btn_matches=" + matches.Count);
+            return false;
+        }
+
+        IntPtr target = matches[0];
+        if (IsButtonChecked(target)) return true;
+
+        try
+        {
+            IntPtr res;
+            SendMessageTimeoutPtr(target, BM_CLICK, IntPtr.Zero, IntPtr.Zero,
+                                  SMTO_ABORTIFHUNG, 500, out res);
+        }
+        catch { }
+        System.Threading.Thread.Sleep(80);
+        if (IsButtonChecked(target)) return true;
+
+        // 后台线程上部分 MFC 单选框忽略 BM_CLICK，改为向唯一 Button 发送左键点击。
+        // 绝不强行置位选中态；仍严格依赖 BM_GETCHECK == 1 回读验真。
+        try
+        {
+            IntPtr pt = (IntPtr)((5 << 16) | 5);
+            PostMessageW(target, WM_LBUTTONDOWN, (IntPtr)MK_LBUTTON, pt);
+            PostMessageW(target, WM_LBUTTONUP, IntPtr.Zero, pt);
+        }
+        catch { }
+        System.Threading.Thread.Sleep(80);
+        if (IsButtonChecked(target)) return true;
+
+        bool vis = false;
+        bool en = false;
+        int ctrlId = 0;
+        try { vis = IsWindowVisible(target); } catch { }
+        try { en = IsWindowEnabled(target); } catch { }
+        try { ctrlId = GetDlgCtrlID(target); } catch { }
+        ConfirmLog("SelectOptionAndVerify readback false fragment=" + fragment
+                   + " uia=" + uiaStatus
+                   + " target=" + target
+                   + " ctrl_id=" + ctrlId
+                   + " vis=" + vis
+                   + " en=" + en);
+        return false;
     }
 
     // 只在唯一命中时点击（“确定/应用到所有”）。
@@ -7363,7 +7434,7 @@ class CaxaHelper
     }
 
     // 导入确认框的确定按钮可能显示为“确定(O)”或由默认按钮处理。
-    // 先按 Button 类 + 归一化文本唯一命中；否则尝试 IDOK / WM_COMMAND。
+    // 先按 Button 类 + 归一化文本唯一命中；改用异步 PostMessageW 避免 OnOK 同步导入阻塞 1 秒。
     static bool ClickDialogPrimaryButton(IntPtr dialog, string fragment)
     {
         var matches = new List<IntPtr>();
@@ -7381,11 +7452,17 @@ class CaxaHelper
         {
             try
             {
-                IntPtr res;
-                if (SendMessageTimeoutPtr(
-                    matches[0], BM_CLICK, IntPtr.Zero, IntPtr.Zero,
-                    SMTO_ABORTIFHUNG, 1000, out res
-                ) != IntPtr.Zero)
+                int ctrlId = GetDlgCtrlID(matches[0]);
+                if (ctrlId > 0)
+                {
+                    if (PostMessageW(
+                        dialog, WM_COMMAND, (IntPtr)(ctrlId & 0xFFFF), matches[0]
+                    ))
+                        return true;
+                }
+                if (PostMessageW(
+                    matches[0], BM_CLICK, IntPtr.Zero, IntPtr.Zero
+                ))
                     return true;
             }
             catch { }
@@ -7396,11 +7473,9 @@ class CaxaHelper
         {
             try
             {
-                IntPtr res;
-                if (SendMessageTimeoutPtr(
-                    defaultButton, BM_CLICK, IntPtr.Zero, IntPtr.Zero,
-                    SMTO_ABORTIFHUNG, 1000, out res
-                ) != IntPtr.Zero)
+                if (PostMessageW(
+                    dialog, WM_COMMAND, (IntPtr)1, defaultButton
+                ))
                     return true;
             }
             catch { }
