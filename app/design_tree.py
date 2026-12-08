@@ -387,6 +387,25 @@ class DesignTreeCache:
         rows.reverse()
         return rows
 
+    def folder_path_exists(self, path: str) -> bool:
+        """Return true only for a cached ProductFolder rooted at the tree root."""
+        key = _normalize_folder_path(path)
+        if not key:
+            return False
+        node_id = folder_node_id(key)
+        with self._connection() as connection:
+            row = connection.execute(
+                "SELECT kind FROM nodes WHERE node_id=?", (node_id,)
+            ).fetchone()
+        if row is None or row["kind"] != "folder":
+            return False
+        ancestors = self.ancestor_path(node_id)
+        return bool(
+            ancestors
+            and ancestors[0].get("node_id") == ROOT_NODE_ID
+            and ancestors[-1].get("node_id") == node_id
+        )
+
     def find_part_nodes(self, part_id: int) -> list[dict]:
         with self._connection() as connection:
             rows = connection.execute(

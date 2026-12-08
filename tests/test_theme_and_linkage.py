@@ -32,7 +32,7 @@ if HAS_PYSIDE6:
 
     import qt_main
     from qt_ui.query_dialogs import QtExportDrawingsDialog, QtUpgradeDrawingDialog
-    from qt_ui.query_page import QtQueryPage
+    from qt_ui.query_page import QtQueryPage, resolve_cached_product_folder
     from qt_ui.theme import (
         _colorref,
         _ensure_checkbox_assets,
@@ -203,6 +203,49 @@ class DesignTreeCacheLookupAndPrecheckTests(unittest.TestCase):
             )
             self.assertEqual(cache.node(pnode_300)["children_state"], "unknown")
             self.assertEqual(cache.node(fid)["children_state"], "unknown")
+
+    def test_product_folder_locator_ignores_unrooted_short_path(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = design_tree.DesignTreeCache(Path(tmp) / "tree.sqlite3")
+            cache.replace_skeleton(
+                [
+                    {"path": "W6系列", "name": "W6系列"},
+                    {"path": "W6系列/W30", "name": "W30"},
+                ],
+                [],
+            )
+            product = {
+                "product_id": 1403,
+                "folder_paths": ["W30", "W6系列/W30"],
+            }
+            expected_products = [
+                {
+                    "object_id": 1403,
+                    "name": "W30",
+                    "folder_path": "W6系列/W30",
+                    "folder_paths": ["W6系列/W30"],
+                }
+            ]
+
+            class Service:
+                def __init__(self):
+                    self.calls = []
+
+                def products_in_folder(self, path):
+                    self.calls.append(path)
+                    if path == "W6系列/W30":
+                        return expected_products
+                    raise AssertionError("short folder path must not be queried")
+
+            service = Service()
+            path, products = resolve_cached_product_folder(
+                service, cache, product
+            )
+            self.assertEqual(path, "W6系列/W30")
+            self.assertEqual(products, expected_products)
+            self.assertEqual(service.calls, ["W6系列/W30"])
+            self.assertTrue(cache.folder_path_exists("W6系列/W30"))
+            self.assertFalse(cache.folder_path_exists("W30"))
 
     def test_precheck_uses_sqlite_cache_and_verifies_exact_live_state(self) -> None:
         class FakeBridge:

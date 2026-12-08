@@ -250,6 +250,10 @@ app/
 查询性能的关键路径不使用全库 `product_folder_paths`。`query_part_navigation`
 从 Product 的 `RelatedProductFolders()` 直接向上读取 `Parent`，避免首次查询
 构建完整目录索引。现场同一查询从约 `34.9s` 降至约 `0.34s`。
+- 反向定位前，`resolve_cached_product_folder()` 将产品目录候选解析为
+  `DesignTreeCache.folder_path_exists()` 能从 `root` 到达的完整路径。CAXA
+  导航返回的短目录名只作为查询提示；若接口返回规范目录，以规范目录重写缓存键，
+  防止 `folder:w30 -> product:*` 这类孤立分支导致真实节点无法展开。
 
 ### 9.3 PDF 预览
 

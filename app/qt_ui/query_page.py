@@ -75,6 +75,55 @@ def _set_object_name(widget: QWidget, name: str) -> None:
         _repolish(widget)
 
 
+def resolve_cached_product_folder(
+    service,
+    cache: design_tree.DesignTreeCache,
+    product: dict[str, Any],
+    products_by_path: dict[str, list[dict[str, Any]]] | None = None,
+) -> tuple[str, list[dict[str, Any]]]:
+    """Resolve a product to a folder node that is rooted in the real design tree."""
+    product_id = int(product.get("product_id") or 0)
+    candidates = query_logic.normalize_folder_paths(product)
+    cache_by_path = products_by_path if products_by_path is not None else {}
+
+    def products_for(path: str) -> list[dict[str, Any]]:
+        if path not in cache_by_path:
+            cache_by_path[path] = service.products_in_folder(path)
+        return cache_by_path[path]
+
+    for path in candidates:
+        if not cache.folder_path_exists(path):
+            continue
+        products = products_for(path)
+        if any(
+            int(item.get("object_id") or 0) == product_id
+            for item in products
+        ):
+            return path, products
+
+    # CAXA navigation may expose a folder's short display name only.  The
+    # folder query returns the canonical full path, which must be used for the
+    # cache key or the product node becomes detached from the root.
+    for path in candidates:
+        try:
+            products = products_for(path)
+        except Exception:
+            continue
+        match = next(
+            (
+                item for item in products
+                if int(item.get("object_id") or 0) == product_id
+            ),
+            None,
+        )
+        if match is None:
+            continue
+        for canonical in query_logic.normalize_folder_paths(match):
+            if cache.folder_path_exists(canonical):
+                return canonical, products
+    return "", []
+
+
 class QtQueryPage(QWidget):
     """Read-only CAXA drawing, assembly, version, workflow, and PDF query page."""
 
@@ -2843,8 +2892,17 @@ class QtQueryPage(QWidget):
                 return
         elif kind == "product":
             target_id = int(data.get("product_id") or row.get("object_id") or 0)
-            paths = data.get("folder_paths") or []
+            paths = query_logic.normalize_folder_paths(data)
             folder_path = str(paths[0]) if paths else ""
+            rooted_folder = next(
+                (
+                    path for path in paths
+                    if cache.folder_path_exists(path)
+                ),
+                "",
+            )
+            if rooted_folder:
+                folder_path = rooted_folder
             node_id = design_tree.product_node_id(target_id, folder_path)
             ancestors = cache.ancestor_path(node_id)
             if (
@@ -2909,6 +2967,7 @@ class QtQueryPage(QWidget):
         def _worker():
             service = self._service_instance()
             service.connect(settings)
+            folder_products_cache: dict[str, list[dict[str, Any]]] = {}
 
             def part_children_fast(current_id):
                 try:
@@ -2940,30 +2999,40 @@ class QtQueryPage(QWidget):
                     product_id = int(product.get("product_id") or 0)
                     if target_id > 0 and product_id != target_id:
                         continue
-                    paths = product.get("folder_paths") or []
-                    for raw_path in paths:
-                        path = str(raw_path or "").strip()
-                        if not path:
-                            continue
-                        products = service.products_in_folder(path)
-                        matched = [
-                            p
-                            for p in products
-                            if int(p.get("object_id") or 0) == target_id
-                        ]
-                        if matched:
-                            cache.replace_folder_products(
-                                design_tree.folder_node_id(path),
-                                products,
-                            )
-                            return design_tree.product_node_id(target_id, path)
-                if folder_path:
-                    products = service.products_in_folder(folder_path)
-                    cache.replace_folder_products(
-                        design_tree.folder_node_id(folder_path),
-                        products,
+                    path, products = resolve_cached_product_folder(
+                        service, cache, product, folder_products_cache
                     )
-                    return design_tree.product_node_id(target_id, folder_path)
+                    if path:
+                        cache.replace_folder_products(
+                            design_tree.folder_node_id(path),
+                            products,
+                        )
+                        return design_tree.product_node_id(target_id, path)
+                if folder_path:
+                    matching_context = next(
+                        (
+                            item for item in product_contexts
+                            if int(item.get("product_id") or 0) == target_id
+                        ),
+                        None,
+                    )
+                    fallback = (
+                        dict(matching_context)
+                        if matching_context is not None
+                        else {
+                            "product_id": target_id,
+                            "folder_paths": [folder_path],
+                        }
+                    )
+                    path, products = resolve_cached_product_folder(
+                        service, cache, fallback, folder_products_cache
+                    )
+                    if path:
+                        cache.replace_folder_products(
+                            design_tree.folder_node_id(path),
+                            products,
+                        )
+                        return design_tree.product_node_id(target_id, path)
                 raise QueryServiceError("无法确定产品所在目录")
 
             if target_id <= 0:
@@ -3004,13 +3073,16 @@ class QtQueryPage(QWidget):
                 product_id = int(product.get("product_id") or 0)
                 if product_id <= 0:
                     continue
-                paths = product.get("folder_paths") or []
-                path = str(paths[0]) if paths else ""
+                path, products = resolve_cached_product_folder(
+                    service, cache, product, folder_products_cache
+                )
+                if not path:
+                    continue
                 folder_node = design_tree.folder_node_id(path) if path else ""
                 if path:
                     cache.replace_folder_products(
                         folder_node,
-                        service.products_in_folder(path),
+                        products,
                     )
                 product_node = design_tree.product_node_id(product_id, path)
                 roots = service.product_root_parts(product_id)
