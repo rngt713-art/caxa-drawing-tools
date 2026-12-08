@@ -638,7 +638,24 @@
   `CAXA-Drawing-Uploader-Qt6-Preview.exe`
   `77eec9340082e9f6bd9f62cc36a1035d95d80b30209a49b26bcf283f2b08b066`；
   helper `4b6ffb1d58b66a68c05ab4dd40e62a858f9334e8e068b84e315aeb6fd16390c1`。
+### 2.29 2026-12-08 同图重复上传多版次彻底定性与导入确认单次锁加固
 
+- 现场诊断包：`CAXA-诊断包-20261208_152311.zip`（李秋雨 `E:\workbuddy docs`，客户端仍为 `f772707` 旧 `helper.exe` SHA-256 `14ecdddb...`），任务 `T20261208152138-7d0887`（`03.HT.HGB03-06150 氮气增压机.pdf`，实测回读版次 `a.2`，随后因旧版 P0 `Circular reference detected` 进入待核实）。
+- **根因完全闭合（横跨 12-04 李秋雨 / 12-07 闫戎 / 12-08 李秋雨三份现场证据）**：
+  - 旧版 [`app/caxa/caxa_helper/caxa_helper.cs`](../app/caxa/caxa_helper/caxa_helper.cs) `ClickDialogPrimaryButton` 对「导入文件确认对话框」连续尝试 1000ms 同步 `SendMessageTimeoutPtr(BM_CLICK)` → `IDOK` 1000ms 同步 `SendMessageTimeoutPtr(BM_CLICK)` → `PostMessageW(WM_COMMAND, 1)`。一旦 CAXA 在 `OnOK` 内同步导入超过 1 秒或弹出模态重复框阻塞主窗体消息泵，超时后仍会继续向下穿透重入触发 2–3 次确认；
+  - `logs/caxa_autoconfirmer.log` 直接抓到**双嵌套「对象已经存在提示框」同屏实证**：
+    - `2026-12-08 15:21:46.123`：`hwnd=1772232`（可用）与 `hwnd=855316, vis=True, en=False`（被压在底层的第二个弹窗）并存，`15:23:01.320` 内层关闭后底层 `hwnd=855316` 浮现，`allow_dup=False` 仍产生 `a.2`；
+    - 与 2026-12-07 闫戎包 `01.21.01.SFD2-17`（`hwnd=22092800` + `hwnd=1516798, en=False`，在 `allow_dup=False` 下产生 `a.3`）及 2026-12-04 李秋雨 `P03.HG.020100A-11P02`（`a/a.1/a.2/a.3`）现象高度一致。
+- **本轮加固与重构产物**：
+  - 在 `a02aa07` 已改为非阻塞 `PostMessageW` 的基础上，于 [`app/caxa/caxa_helper/caxa_helper.cs`](../app/caxa/caxa_helper/caxa_helper.cs) `StartDialogAutoConfirmer()` 为「导入文件确认对话框」补齐 `importClickedSeq != uploadSequence` 单次点击锁与 `IsWindowEnabled(dlg)` 状态守卫，并在日志记录 `hwnd / pid / seq`。
+  - 在 [`tests/test_helper_confirmation_guards.py`](../tests/test_helper_confirmation_guards.py) 补充 `importClickedSeq` 与 `IsWindowEnabled(dlg)` 静态守卫断言。
+  - 重新编译指纹：`caxa_helper.cs` SHA-256 `78fbc88a420bedac06193dc3d5d55fbae3295ce700002bcfbc33ec9529923c34`，`caxa_helper.exe` SHA-256 `8b6abb0b90334ad43dce801588d469ddadd939a8fed844c6f14451c41434019e`。
+- **离线验证结果**：
+  - `python -m compileall -q app tests`：通过；
+  - `test_helper_confirmation_guards`（`8` 项）+ `test_uploader_rules`（`58` 项）：`66` 项全部通过；
+  - 边界/C# 源码验收 `boundary_acceptance.py`：`9` 项全部通过；
+  - 全量离线单元测试 `python -m unittest discover -s tests -p "test_*.py" -q`：**`371` 项通过（`skipped=2`）**。
+  - 待现场验证：工作机拉取最新分支（含本地设计树性能优化如需一并发布请先推送合流）并重打包 EXE 分发给李秋雨等同事，实测旧图纸升版只追加 1 个版次、不再叠出多余版次或触发循环引用报错。
 ## 3. 真机验证状态矩阵
 
 下表区分**历史版本已在工作机/抓包验证过的功能**与**在 `79e5c28` 修改后仍待工作机小批验证的内容**：

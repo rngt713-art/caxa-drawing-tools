@@ -135,6 +135,13 @@ class HelperConfirmationGuardTests(unittest.TestCase):
         self.assertIn("PostMessageW", btn_body)
         self.assertNotIn("SendMessageTimeoutPtr", btn_body)
 
+        imp_start = source.index("// 2) “导入文件确认对话框”")
+        imp_end = source.index("static AutomationElement FindAutomationElement(", imp_start)
+        imp_body = source[imp_start:imp_end]
+        self.assertIn("importClickedSeq != uploadSequence", imp_body)
+        self.assertIn("IsWindowEnabled(dlg)", imp_body)
+        self.assertIn("importClickedSeq = uploadSequence;", imp_body)
+
 
 HARNESS = """
 using System;

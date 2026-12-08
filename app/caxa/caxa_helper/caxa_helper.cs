@@ -7274,6 +7274,7 @@ class CaxaHelper
             DateTime dupNextRetryAt = DateTime.MinValue;
             string lastDupSkip = "";
             IntPtr lastImport = IntPtr.Zero;
+            int importClickedSeq = -1;
             IntPtr lastSameUserLogin = IntPtr.Zero;
             int lastUploadSequence = -1;
             int ticks = 0;
@@ -7416,18 +7417,27 @@ class CaxaHelper
                         lastDup = IntPtr.Zero;
                     }
 
-                    // 2) “导入文件确认对话框”：同样只在请求作用域内处理
+                    // 2) “导入文件确认对话框”：同样只在请求作用域内处理，且每次上传最多触发一次“确定”，
+                    // 防止窗口句柄重建或禁用态时重复投递造成 CAXA OnOK 重入写入多版次。
                     IntPtr dlg = FindOwnedWindowByTitle("导入文件确认对话框");
-                    if (dlg != IntPtr.Zero && dlg != lastImport)
+                    if (dlg != IntPtr.Zero && dlg != lastImport && importClickedSeq != uploadSequence)
                     {
                         uint dlgPid;
                         GetWindowThreadProcessId(dlg, out dlgPid);
-                        if (IsAutoTargetAllowed(dlgPid))
+                        bool dlgEnabled = false;
+                        try { dlgEnabled = IsWindowEnabled(dlg); } catch { }
+                        if (IsAutoTargetAllowed(dlgPid) && dlgEnabled)
                         {
                             lastImport = dlg;
                             string importChildren = DescribeChildren(dlg);
                             bool okBtn = ClickDialogPrimaryButton(dlg, "确定");
-                            ConfirmLog("“导入文件确认对话框” pid=" + dlgPid
+                            if (okBtn)
+                            {
+                                importClickedSeq = uploadSequence;
+                            }
+                            ConfirmLog("“导入文件确认对话框” hwnd=" + dlg
+                                       + " pid=" + dlgPid
+                                       + " seq=" + uploadSequence
                                        + " 控件=" + importChildren
                                        + " 确定点击=" + okBtn);
                         }

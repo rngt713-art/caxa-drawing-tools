@@ -21,6 +21,14 @@
 
 ## 当前 Qt6 预览分支（2026-12-08 合并交接）
 
+### 远端新增修复 `22a2c30`
+
+- 远端确认同一图纸重复写入多版次的根因是旧版
+  `ClickDialogPrimaryButton` 连续同步重入导入确认框；`a02aa07` 已改为单次
+  非阻塞 `PostMessageW`，`22a2c30` 再增加按 `_uploadSequence` 隔离的
+  `importClickedSeq` 单次点击锁和 `IsWindowEnabled(dlg)` 守卫。
+- 已保留远端新增的静态守卫回归；合并后以本地重新编译的 helper 指纹为准。
+
 - **工作区路径**：
   `C:\Users\user\Documents\Codex\2026-11-04\bang\release\caxa-drawing-tools\work\qt6-preview`
 - **当前分支与基线**：`feat/qt6-frontend`。本地 `12e024d` 包含 W30 完整目录定位
@@ -75,10 +83,11 @@
   归属/借用文档沿用设计树绿色/橙色关系色。
 - 上传页只有手工借用计划、没有待上传 PDF 时，“开始上传”自动走关系专用流程，
   不要求文件，也不新增入口。
-- 新文档重复版次问题仍未定性：现场最终判定成功，单张 P03 工艺文档在 11 秒
-  内产生 `a/a.1/a.2/a.3` 四个版次，但现场没有观察到追加版次对话框。低层
-  `InputFileToPart` 的多类回退是候选路径，现已收窄为只调用目标类并禁止在
-  结果不明时换类重放；仍需新 trace 区分 helper 重试与 CAXA API 内部重复写入。
+- **同文档重复版次问题已定性（2026-12-08 更新）**：早期（2026-12-04）曾怀疑低层
+  `InputFileToPart` 换类回退或 CAXA 内部重复写入，现经 `a02aa07` + 2026-12-08 李秋雨新包
+  (`CAXA-诊断包-20261208_152311.zip`) 与 12-07 闫戎包对照实证，确认为旧版 `ClickDialogPrimaryButton`
+  对「导入文件确认对话框」的 3 级 `SendMessageTimeoutPtr` 同步超时穿透重入（弹出双嵌套重复框），
+  现已通过异步 `PostMessageW`（`a02aa07`）与 `importClickedSeq` 单次锁 + `IsWindowEnabled` 校验彻底封堵。
 - 打包导出记忆 `last_export_dir`，并新增默认勾选的“只导出最新版本”；同图号
   多条记录按创建时间/版次/Object ID 取舍。
 - 关键能力：PySide6 上传/查询页、逐级设计树、账号隔离 SQLite 缓存、查询结果
