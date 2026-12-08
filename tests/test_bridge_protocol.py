@@ -103,6 +103,7 @@ class BridgeProtocolTests(unittest.TestCase):
             "download_document_version",
             "drawing_workflows",
             "find_products_by_part",
+            "part_parents_sql",
         ):
             with self.subTest(name=name):
                 self.assertIn(name, bridge_module.READ_COMMANDS)

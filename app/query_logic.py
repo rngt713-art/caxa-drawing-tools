@@ -205,6 +205,52 @@ def normalize_navigation(payload: dict) -> dict:
     }
 
 
+def build_owner_chain_to_roots(
+    target_id: int,
+    target_identity: str,
+    root_ids: Iterable[int],
+    parent_rows_provider,
+) -> list[tuple[int, str]]:
+    """Build a target-to-product-root ownership chain, stopping at a root part."""
+    target = _int_id(target_id)
+    roots = {
+        _int_id(value)
+        for value in (root_ids or ())
+        if _int_id(value) > 0
+    }
+    if target <= 0 or not roots:
+        return []
+    chain = [(target, _text(target_identity))]
+    seen = {target}
+    while chain[-1][0] not in roots:
+        rows = parent_rows_provider(chain[-1][0]) or []
+        own_rows = []
+        for raw in rows:
+            if not isinstance(raw, dict) or bool(raw.get("reference")):
+                continue
+            parent_id = _int_id(raw.get("parent_id") or raw.get("object_id"))
+            if parent_id <= 0 or parent_id in seen:
+                continue
+            own_rows.append(
+                (
+                    parent_id,
+                    _text(raw.get("parent_identity") or raw.get("identity")),
+                )
+            )
+        unique = {}
+        for parent_id, parent_identity in own_rows:
+            unique.setdefault(parent_id, parent_identity)
+        if len(unique) != 1:
+            return []
+        parent_id, parent_identity = next(iter(unique.items()))
+        chain.append((parent_id, parent_identity))
+        seen.add(parent_id)
+        if len(chain) > 64:
+            return []
+    chain.reverse()
+    return chain
+
+
 def _part_label(identity: str, name: str, prefix: str = "") -> str:
     details = " ".join(value for value in (_text(identity), _text(name)) if value)
     return (prefix + " " + details).strip() if prefix else details

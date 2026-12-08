@@ -14,8 +14,9 @@
      `CxDalDatabaseMgr`/`CxDalDatabase` 只读连接，用于提高设计树读取性能。
    - 只允许代码内固定的 `SELECT` 查询；参数必须来自已校验的整数 Object ID
      或固定枚举，不得接受任意 SQL、表名或用户拼接语句。
-   - 当前只读例外仅限设计树查询命令 `part_children_sql` 和 Part 搜索命令
-     `search_parts_sql`；新增查询入口必须逐项验证并写入本文。
+   - 当前只读例外仅限设计树查询命令 `part_children_sql`、Part 父链查询命令
+     `part_parents_sql` 和 Part 搜索命令 `search_parts_sql`；新增查询入口必须
+     逐项验证并写入本文。
    - 不得读取、记录、回显或保存 `DBCfg.xml` 中的数据库密码；密码解密和连接
      必须由 CAXA DLL 内部完成。
    - 只读 SQL 不可用时回退到 EAP 查询。
@@ -400,3 +401,6 @@
   仍按需从 CAXA 读取真实路径。
 - 上传页显示设计树时应后台预热只读 helper 会话；预检完成只允许刷新一次上传
   计划树并触发一次设计树定位，避免重复远端导航。
+- 无缓存定位不得通过短图号的 EAP“包含”查询推断原件，也不得越过产品根零件继续
+  向上查询不存在的 Part。定位链必须以产品根零件为停止点，并使用固定只读
+  `part_parents_sql` 获取非借用归属父级；SQL 不可用时才回退 EAP。

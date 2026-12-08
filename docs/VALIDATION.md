@@ -569,6 +569,32 @@
   `CAXA-Drawing-Uploader-Qt6-Preview.exe`
   `077453f3b5c01e40a6b7302fc5ded836c384a9bca14307e756c49d9460078c6d`。
 
+### 2.26 2026-12-08 无缓存设计树定位失败与性能
+
+- 现场：查询 `05.05.10.0001` 已找到 Part `22565` 和真实归属上级
+  `05.05.10 模具`，但定位设计树报“未找到图号 05 的原件”。
+- 根因：
+  - `query_part_navigation` 用 EAP `IdentityNo OP_Contain` 取前 500 条后筛精确图号；
+    短图号 `05` 很容易被大量包含结果截断。
+  - 定位父链对每一级祖先再次执行完整 `query_part_navigation`，且没有在产品根
+    Part 处停止，导致不必要的 EAP 往返和错误。
+- 修复：
+  - 精确零件选择优先调用固定只读 `search_parts_sql`，EAP 仅作回退。
+  - 新增固定只读 `part_parents_sql`，按 Part ID 从
+    `T_PartPartLink + T_Part` 返回父级和借用标志。
+  - `build_owner_chain_to_roots()` 在 Product 根 Part 立即停止，再由
+    `part_children_sql` 向下展开；查询页和上传页设计树共用。
+- 验证：`compileall` 通过；全量离线单测 **`378` 项通过**；外部验收
+  **`79` 项全部通过**；helper x86 编译通过。当前本机配置登录返回 false，
+  未完成现场只读 SQL 探针。
+- helper 指纹：
+  `caxa_helper.cs` `f60f624515ff1f5b6189c5b5c17a114a6e2f3c60aa923383e87e8b81cc225b4f`；
+  `caxa_helper.exe` `5caa9ae1a78bd288da0579c95b7fe055e4d4e63ec7628a2fe9d3c9bf09580663`。
+- preview.26 已通过 12 秒启动冒烟：
+  `CAXA-Drawing-Uploader-Qt6-Preview.exe`
+  `8959da8075d9397990d5f4bcaf493136ccd8fdc1389ac07aaf69f576a311b7bd`。
+- 现场仍需用 `05.05.10.0001` 和另一个未缓存账号复测，并记录定位耗时。
+
 ## 3. 真机验证状态矩阵
 
 下表区分**历史版本已在工作机/抓包验证过的功能**与**在 `79e5c28` 修改后仍待工作机小批验证的内容**：

@@ -3038,36 +3038,36 @@ class QtQueryPage(QWidget):
             if target_id <= 0:
                 raise QueryServiceError("无法确定要定位的零件")
 
-            chain = [(target_id, identity)]
+            identity_by_id = {target_id: identity}
+            preferred_identity = ""
             if preferred_parent_id > 0 and navigation is not None:
-                parent = navigation.get("part") or {}
-                parent_identity = str(parent.get("identity") or "").strip()
-                if parent_identity:
-                    chain.append((preferred_parent_id, parent_identity))
-            current_id, current_identity = chain[-1]
-            while current_identity:
-                nav = service.navigate(current_identity)
-                parents = (
-                    nav.get("own_parents")
-                    or nav.get("borrow_parents")
-                    or []
-                )
-                if not parents:
-                    break
-                parent = parents[0]
-                parent_id = int(parent.get("parent_id") or 0)
-                parent_identity = str(
-                    parent.get("parent_identity") or ""
+                preferred_identity = str(
+                    (navigation.get("part") or {}).get("identity") or ""
                 ).strip()
-                if (
-                    parent_id <= 0
-                    or not parent_identity
-                    or parent_id in {value[0] for value in chain}
-                ):
-                    break
-                chain.append((parent_id, parent_identity))
-                current_id, current_identity = chain[-1]
-            chain.reverse()
+                if preferred_identity:
+                    identity_by_id[preferred_parent_id] = preferred_identity
+
+            def parent_rows(part_id: int) -> list[dict[str, Any]]:
+                try:
+                    rows = service.part_parents_sql(part_id)
+                except QueryCancelledError:
+                    raise
+                except Exception:
+                    identity_for_part = identity_by_id.get(part_id, "")
+                    if not identity_for_part:
+                        return []
+                    nav = service.navigate(identity_for_part)
+                    rows = list(nav.get("own_parents") or [])
+                for row in rows:
+                    if not isinstance(row, dict):
+                        continue
+                    parent_id = int(row.get("parent_id") or 0)
+                    parent_identity = str(
+                        row.get("parent_identity") or ""
+                    ).strip()
+                    if parent_id > 0 and parent_identity:
+                        identity_by_id[parent_id] = parent_identity
+                return rows
 
             for product in product_contexts:
                 product_id = int(product.get("product_id") or 0)
@@ -3091,7 +3091,23 @@ class QtQueryPage(QWidget):
                     int(r.get("object_id") or r.get("part_id") or 0)
                     for r in roots
                 }
-                if chain[0][0] not in root_ids:
+                chain_base_id = (
+                    preferred_parent_id if preferred_parent_id > 0 else target_id
+                )
+                chain_base_identity = identity_by_id.get(chain_base_id, identity)
+                chain = query_logic.build_owner_chain_to_roots(
+                    chain_base_id,
+                    chain_base_identity,
+                    root_ids,
+                    parent_rows,
+                )
+                if (
+                    preferred_parent_id > 0
+                    and chain
+                    and target_id not in {value[0] for value in chain}
+                ):
+                    chain.append((target_id, identity))
+                if not chain or chain[0][0] not in root_ids:
                     continue
 
                 parent_node = product_node

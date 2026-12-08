@@ -58,6 +58,41 @@ class QueryLogicTests(unittest.TestCase):
             "A_B_图纸.pdf",
         )
 
+    def test_owner_chain_stops_at_product_root_without_querying_above(self):
+        queried = []
+
+        def parents(part_id):
+            queried.append(part_id)
+            return {
+                22565: [{
+                    "parent_id": 22000,
+                    "parent_identity": "05.05.10",
+                    "reference": False,
+                }],
+                22000: [{
+                    "parent_id": 20000,
+                    "parent_identity": "05",
+                    "reference": False,
+                }],
+            }.get(part_id, [])
+
+        chain = query_logic.build_owner_chain_to_roots(
+            22565,
+            "05.05.10.000101",
+            {20000},
+            parents,
+        )
+
+        self.assertEqual(
+            chain,
+            [
+                (20000, "05"),
+                (22000, "05.05.10"),
+                (22565, "05.05.10.000101"),
+            ],
+        )
+        self.assertEqual(queried, [22565, 22000])
+
     def navigation(self):
         return {
             "part": {
@@ -361,6 +396,18 @@ class FakeBridge:
                     },
                 ],
             }
+        if command["cmd"] == "part_parents_sql":
+            return {
+                "ok": True,
+                "parents": [
+                    {
+                        "parent_id": 22000,
+                        "parent_identity": "05.05.10",
+                        "parent_name": "模具",
+                        "reference": False,
+                    }
+                ],
+            }
         if command["cmd"] == "download_document_version":
             output = command["output_dir"]
             path = os.path.join(output, "测试图纸.PDF")
@@ -496,6 +543,34 @@ class QueryServiceTests(unittest.TestCase):
             "01.21.01.SFD2-17-01",
         )
         self.assertEqual(bridge.calls[0][0]["cmd"], "search_parts_sql")
+
+    def test_part_parents_sql_normalizes_fixed_readonly_result(self):
+        with _support.temp_dir("query_parents_") as cache_root:
+            bridge = FakeBridge()
+            service = CaxaQueryService(
+                bridge_factory=lambda: bridge,
+                cache_root=cache_root,
+            )
+            service.connect(
+                {
+                    "server_ip": "offline.invalid",
+                    "server_port": 8900,
+                    "user": "query-user",
+                    "password": "",
+                }
+            )
+            parents = service.part_parents_sql(22565)
+            service.close()
+        self.assertEqual(
+            parents,
+            [{
+                "parent_id": 22000,
+                "parent_identity": "05.05.10",
+                "parent_name": "模具",
+                "reference": False,
+            }],
+        )
+        self.assertEqual(bridge.calls[-1][0]["cmd"], "part_parents_sql")
 
     def test_query_session_is_independent_and_download_uses_explicit_cache(self):
         with _support.temp_dir("query_") as cache_root:

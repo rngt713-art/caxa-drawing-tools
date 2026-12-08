@@ -1805,31 +1805,35 @@ class UploadDesignTreePanel(QFrame):
             if part_id > 0 and resolved_id != part_id:
                 raise QueryServiceError("CAXA 返回的原件与选定零件不一致：%s" % code)
 
-            chain = [(resolved_id, resolved_ident)]
-            cur_ident = resolved_ident
-            while cur_ident:
-                cur_nav = nav if cur_ident == resolved_ident else service.navigate(cur_ident)
-                parents = cur_nav.get("own_parents") or cur_nav.get("borrow_parents") or []
-                if not parents:
-                    break
-                parent = parents[0]
-                parent_id = int(parent.get("parent_id") or 0)
-                parent_ident = str(parent.get("parent_identity") or "").strip()
-                if (
-                    parent_id <= 0
-                    or not parent_ident
-                    or parent_id in {entry[0] for entry in chain}
-                ):
-                    break
-                chain.append((parent_id, parent_ident))
-                cur_ident = parent_ident
-            chain.reverse()
-
             def _part_children(pid: int) -> list[dict]:
                 try:
                     return service.part_children_sql(pid)
                 except Exception:
                     return service.part_children(pid)
+
+            identity_by_id = {resolved_id: resolved_ident}
+
+            def parent_rows(part_id: int) -> list[dict[str, Any]]:
+                try:
+                    rows = service.part_parents_sql(part_id)
+                except QueryCancelledError:
+                    raise
+                except Exception:
+                    identity_for_part = identity_by_id.get(part_id, "")
+                    if not identity_for_part:
+                        return []
+                    parent_nav = service.navigate(identity_for_part)
+                    rows = list(parent_nav.get("own_parents") or [])
+                for row in rows:
+                    if not isinstance(row, dict):
+                        continue
+                    parent_id = int(row.get("parent_id") or 0)
+                    parent_ident = str(
+                        row.get("parent_identity") or ""
+                    ).strip()
+                    if parent_id > 0 and parent_ident:
+                        identity_by_id[parent_id] = parent_ident
+                return rows
 
             for prod in product_contexts:
                 pid = int(prod.get("product_id") or 0)
@@ -1849,6 +1853,20 @@ class UploadDesignTreePanel(QFrame):
                     cache.replace_product_roots([prod_node], roots)
                     if cache.node(root_node) is None:
                         continue
+                else:
+                    roots = service.product_root_parts(pid)
+                root_ids = {
+                    int(row.get("object_id") or row.get("part_id") or 0)
+                    for row in roots
+                }
+                chain = query_logic.build_owner_chain_to_roots(
+                    resolved_id,
+                    resolved_ident,
+                    root_ids,
+                    parent_rows,
+                )
+                if not chain or chain[0][0] not in root_ids:
+                    continue
                 parent_node = prod_node
                 for idx, (cid, _cident) in enumerate(chain):
                     cur_node = design_tree.part_node_id(parent_node, cid)

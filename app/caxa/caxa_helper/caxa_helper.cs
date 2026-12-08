@@ -2544,6 +2544,87 @@ class CaxaHelper
         }
     }
 
+    static Dictionary<string, object> CmdPartParentsSql(
+        Dictionary<string, object> a)
+    {
+        if (_svc == null || !_svc.HasLogin) return Err("not logged in");
+        int partId = Convert.ToInt32(a["part_id"]);
+        if (partId <= 0) return Err("part_id must be positive");
+        var engine = CAXA.A5.EAP.CommonLibrary.EAPLibEngine.Instance;
+        var session = engine != null ? engine.CurSession : null;
+        if (session == null) return Err("session unavailable");
+        string sql =
+            "SELECT a.OBJ_ID AS LINK_ID,ISNULL(a.SerialNO,-1) AS SERIAL_NO," +
+            "a.reference," +
+            "b.OBJ_ID AS PARENT_ID,b.IdentityNo AS PARENT_IDENTITY," +
+            "b.name AS PARENT_NAME " +
+            "FROM T_PartPartLink a WITH (NOLOCK) " +
+            "INNER JOIN T_Part b WITH (NOLOCK) " +
+            "ON a.ROLEA_ID=b.OBJ_ID AND a.ROLEA_CLASS_ID=b.CLASS_ID " +
+            "WHERE a.ROLEB_ID=" + partId + " AND a.ROLEB_CLASS_ID=1019 " +
+            "AND a.Recycle_ID=0 AND a.Qualification_ID=0 " +
+            "AND b.Recycle_ID=0 " +
+            "ORDER BY ISNULL(a.SerialNO,-1),a.OBJ_ID";
+        var timer = Stopwatch.StartNew();
+        try
+        {
+            var database = GetDesignTreeDatabase(session);
+            try
+            {
+                database.initialize_sql(sql);
+                database.execute_sql();
+            }
+            catch
+            {
+                CloseDesignTreeDatabase();
+                database = GetDesignTreeDatabase(session);
+                database.initialize_sql(sql);
+                database.execute_sql();
+            }
+            var rows = new List<Dictionary<string, object>>();
+            while (!database.is_eof())
+            {
+                bool reference = false;
+                try { reference = ParseReferenceFlag(database.get_field("reference")); }
+                catch { }
+                int serialNo = -1;
+                try { serialNo = Convert.ToInt32(database.get_field("SERIAL_NO")); }
+                catch { }
+                rows.Add(new Dictionary<string, object>
+                {
+                    { "parent_id",
+                        Convert.ToInt32(database.get_field("PARENT_ID")) },
+                    { "parent_identity",
+                        Convert.ToString(
+                            database.get_field("PARENT_IDENTITY")) ?? "" },
+                    { "parent_name",
+                        Convert.ToString(
+                            database.get_field("PARENT_NAME")) ?? "" },
+                    { "reference", reference },
+                    { "link_id",
+                        Convert.ToInt32(database.get_field("LINK_ID")) },
+                    { "serial_no", serialNo }
+                });
+                database.move_next();
+            }
+            timer.Stop();
+            return Ok(new Dictionary<string, object>
+            {
+                { "part_id", partId },
+                { "parents", rows.Cast<object>().ToList() },
+                { "count", rows.Count },
+                { "source", "caxa_dal_readonly" },
+                { "elapsed_ms", timer.ElapsedMilliseconds }
+            });
+        }
+        catch (Exception ex)
+        {
+            timer.Stop();
+            CloseDesignTreeDatabase();
+            return Err("part parents query error: " + ex.Message);
+        }
+    }
+
     static Dictionary<string, object> BuildPartChildRow(int partId, object raw)
     {
         var link = raw as
@@ -4919,10 +5000,32 @@ class CaxaHelper
         var timing = new Dictionary<string, object>();
         var watch = Stopwatch.StartNew();
         long marked = 0;
-        var candidatesResponse = CmdQueryParts(new Dictionary<string, object>
+        Dictionary<string, object> candidatesResponse = null;
+        try
         {
-            { "keyword", identity }
-        });
+            candidatesResponse = CmdSearchPartsSql(
+                new Dictionary<string, object>
+                {
+                    { "keyword", identity },
+                    { "limit", 50 },
+                    { "mode", "code" }
+                });
+        }
+        catch
+        {
+            candidatesResponse = null;
+        }
+        if (candidatesResponse == null ||
+            !Convert.ToBoolean(candidatesResponse["ok"]) ||
+            !candidatesResponse.ContainsKey("items") ||
+            candidatesResponse["items"] == null ||
+            ((System.Collections.ICollection)candidatesResponse["items"]).Count == 0)
+        {
+            candidatesResponse = CmdQueryParts(new Dictionary<string, object>
+            {
+                { "keyword", identity }
+            });
+        }
         timing["query_candidates_ms"] = watch.ElapsedMilliseconds - marked;
         marked = watch.ElapsedMilliseconds;
         if (!Convert.ToBoolean(candidatesResponse["ok"]))
@@ -6558,6 +6661,8 @@ class CaxaHelper
                                 case "part_children": resp = CmdPartChildren(req); break;
                                 case "part_children_sql":
                                     resp = CmdPartChildrenSql(req); break;
+                                case "part_parents_sql":
+                                    resp = CmdPartParentsSql(req); break;
                                 case "part_children_page":
                                     resp = CmdPartChildrenPage(req); break;
                                 case "create_part": resp = CmdCreatePart(req); break;

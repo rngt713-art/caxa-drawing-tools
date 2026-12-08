@@ -588,6 +588,27 @@ class CaxaQueryService:
             if isinstance(value, dict)
         ]
 
+    def part_parents_sql(self, part_id: int) -> list[dict]:
+        response = self._call(
+            {
+                "cmd": "part_parents_sql",
+                "part_id": int(part_id),
+            },
+            timeout=15.0,
+            idempotent=False,
+        )
+        parents = []
+        for raw in response.get("parents") or []:
+            if not isinstance(raw, dict):
+                continue
+            row = dict(raw)
+            row["parent_id"] = int(row.get("parent_id") or 0)
+            row["parent_identity"] = str(row.get("parent_identity") or "").strip()
+            row["parent_name"] = str(row.get("parent_name") or "").strip()
+            row["reference"] = bool(row.get("reference"))
+            parents.append(row)
+        return parents
+
     def part_children_sql_page(
         self,
         part_id: int,
