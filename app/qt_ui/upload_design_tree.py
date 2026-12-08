@@ -470,6 +470,7 @@ class UploadDesignTreePanel(QFrame):
         self._sync_request = 0
         self._child_request = 0
         self._locate_request = 0
+        self._preconnect_key: tuple[str, int, str, str] | None = None
         self._sort_mode = "ascii_asc"
 
         self._plan_items: list[dict] = []
@@ -608,7 +609,68 @@ class UploadDesignTreePanel(QFrame):
         self._ensure_cache(settings)
         if sync_if_stale and self._cache is not None and self._cache.is_stale():
             self.refresh_tree(force=True)
+        else:
+            self.warm_connection(settings)
         return True
+
+    def warm_connection(self, settings: dict[str, Any] | None = None) -> None:
+        """Start the read-only helper session before the first expand/select."""
+        if self._closed:
+            return
+        try:
+            cfg = settings if settings is not None else self._query_settings()
+        except QueryServiceError:
+            return
+        key = (
+            str(cfg.get("server_ip") or ""),
+            int(cfg.get("server_port") or 0),
+            str(cfg.get("user") or ""),
+            str(cfg.get("password") or ""),
+        )
+        if key == self._preconnect_key:
+            return
+        self._preconnect_key = key
+
+        def worker():
+            self._service_instance().connect(cfg)
+            return key
+
+        def done(result):
+            if self._closed or result != self._preconnect_key:
+                return
+
+        def error(_exc):
+            if self._closed or key != self._preconnect_key:
+                return
+            self._preconnect_key = None
+
+        run_in_daemon(
+            worker,
+            on_result=done,
+            on_error=error,
+            parent=self,
+            name="caxa-upload-tree-preconnect",
+        )
+
+    def apply_precheck_info(self, info: dict[str, Any] | None) -> dict[str, int]:
+        """Seed confirmed machine nodes and warm the helper after precheck."""
+        if self._closed or not isinstance(info, dict):
+            return {"folders": 0, "products": 0, "parts": 0}
+        try:
+            settings = self._query_settings()
+        except QueryServiceError:
+            return {"folders": 0, "products": 0, "parts": 0}
+        self._ensure_cache(settings)
+        cache = self._cache
+        if cache is None:
+            return {"folders": 0, "products": 0, "parts": 0}
+        seeded = cache.merge_precheck_machine_nodes(
+            info.get("machine_products") or ()
+        )
+        if any(int(value or 0) > 0 for value in seeded.values()):
+            self._render_tree(preserve_expanded=True)
+        self.warm_connection(settings)
+        return seeded
 
     def _ensure_cache(self, settings: dict[str, Any]) -> None:
         target = design_tree.account_cache_path(settings)

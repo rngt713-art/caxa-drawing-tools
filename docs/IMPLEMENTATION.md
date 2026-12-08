@@ -338,6 +338,16 @@ app/
   入口，均不接受任意 SQL、表名或数据库连接参数。连接由
   `CxDalDatabaseMgr` 从 CAXA 自身配置建立，helper 不读取、记录或保存数据库
   密码。不得把该例外扩展到写入或通用查询接口。
+- 上传页右侧设计树复用同一 `DesignTreeCache` 账号缓存。预检完成后
+  `apply_precheck_info()` 调用 `merge_precheck_machine_nodes()`，把已知的
+  ProductFolder、Product 和整机 Part 增量合并；合并保留原有同级节点，新节点
+  标记为 `partial`，展开时仍按正常懒加载补齐完整兄弟集合。
+- 上传页显示设计树时由 `warm_connection()` 后台预连接 `CaxaQueryService`，
+  避免第一次展开或选中上传行时再承担 helper 登录耗时。预检回调删除重复的
+  `refresh_tree()`，一次计划刷新同时完成预计新增覆盖层和定位。
+- 预检信息用于已有原件/预计新增判断、挂接父级、计划节点和已知机器树节点；
+  普通已有零件若只有图号与 Part ID、无法确认产品目录与父级链，仍保留按需
+  `navigate` 的真实路径回退，禁止根据图号猜测缓存位置。
 
 ## 11. 上传前预计挂接上级
 

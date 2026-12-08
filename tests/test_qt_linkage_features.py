@@ -1124,6 +1124,39 @@ class TestUploadSideDesignTreeLinkage(unittest.TestCase, _IsolatedEnvMixin):
         self.assertEqual(res_new_machine["anchor_kind"], "folder")
         self.assertEqual(res_new_machine["anchor_folder"], "03 系列/测试系列")
 
+    def test_precheck_completion_refreshes_plan_once_and_seeds_tree(self):
+        page = QtUploadPage()
+        info = {
+            "checked_relations": 0,
+            "own_count": 0,
+            "borrow_count": 0,
+            "machine_products": [],
+            "process_parents": [],
+            "existing_original_items": [],
+            "existing_relation_items": [],
+            "borrow_conversion_codes": [],
+            "missing_link_children": [],
+            "missing_borrow_positions": [],
+            "duplicate_existing_parts": [],
+            "planned_parent_items": [],
+            "planned_parent_warnings": [],
+        }
+        try:
+            with (
+                patch.object(page, "refresh_tree") as refresh,
+                patch.object(
+                    page.side_design_tree,
+                    "apply_precheck_info",
+                ) as seed_cache,
+                patch("qt_ui.upload_page.QMessageBox"),
+            ):
+                page._on_precheck_done({}, info)
+            self.assertEqual(refresh.call_count, 1)
+            seed_cache.assert_called_once_with(page._last_precheck_info)
+        finally:
+            page.shutdown()
+            page.deleteLater()
+
     def test_mainwindow_routes_view_uploaded_version_to_query_tab(self):
         win = qt_main.MainWindow()
         try:

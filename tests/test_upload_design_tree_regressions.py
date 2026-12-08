@@ -170,6 +170,74 @@ class UploadDesignTreeRegressionTests(unittest.TestCase):
         data = parent.data(0, Qt.ItemDataRole.UserRole)
         self.assertEqual((data["object_id"], data["identity"]), (101, "LEGACY-PRODUCT"))
 
+    def test_precheck_machine_seed_preserves_existing_siblings(self):
+        self._seed_parts()
+        folder_node = design_tree.folder_node_id(self.folder)
+        product_node = design_tree.product_node_id(101, self.folder)
+        root_part_node = design_tree.part_node_id(product_node, self.root_part_id)
+
+        seeded = self.cache.merge_precheck_machine_nodes([
+            {
+                "code": "03.TEST.002",
+                "identity": "03.TEST.002",
+                "product_id": 202,
+                "product_name": "新增确认产品",
+                "part_id": 62,
+                "part_exists": True,
+                "folder": self.folder,
+            }
+        ])
+
+        self.assertEqual(seeded, {"folders": 0, "products": 1, "parts": 1})
+        product_ids = {
+            int(row.get("object_id") or 0)
+            for row in self.cache.children(folder_node)
+            if row.get("kind") == "product"
+        }
+        self.assertEqual(product_ids, {101, 202})
+        self.assertIsNotNone(self.cache.node(root_part_node))
+        seeded_product = design_tree.product_node_id(202, self.folder)
+        self.assertIsNotNone(
+            self.cache.node(design_tree.part_node_id(seeded_product, 62))
+        )
+
+    def test_apply_precheck_info_seeds_cache_and_warms_helper(self):
+        info = {
+            "machine_products": [
+                {
+                    "code": self.machine,
+                    "identity": self.machine,
+                    "product_id": 303,
+                    "product_name": "预检产品",
+                    "part_id": 73,
+                    "part_exists": True,
+                    "folder": self.folder,
+                }
+            ]
+        }
+        with patch.object(
+            upload_design_tree,
+            "run_in_daemon",
+            side_effect=self._run_inline,
+        ):
+            seeded = self.panel.apply_precheck_info(info)
+
+        self.assertEqual(seeded["products"], 1)
+        self.assertEqual(seeded["parts"], 1)
+        self.assertIsNotNone(
+            self.cache.node(
+                design_tree.part_node_id(
+                    design_tree.product_node_id(303, self.folder),
+                    73,
+                )
+            )
+        )
+        self.assertEqual(self.service.connect.call_count, 1)
+        connected = self.service.connect.call_args.args[0]
+        self.assertEqual(connected["server_ip"], self.settings["server_ip"])
+        self.assertEqual(connected["server_port"], self.settings["server_port"])
+        self.assertEqual(connected["user"], self.settings["user"])
+
     def test_search_prefers_exact_code_and_prompts_for_ambiguous_name(self):
         self._seed_parts()
         other = self.panel._expand_node_preserving_others(

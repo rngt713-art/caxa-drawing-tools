@@ -869,6 +869,251 @@ class DesignTreeCache:
                 raise
         return {"product_nodes": len(product_nodes), "parts": len(part_rows)}
 
+    def merge_precheck_machine_nodes(
+        self,
+        machine_products: Iterable[dict],
+    ) -> dict:
+        """Merge precheck-confirmed machine folders/products/parts into the cache.
+
+        The merge is additive: existing sibling products and root parts are kept.
+        Newly seeded containers are marked ``partial`` so normal lazy loading
+        still fetches the complete sibling set from CAXA when expanded.
+        """
+        rows = [
+            dict(value)
+            for value in (machine_products or ())
+            if isinstance(value, dict)
+        ]
+        now = int(time.time())
+        counts = {"folders": 0, "products": 0, "parts": 0}
+
+        with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                root = connection.execute(
+                    "SELECT 1 FROM nodes WHERE node_id=?",
+                    (ROOT_NODE_ID,),
+                ).fetchone()
+                if root is None:
+                    connection.execute(
+                        "INSERT INTO nodes("
+                        "node_id,parent_id,kind,object_id,identity,name,reference,"
+                        "sort_key,data_json,updated_at,children_state,children_total,"
+                        "children_updated_at"
+                        ") VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        (
+                            ROOT_NODE_ID,
+                            None,
+                            "root",
+                            0,
+                            "",
+                            ROOT_NODE_LABEL,
+                            0,
+                            "",
+                            json.dumps({"kind": "root"}, ensure_ascii=False),
+                            now,
+                            "partial",
+                            0,
+                            0,
+                        ),
+                    )
+
+                def ensure_folder_path(raw_path) -> str:
+                    path = _normalize_folder_path(raw_path)
+                    if not path:
+                        return ""
+                    parent_id = ROOT_NODE_ID
+                    parts: list[str] = []
+                    for part in path.split("/"):
+                        parts.append(part)
+                        current_path = "/".join(parts)
+                        node_id = folder_node_id(current_path)
+                        existing = connection.execute(
+                            "SELECT 1 FROM nodes WHERE node_id=?",
+                            (node_id,),
+                        ).fetchone()
+                        if existing is None:
+                            data = {
+                                "kind": "folder",
+                                "path": current_path,
+                                "name": part,
+                            }
+                            connection.execute(
+                                "INSERT INTO nodes("
+                                "node_id,parent_id,kind,object_id,identity,name,"
+                                "reference,sort_key,data_json,updated_at,"
+                                "children_state,children_total,children_updated_at"
+                                ") VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                                (
+                                    node_id,
+                                    parent_id,
+                                    "folder",
+                                    0,
+                                    current_path,
+                                    part,
+                                    0,
+                                    current_path.casefold(),
+                                    json.dumps(data, ensure_ascii=False),
+                                    now,
+                                    "partial",
+                                    0,
+                                    0,
+                                ),
+                            )
+                            counts["folders"] += 1
+                        parent_id = node_id
+                    return parent_id
+
+                for value in rows:
+                    candidate_paths = value.get("product_folder_paths") or ()
+                    if isinstance(candidate_paths, str):
+                        candidate_paths = [candidate_paths]
+                    folder_path = _normalize_folder_path(
+                        value.get("folder")
+                        or value.get("requested_folder")
+                        or next(
+                            (
+                                path
+                                for path in candidate_paths
+                                if _normalize_folder_path(path)
+                            ),
+                            "",
+                        )
+                    )
+                    folder_node = ensure_folder_path(folder_path)
+                    product_id = int(value.get("product_id") or 0)
+                    if product_id <= 0 or not folder_node:
+                        continue
+
+                    product_node = product_node_id(product_id, folder_path)
+                    existing_product = connection.execute(
+                        "SELECT children_state, children_total, children_updated_at "
+                        "FROM nodes WHERE node_id=?",
+                        (product_node,),
+                    ).fetchone()
+                    product_identity = _text(
+                        value.get("identity") or value.get("code")
+                    )
+                    product_name = _text(
+                        value.get("product_name") or value.get("name")
+                    )
+                    product_data = dict(value)
+                    product_data.update(
+                        {
+                            "kind": "product",
+                            "product_id": product_id,
+                            "product_identity": product_identity,
+                            "product_name": product_name,
+                            "folder_paths": [folder_path],
+                        }
+                    )
+                    connection.execute(
+                        "INSERT OR REPLACE INTO nodes("
+                        "node_id,parent_id,kind,object_id,identity,name,reference,"
+                        "sort_key,data_json,updated_at,children_state,children_total,"
+                        "children_updated_at"
+                        ") VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        (
+                            product_node,
+                            folder_node,
+                            "product",
+                            product_id,
+                            product_identity,
+                            product_name,
+                            0,
+                            product_identity.casefold()
+                            + "|"
+                            + product_name.casefold(),
+                            json.dumps(product_data, ensure_ascii=False),
+                            now,
+                            (
+                                str(existing_product["children_state"] or "partial")
+                                if existing_product
+                                else "partial"
+                            ),
+                            (
+                                int(existing_product["children_total"] or 0)
+                                if existing_product
+                                else 0
+                            ),
+                            (
+                                int(existing_product["children_updated_at"] or 0)
+                                if existing_product
+                                else 0
+                            ),
+                        ),
+                    )
+                    counts["products"] += 1
+
+                    part_id = int(value.get("part_id") or 0)
+                    if part_id <= 0 or not bool(value.get("part_exists")):
+                        continue
+                    part_node = part_node_id(product_node, part_id)
+                    existing_part = connection.execute(
+                        "SELECT children_state, children_total, children_updated_at "
+                        "FROM nodes WHERE node_id=?",
+                        (part_node,),
+                    ).fetchone()
+                    part_identity = _text(
+                        value.get("code") or value.get("identity")
+                    )
+                    part_name = _text(
+                        value.get("part_name") or value.get("name")
+                    )
+                    part_data = dict(value)
+                    part_data.update(
+                        {
+                            "kind": "part",
+                            "object_id": part_id,
+                            "identity": part_identity,
+                            "name": part_name,
+                            "reference": False,
+                        }
+                    )
+                    connection.execute(
+                        "INSERT OR REPLACE INTO nodes("
+                        "node_id,parent_id,kind,object_id,identity,name,reference,"
+                        "sort_key,data_json,updated_at,children_state,children_total,"
+                        "children_updated_at"
+                        ") VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        (
+                            part_node,
+                            product_node,
+                            "part",
+                            part_id,
+                            part_identity,
+                            part_name,
+                            0,
+                            part_identity.casefold()
+                            + "|"
+                            + part_name.casefold(),
+                            json.dumps(part_data, ensure_ascii=False),
+                            now,
+                            (
+                                str(existing_part["children_state"] or "unknown")
+                                if existing_part
+                                else "unknown"
+                            ),
+                            (
+                                int(existing_part["children_total"] or 0)
+                                if existing_part
+                                else 0
+                            ),
+                            (
+                                int(existing_part["children_updated_at"] or 0)
+                                if existing_part
+                                else 0
+                            ),
+                        ),
+                    )
+                    counts["parts"] += 1
+
+                connection.commit()
+            except Exception:
+                connection.rollback()
+                raise
+        return counts
+
     def _insert_part_children_rows(
         self,
         connection: sqlite3.Connection,

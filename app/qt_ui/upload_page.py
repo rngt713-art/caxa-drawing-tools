@@ -2204,11 +2204,11 @@ class QtUploadPage(QWidget):
         if self._closed:
             return
         self._last_precheck_info = dict(info) if isinstance(info, dict) else {}
+        if hasattr(self, "side_design_tree"):
+            self.side_design_tree.apply_precheck_info(self._last_precheck_info)
         ui_logic.apply_precheck_items(self.items, snapshot)
         ui_logic.apply_relation_result(self.relations, snapshot)
         self.set_busy(False)
-        self.refresh_tree()
-        self._sync_side_design_tree_selection()
 
         products = list(info.get("machine_products") or [])
         existing_products = sum(1 for row in products if row["exists"])

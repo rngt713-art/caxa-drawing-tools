@@ -42,14 +42,14 @@
 - **最新构建与测试基线（2026-12-08）**：
   - `app/caxa/caxa_helper/caxa_helper.cs` SHA-256：`09eaac6ff4cb3f9c9955d4143330293e18847ed01a4e2024575ce230c9b779b1`
   - `app/caxa/caxa_helper/caxa_helper.exe` SHA-256：`14f9126f5764d6bd0eb4fc3b025bbcf6b416026f868787a1d22443dd5df15da7`（本机已通过 `vendor/caxa-2011r3/` + `build_helper.ps1 -Force` 重新编译并入库）
-  - 离线验收：`compileall` 通过；全量离线单测 **372 项通过**；4 套外部验收
+  - 离线验收：`compileall` 通过；全量离线单测 **375 项通过**；4 套外部验收
     脚本 **79 项全部通过**（独立 `19`、纯工艺 `2`、UI `49`、边界/C# `9`）。
-  - 当前预览包：`outputs/release-v1.4.0-qt6-preview.22/CAXA-Drawing-Uploader-Qt6-Preview.exe`
-    SHA-256 `e7a81dee4dcbb47bb48acfb603f09d650e705d828459a185a53cded089a139c1`；
+  - 当前预览包：`outputs/release-v1.4.0-qt6-preview.23/CAXA-Drawing-Uploader-Qt6-Preview.exe`
+    SHA-256 `a0b98299f83735f579248a9febbf993e2f533bf722bff472c6fead806874597e`；
     已通过 12 秒启动冒烟。
-  - 工作机验证重点：使用 `preview.22` 实测新图上传与多张旧图批量升版，确认不再
+  - 工作机验证重点：使用 `preview.23` 实测新图上传与多张旧图批量升版，确认不再
     出现 `Circular reference detected` 报错，且重复对象提示框自动选中并确认
-    稳定无滞后；同时复测 `W30` 设计树反向定位。
+    稳定无滞后；同时复测 `W30` 设计树反向定位和上传页设计树预检缓存命中。
 
 ## 当前 Qt6 预览分支历史记录（2026-12-03）
 
