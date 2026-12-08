@@ -595,6 +595,28 @@
   `8959da8075d9397990d5f4bcaf493136ccd8fdc1389ac07aaf69f576a311b7bd`。
 - 现场仍需用 `05.05.10.0001` 和另一个未缓存账号复测，并记录定位耗时。
 
+### 2.27 2026-12-08 D:\caxahelper 凭据只读实测
+
+- 使用 `D:\caxahelper\config.json` 只读登录，未记录或回显密码。
+- 目标 `05.05.10.000101`（Part `22565`）链路验证：
+  `05 (10000) → 05.05 (10426) → 05.05.10 (10427) → 05.05.10.000101 (22565)`。
+- 新增 `product_root_parts_sql` 固定只读联表后，现场耗时：
+  - 精确搜索约 `56.8ms`
+  - Product 根零件 SQL 约 `8.5ms`
+  - 父链 SQL 约 `5.3ms`
+  - 子项 SQL 约 `8.1ms`
+  - 优化路径合计约 `78.7ms`
+- 同一会话 `query_part_navigation` 约 `312.2ms`；若仍用 EAP
+  `product_root_parts`，合计约 `1331.6ms`。
+- 验证：全量离线单测 **`379` 项通过**；外部验收 **`79` 项全部通过**；
+  helper x86 编译和 12 秒启动冒烟通过。
+- helper 指纹：
+  `caxa_helper.cs` `bfed3a24a128257b66c5fc6a68ce73a4cd23b5ae31c0d0c43393f1a615767327`；
+  `caxa_helper.exe` `0b2290361577f09daf104d5830d015f74d8ff41ace94948ce6f3817206d5269e`。
+- preview.27：
+  `CAXA-Drawing-Uploader-Qt6-Preview.exe`
+  `7c664c4d510910837ba47e10fc9d32f4ef1ed5bb58edfd56caa77cd9f207844a`。
+
 ## 3. 真机验证状态矩阵
 
 下表区分**历史版本已在工作机/抓包验证过的功能**与**在 `79e5c28` 修改后仍待工作机小批验证的内容**：

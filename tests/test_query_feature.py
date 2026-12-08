@@ -408,6 +408,17 @@ class FakeBridge:
                     }
                 ],
             }
+        if command["cmd"] == "product_root_parts_sql":
+            return {
+                "ok": True,
+                "items": [
+                    {
+                        "object_id": 10000,
+                        "identity": "05",
+                        "name": "模具",
+                    }
+                ],
+            }
         if command["cmd"] == "download_document_version":
             output = command["output_dir"]
             path = os.path.join(output, "测试图纸.PDF")
@@ -571,6 +582,36 @@ class QueryServiceTests(unittest.TestCase):
             }],
         )
         self.assertEqual(bridge.calls[-1][0]["cmd"], "part_parents_sql")
+
+    def test_product_root_parts_sql_normalizes_fixed_readonly_result(self):
+        with _support.temp_dir("query_roots_") as cache_root:
+            bridge = FakeBridge()
+            service = CaxaQueryService(
+                bridge_factory=lambda: bridge,
+                cache_root=cache_root,
+            )
+            service.connect(
+                {
+                    "server_ip": "offline.invalid",
+                    "server_port": 8900,
+                    "user": "query-user",
+                    "password": "",
+                }
+            )
+            roots = service.product_root_parts_sql(1)
+            service.close()
+        self.assertEqual(
+            roots,
+            [{
+                "object_id": 10000,
+                "identity": "05",
+                "name": "模具",
+            }],
+        )
+        self.assertEqual(
+            bridge.calls[-1][0]["cmd"],
+            "product_root_parts_sql",
+        )
 
     def test_query_session_is_independent_and_download_uses_explicit_cache(self):
         with _support.temp_dir("query_") as cache_root:

@@ -2977,6 +2977,14 @@ class QtQueryPage(QWidget):
                 except Exception:
                     return service.part_children(current_id)
 
+            def product_root_parts_fast(product_id):
+                try:
+                    return service.product_root_parts_sql(product_id)
+                except QueryCancelledError:
+                    raise
+                except Exception:
+                    return service.product_root_parts(product_id)
+
             if cache.count() <= 1:
                 folders = service.product_folders()
                 cache.replace_skeleton(folders, [], preserve_products=True)
@@ -3085,7 +3093,7 @@ class QtQueryPage(QWidget):
                         products,
                     )
                 product_node = design_tree.product_node_id(product_id, path)
-                roots = service.product_root_parts(product_id)
+                roots = product_root_parts_fast(product_id)
                 cache.replace_product_roots([product_node], roots)
                 root_ids = {
                     int(r.get("object_id") or r.get("part_id") or 0)

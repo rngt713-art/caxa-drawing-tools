@@ -56,6 +56,7 @@ READ_COMMANDS = frozenset(
         "product_folder_paths",
         "products_in_folder",
         "product_root_parts",
+        "product_root_parts_sql",
         "product_root_part",
         "query_links",
         "query_objects",

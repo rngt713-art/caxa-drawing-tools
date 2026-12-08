@@ -2625,6 +2625,73 @@ class CaxaHelper
         }
     }
 
+    static Dictionary<string, object> CmdProductRootPartsSql(
+        Dictionary<string, object> a)
+    {
+        if (_svc == null || !_svc.HasLogin) return Err("not logged in");
+        int productId = Convert.ToInt32(a["product_id"]);
+        if (productId <= 0) return Err("product_id must be positive");
+        var engine = CAXA.A5.EAP.CommonLibrary.EAPLibEngine.Instance;
+        var session = engine != null ? engine.CurSession : null;
+        if (session == null) return Err("session unavailable");
+        string sql =
+            "SELECT b.OBJ_ID AS object_id,b.IdentityNo AS [identity]," +
+            "b.name AS [name] " +
+            "FROM T_ProductPartLink c WITH (NOLOCK) " +
+            "INNER JOIN T_Part b WITH (NOLOCK) " +
+            "ON c.ROLEB_ID=b.OBJ_ID AND c.ROLEB_CLASS_ID=b.CLASS_ID " +
+            "WHERE c.ROLEA_ID=" + productId + " AND c.ROLEA_CLASS_ID=1012 " +
+            "AND c.Recycle_ID=0 AND c.Qualification_ID=0 " +
+            "AND b.Recycle_ID=0 " +
+            "ORDER BY b.IdentityNo,b.OBJ_ID";
+        var timer = Stopwatch.StartNew();
+        try
+        {
+            var database = GetDesignTreeDatabase(session);
+            try
+            {
+                database.initialize_sql(sql);
+                database.execute_sql();
+            }
+            catch
+            {
+                CloseDesignTreeDatabase();
+                database = GetDesignTreeDatabase(session);
+                database.initialize_sql(sql);
+                database.execute_sql();
+            }
+            var rows = new List<Dictionary<string, object>>();
+            while (!database.is_eof())
+            {
+                rows.Add(new Dictionary<string, object>
+                {
+                    { "object_id",
+                        Convert.ToInt32(database.get_field("object_id")) },
+                    { "identity",
+                        Convert.ToString(database.get_field("identity")) ?? "" },
+                    { "name",
+                        Convert.ToString(database.get_field("name")) ?? "" }
+                });
+                database.move_next();
+            }
+            timer.Stop();
+            return Ok(new Dictionary<string, object>
+            {
+                { "product_id", productId },
+                { "items", rows.Cast<object>().ToList() },
+                { "count", rows.Count },
+                { "source", "caxa_dal_readonly" },
+                { "elapsed_ms", timer.ElapsedMilliseconds }
+            });
+        }
+        catch (Exception ex)
+        {
+            timer.Stop();
+            CloseDesignTreeDatabase();
+            return Err("product root parts query error: " + ex.Message);
+        }
+    }
+
     static Dictionary<string, object> BuildPartChildRow(int partId, object raw)
     {
         var link = raw as
@@ -6607,6 +6674,8 @@ class CaxaHelper
                                     resp = CmdProductsInFolder(req); break;
                                 case "product_root_parts":
                                     resp = CmdProductRootParts(req); break;
+                                case "product_root_parts_sql":
+                                    resp = CmdProductRootPartsSql(req); break;
                                 case "dump_product": resp = CmdDumpProduct(req); break;
                                 case "dump_product_by_id":
                                     resp = CmdDumpProductById(req); break;

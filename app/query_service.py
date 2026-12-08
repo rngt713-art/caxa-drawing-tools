@@ -524,6 +524,29 @@ class CaxaQueryService:
             ]
         return []
 
+    def product_root_parts_sql(self, product_id: int) -> list[dict]:
+        response = self._call(
+            {
+                "cmd": "product_root_parts_sql",
+                "product_id": int(product_id),
+            },
+            timeout=15.0,
+            idempotent=False,
+        )
+        items = []
+        for raw in response.get("items") or []:
+            if not isinstance(raw, dict):
+                continue
+            row = dict(raw)
+            row["object_id"] = int(
+                row.get("object_id") or row.get("part_id") or 0
+            )
+            row["identity"] = str(row.get("identity") or "").strip()
+            row["name"] = str(row.get("name") or "").strip()
+            if row["object_id"] > 0:
+                items.append(row)
+        return items
+
     def part_info(self, part_id: int) -> dict:
         response = self._call(
             {

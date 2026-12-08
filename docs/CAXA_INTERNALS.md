@@ -277,10 +277,12 @@ EAP SDK 中对应的只读能力：
 - `part_parents_sql(part_id)` 固定 JOIN `T_PartPartLink` 的 RoleA 父 Part 与
   `T_Part`，返回父级身份、名称和 `reference`；用于无缓存定位父链，参数只有
   已校验的正整数 `part_id`。
+- `product_root_parts_sql(product_id)` 固定 JOIN `T_ProductPartLink` 的 RoleB
+  Part 与 `T_Part`，返回 Product 的直接根零件；用于定位链停止点和根节点缓存。
 - 纯中文名称查询通过 `search_parts_sql` 现场返回约 `0.04-0.30s`，不再走
   全产品树递归 `find_part`。
-- 只允许查询页的 `part_children_sql`、`part_parents_sql` 与
-  `search_parts_sql` 三个固定入口使用
+- 只允许查询页的 `part_children_sql`、`part_parents_sql`、
+  `product_root_parts_sql` 与 `search_parts_sql` 四个固定入口使用
   该路径；上传、关系删除/解除、建对象和流程写入继续严格走 EAP SDK。
 
 实现不得保存数据库账号，也不得开放任意 SQL、表名或连接参数。只读 SQL 失败时

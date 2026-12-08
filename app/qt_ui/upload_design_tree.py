@@ -1811,6 +1811,14 @@ class UploadDesignTreePanel(QFrame):
                 except Exception:
                     return service.part_children(pid)
 
+            def _product_root_parts(pid: int) -> list[dict]:
+                try:
+                    return service.product_root_parts_sql(pid)
+                except QueryCancelledError:
+                    raise
+                except Exception:
+                    return service.product_root_parts(pid)
+
             identity_by_id = {resolved_id: resolved_ident}
 
             def parent_rows(part_id: int) -> list[dict[str, Any]]:
@@ -1849,12 +1857,12 @@ class UploadDesignTreePanel(QFrame):
                     )
                 root_node = design_tree.part_node_id(prod_node, chain[0][0])
                 if cache.node(root_node) is None:
-                    roots = service.product_root_parts(pid)
+                    roots = _product_root_parts(pid)
                     cache.replace_product_roots([prod_node], roots)
                     if cache.node(root_node) is None:
                         continue
                 else:
-                    roots = service.product_root_parts(pid)
+                    roots = _product_root_parts(pid)
                 root_ids = {
                     int(row.get("object_id") or row.get("part_id") or 0)
                     for row in roots
