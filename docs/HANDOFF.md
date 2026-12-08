@@ -19,7 +19,24 @@
 
 > 继续改代码、重构或处理外部评审前，请先读 [`BUSINESS_REQUIREMENTS.md`](BUSINESS_REQUIREMENTS.md)、[`IMPLEMENTATION.md`](IMPLEMENTATION.md)，涉及 helper/CAXA 接口时加读 [`CAXA_INTERNALS.md`](CAXA_INTERNALS.md)。
 
-## 当前 Qt6 预览分支（2026-12-07 现场诊断修复与交接）
+## 当前 Qt6 预览分支（2026-12-08 同图重复上传多版次彻底定性与加固）
+
+- **工作区路径**：`C:\Users\Administrator\.gemini\antigravity\scratch\caxa-drawing-tools`
+- **当前分支与基线**：`feat/qt6-frontend`，在 `a02aa07`（已修循环引用报错与重复框确认链路）基础上，进一步完成“同图重复上传多版次”根因定性与导入确认对话框单次点击锁加固；`main` 仍停在 `0a26bd2`；未追踪/幽灵改动 `agent-mcp/requirements.txt` 未纳入提交。
+- **最新现场诊断包（2026-12-08）**：`CAXA-诊断包-20261208_152311.zip`（李秋雨 `E:\workbuddy docs`，客户端仍为 `f772707` 打包的旧 `helper.exe` SHA-256 `14ecdddb...`），任务 `T20261208152138-7d0887`。
+- **关键定性与本次加固**：
+  1. **【同图重复写入多版次已彻底定性】**：结合 `CAXA-诊断包-20261208_152311.zip`（李秋雨 `03.HT.HGB03-06150` `a.2`）、2026-12-07 闫戎包（已有图 `01.21.01.SFD2-17` `a.3`）以及 2026-12-04 李秋雨包（`P03.HG.020100A-11P02` `a/a.1/a.2/a.3`），根因完全闭合为两条：
+     - **已确定根因**：旧版 [`app/caxa/caxa_helper/caxa_helper.cs`](../app/caxa/caxa_helper/caxa_helper.cs) `ClickDialogPrimaryButton` 对「导入文件确认对话框」采用 `SendMessageTimeoutPtr(BM_CLICK, 1000ms)` → `IDOK` `SendMessageTimeoutPtr(BM_CLICK, 1000ms)` → `PostMessageW(WM_COMMAND, 1)` 三级同步超时穿透；当 CAXA `OnOK` 同步导入耗时 >1 秒或弹出重复框阻塞消息泵时，会向同一对话框连续重入投递 2–3 次确定，实证日志直接出现**双嵌套重复对象框**（如 `hwnd=1772232` 与禁用态 `hwnd=855316, en=False` 并存，最终在 `allow_dup=False` 时仍叠出 `a.2`/`a.3`）。
+     - **次要触发（旧版遗留）**：`f772707` 之前若还使用旧 `helper.exe`（`14ecdddb...`），不仅存在上述导入框重入，还会叠加旧版 P0 `Circular reference detected` 中断上传。
+     - **修复动作**：`a02aa07` 已将 `ClickDialogPrimaryButton` 改为单次非阻塞 `PostMessageW`；本次提交在 `StartDialogAutoConfirmer` 中为「导入文件确认对话框」再增加按 `_uploadSequence` 作用域隔离的 **`importClickedSeq != uploadSequence` 单次点击锁** 与 `IsWindowEnabled(dlg)` 校验，并在 [`tests/test_helper_confirmation_guards.py`](../tests/test_helper_confirmation_guards.py) 新增对应静态守卫断言。
+  2. **P0（循环引用报错）与 P1（重复框响应/稳定性）**：已在 `a02aa07` 修复 [`app/caxa/uploader.py`](../app/caxa/uploader.py)、[`app/upload_core.py`](../app/upload_core.py) 与 [`app/caxa/caxa_helper/caxa_helper.cs`](../app/caxa/caxa_helper/caxa_helper.cs)（保留 `SelectOptionAndVerify` 的 `BM_GETCHECK == 1` 严格回读验真与 `WM_LBUTTONDOWN/UP` 回退，严禁 `BM_SETCHECK` 伪造选中）。
+- **最新构建与测试基线（2026-12-08）**：
+  - `app/caxa/caxa_helper/caxa_helper.cs` SHA-256：`78fbc88a420bedac06193dc3d5d55fbae3295ce700002bcfbc33ec9529923c34`
+  - `app/caxa/caxa_helper/caxa_helper.exe` SHA-256：`8b6abb0b90334ad43dce801588d469ddadd939a8fed844c6f14451c41434019e`（已通过 `vendor/caxa-2011r3/` + `build_helper.ps1 -Force` 重新编译并入库）
+  - 本轮离线回归：`python -m compileall -q app tests` 通过；`test_helper_confirmation_guards`（8 项）+ `test_uploader_rules`（58 项）共 **66 项**通过；边界/C# 源码验收 `boundary_acceptance.py` **9 项**通过；全量离线单元测试 **371 项通过（`skipped=2`）**。
+  - **工作机集成提醒**：工作机若存在尚未推送到 GitHub 的设计树性能优化与预检结果写缓存本地改动，请先与远端 `origin/feat/qt6-frontend` 合并后再打包新 EXE 分发给同事（务必替换李秋雨机器上旧版 `14ecdddb...` helper 所在安装包）。
+
+### 上一轮记录（2026-12-07 现场诊断修复：`a02aa07`）
 
 - **工作区路径**：`C:\Users\Administrator\.gemini\antigravity\scratch\caxa-drawing-tools`
 - **当前分支与基线**：`feat/qt6-frontend`，基于 GitHub 最新提交 `f772707 fix: restore dark title bars and recover orphaned running state` 完成 P0/P1 修复并重编 `caxa_helper.exe`；`main` 仍停在 `0a26bd2`；未追踪/幽灵改动 `agent-mcp/requirements.txt` 未纳入提交。
@@ -59,10 +76,11 @@
   归属/借用文档沿用设计树绿色/橙色关系色。
 - 上传页只有手工借用计划、没有待上传 PDF 时，“开始上传”自动走关系专用流程，
   不要求文件，也不新增入口。
-- 新文档重复版次问题仍未定性：现场最终判定成功，单张 P03 工艺文档在 11 秒
-  内产生 `a/a.1/a.2/a.3` 四个版次，但现场没有观察到追加版次对话框。低层
-  `InputFileToPart` 的多类回退是候选路径，现已收窄为只调用目标类并禁止在
-  结果不明时换类重放；仍需新 trace 区分 helper 重试与 CAXA API 内部重复写入。
+- **同文档重复版次问题已定性（2026-12-08 更新）**：早期（2026-12-04）曾怀疑低层
+  `InputFileToPart` 换类回退或 CAXA 内部重复写入，现经 `a02aa07` + 2026-12-08 李秋雨新包
+  (`CAXA-诊断包-20261208_152311.zip`) 与 12-07 闫戎包对照实证，确认为旧版 `ClickDialogPrimaryButton`
+  对「导入文件确认对话框」的 3 级 `SendMessageTimeoutPtr` 同步超时穿透重入（弹出双嵌套重复框），
+  现已通过异步 `PostMessageW`（`a02aa07`）与 `importClickedSeq` 单次锁 + `IsWindowEnabled` 校验彻底封堵。
 - 打包导出记忆 `last_export_dir`，并新增默认勾选的“只导出最新版本”；同图号
   多条记录按创建时间/版次/Object ID 取舍。
 - 关键能力：PySide6 上传/查询页、逐级设计树、账号隔离 SQLite 缓存、查询结果
