@@ -44,10 +44,10 @@
   - `app/caxa/caxa_helper/caxa_helper.exe` SHA-256：`14f9126f5764d6bd0eb4fc3b025bbcf6b416026f868787a1d22443dd5df15da7`（本机已通过 `vendor/caxa-2011r3/` + `build_helper.ps1 -Force` 重新编译并入库）
   - 离线验收：`compileall` 通过；全量离线单测 **376 项通过**；4 套外部验收
     脚本 **79 项全部通过**（独立 `19`、纯工艺 `2`、UI `49`、边界/C# `9`）。
-  - 当前预览包：`outputs/release-v1.4.0-qt6-preview.24/CAXA-Drawing-Uploader-Qt6-Preview.exe`
-    SHA-256 `6b59a77f21425b55f7ac5c5c88f4c2a4bf5063f67dc0876b84bc56516ef07bec`；
+  - 当前预览包：`outputs/release-v1.4.0-qt6-preview.25/CAXA-Drawing-Uploader-Qt6-Preview.exe`
+    SHA-256 `077453f3b5c01e40a6b7302fc5ded836c384a9bca14307e756c49d9460078c6d`；
     已通过 12 秒启动冒烟。
-  - 工作机验证重点：使用 `preview.24` 实测新图上传与多张旧图批量升版，确认不再
+  - 工作机验证重点：使用 `preview.25` 实测新图上传与多张旧图批量升版，确认不再
     出现 `Circular reference detected` 报错，且重复对象提示框自动选中并确认
     稳定无滞后；同时复测 `W30` 设计树反向定位、上传页右键本地定位和预检缓存命中。
 

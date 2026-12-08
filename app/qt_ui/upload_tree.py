@@ -1066,7 +1066,7 @@ class UploadTreeWidget(QTreeWidget):
                 lambda c=code: self.addRelationRequested.emit(c),
             )
             menu.addAction(
-                "在这个设计树里定位",
+                "在设计树里定位",
                 lambda c=code: self.locateInUploadDesignTreeRequested.emit(c),
             )
 

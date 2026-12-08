@@ -1177,7 +1177,7 @@ class TestUploadSideDesignTreeLinkage(unittest.TestCase, _IsolatedEnvMixin):
                 locate_action = next(
                     action
                     for action in menu.actions()
-                    if action.text() == "在这个设计树里定位"
+                    if action.text() == "在设计树里定位"
                 )
                 locate_action.trigger()
             locate_handler.assert_called_once_with(code)
