@@ -1157,6 +1157,51 @@ class TestUploadSideDesignTreeLinkage(unittest.TestCase, _IsolatedEnvMixin):
             page.shutdown()
             page.deleteLater()
 
+    def test_upload_context_locate_targets_docked_design_tree(self):
+        page = QtUploadPage()
+        code = "01.10.0001"
+        page.items = [
+            {
+                "code": code,
+                "name": "待定位零件",
+                "kind": "component",
+                "status": ui_logic.ITEM_PENDING,
+            }
+        ]
+        try:
+            page.refresh_tree()
+            tree_item = _find_upload_tree_item(page.tree, code)
+            self.assertIsNotNone(tree_item)
+            with patch.object(page, "locate_in_side_design_tree") as locate_handler:
+                menu = page.tree.build_context_menu(tree_item)
+                locate_action = next(
+                    action
+                    for action in menu.actions()
+                    if action.text() == "在这个设计树里定位"
+                )
+                locate_action.trigger()
+            locate_handler.assert_called_once_with(code)
+
+            self.assertTrue(page.side_design_tree.isHidden())
+            with (
+                patch.object(
+                    page.side_design_tree,
+                    "ensure_initialized",
+                    return_value=True,
+                ),
+                patch.object(
+                    page.side_design_tree,
+                    "locate_upload_target",
+                ) as locate_target,
+            ):
+                page.locate_in_side_design_tree(code)
+            self.assertFalse(page.side_design_tree.isHidden())
+            locate_target.assert_called_once()
+            self.assertEqual(locate_target.call_args.args[0], code)
+        finally:
+            page.shutdown()
+            page.deleteLater()
+
     def test_mainwindow_routes_view_uploaded_version_to_query_tab(self):
         win = qt_main.MainWindow()
         try:

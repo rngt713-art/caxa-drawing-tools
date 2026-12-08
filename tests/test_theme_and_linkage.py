@@ -540,13 +540,14 @@ class QtThemeAndLinkageTests(unittest.TestCase):
                     )
                     self.assertEqual(rel_parent["link_type"], "borrow")
 
-                    # External rows in tree carry locateInQueryRequested + removeExternalNodeRequested in menu
+                    # External rows in tree carry local design-tree locate + remove actions.
                     ext_items = win.upload_page.tree.find_tree_items(code="04.01.001")
                     self.assertTrue(ext_items)
                     menu = win.upload_page.tree.build_context_menu(ext_items[0])
                     self.assertIsNotNone(menu)
                     menu_texts = [a.text() for a in menu.actions() if not a.isSeparator()]
-                    self.assertIn("在设计树中定位 / 查看现网图纸", menu_texts)
+                    self.assertIn("在这个设计树里定位", menu_texts)
+                    self.assertNotIn("查看现网图纸", " ".join(menu_texts))
                     self.assertIn("从列表移除此外部对象", menu_texts)
 
                     # Removing external node cleans external_nodes and its relations

@@ -406,7 +406,9 @@ class QtUploadPage(QWidget):
         self.tree.undoBatchBorrowRequested.connect(self.undo_selected_batch_borrow)
         self.tree.normalizeRequested.connect(lambda: self.normalize_filenames())
         self.tree.deleteDrawingsRequested.connect(self.delete_selected_drawings)
-        self.tree.locateInQueryRequested.connect(self.locateCodeRequested.emit)
+        self.tree.locateInUploadDesignTreeRequested.connect(
+            self.locate_in_side_design_tree
+        )
         self.tree.viewUploadedVersionRequested.connect(self.view_uploaded_version)
         self.tree.viewPendingEvidenceRequested.connect(self.view_pending_evidence)
         self.tree.removeExternalNodeRequested.connect(self.remove_external_node)
@@ -867,7 +869,12 @@ class QtUploadPage(QWidget):
         self._sync_side_design_tree_plan()
         self._sync_side_design_tree_selection()
 
-    def set_design_tree_visible(self, visible: bool) -> None:
+    def set_design_tree_visible(
+        self,
+        visible: bool,
+        *,
+        sync_selection: bool = True,
+    ) -> None:
         show = bool(visible)
         if hasattr(self, "toggle_design_tree_button"):
             self.toggle_design_tree_button.blockSignals(True)
@@ -887,7 +894,25 @@ class QtUploadPage(QWidget):
             self.workspace_splitter.setSizes([left_w, max(280, total - left_w)])
             self.side_design_tree.ensure_initialized(sync_if_stale=True)
             self._sync_side_design_tree_plan()
-            self._sync_side_design_tree_selection()
+            if sync_selection:
+                self._sync_side_design_tree_selection()
+
+    def locate_in_side_design_tree(self, code: str) -> None:
+        """Locate an upload row or its planned target in the docked design tree."""
+        normalized = drawing_bundle.normalize_code(code)
+        if not normalized:
+            return
+        if self.side_design_tree.isHidden():
+            self.set_design_tree_visible(True, sync_selection=False)
+        else:
+            self._sync_side_design_tree_plan()
+        self.side_design_tree.locate_upload_target(
+            normalized,
+            self.items,
+            self.relations,
+            self.external_nodes,
+            self._last_precheck_info,
+        )
 
     def _sync_side_design_tree_plan(self) -> None:
         if not hasattr(self, "side_design_tree"):

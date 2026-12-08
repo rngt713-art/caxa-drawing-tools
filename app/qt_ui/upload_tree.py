@@ -118,7 +118,7 @@ class UploadTreeWidget(QTreeWidget):
     undoBatchBorrowRequested = Signal(object)
     normalizeRequested = Signal()
     deleteDrawingsRequested = Signal(list)
-    locateInQueryRequested = Signal(str)
+    locateInUploadDesignTreeRequested = Signal(str)
     viewUploadedVersionRequested = Signal(object)
     viewPendingEvidenceRequested = Signal(object)
     removeExternalNodeRequested = Signal(str)
@@ -1066,8 +1066,8 @@ class UploadTreeWidget(QTreeWidget):
                 lambda c=code: self.addRelationRequested.emit(c),
             )
             menu.addAction(
-                "在设计树中定位 / 查看现网图纸",
-                lambda c=code: self.locateInQueryRequested.emit(c),
+                "在这个设计树里定位",
+                lambda c=code: self.locateInUploadDesignTreeRequested.emit(c),
             )
 
         if meta.get("kind") == "external" and code and code in self._external_nodes:
