@@ -161,6 +161,19 @@ app/
     及诊断字段；
   - 写后刷新查询、目标文档定位、版次/历史比较和最终分类；
   - journal 从 `OP_RUNNING` 到最终状态的关键转换。
+- **上传诊断断环与序列化兜底**：
+  - `uploader._detach_trace_value()` 使用祖先栈深拷贝 trace，允许普通共享引用，
+    遇到真实循环引用时写入 `<circular-ref>`；
+  - helper 原始响应中的嵌套 `upload_trace` 在写入 `last_upload_trace` 前剔除，
+    收尾时再写回断环副本，避免 `r["diag"]` 与 trace 相互引用；
+  - `upload_core._safe_json_dumps()` 先正常序列化，遇到 `TypeError`/`ValueError`
+    时递归清洗为无环 JSON；诊断字段问题不得逃出上传循环并覆盖实际写入结果。
+- **重复对象框确认加固**：
+  - `SelectOptionAndVerify` 只匹配真实 Button 控件，先读已有选中态，再依次使用
+    UI Automation、`BM_CLICK` 和 `WM_LBUTTONDOWN/UP`，每次都以
+    `BM_GETCHECK == 1` 回读成功为准；
+  - 导入确认按钮改用 `PostMessageW`，自动确认轮询在启用期间缩短到 80ms，避免
+    同步 `BM_CLICK` 阻塞轮询或与人工点击抢点。
 
 ---
 
