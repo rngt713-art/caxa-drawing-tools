@@ -3107,24 +3107,61 @@ class CaxaHelper
     static Dictionary<string, object> CmdQueryProduct(Dictionary<string, object> a)
     {
         if (_svc == null || !_svc.HasLogin) return Err("not logged in");
-        string keyword = Convert.ToString(a["keyword"]).Trim().ToUpperInvariant();
-        var items = new List<object>();
-        foreach (var product in _svc.QueryProduct(keyword) ??
-                 new IEAPProductEntity[0])
+        string keyword = SanitizeSqlKeyword(
+            a.ContainsKey("keyword") ? Convert.ToString(a["keyword"]) : "");
+        if (keyword.Length == 0) return Err("keyword is required");
+        string literal = keyword.Replace("'", "''");
+        var engine = CAXA.A5.EAP.CommonLibrary.EAPLibEngine.Instance;
+        var session = engine != null ? engine.CurSession : null;
+        if (session == null) return Err("session unavailable");
+        string sql =
+            "SELECT TOP 500 OBJ_ID AS object_id,IdentityNo AS [identity]," +
+            "[name] AS [name] FROM T_Product WITH (NOLOCK) " +
+            "WHERE Recycle_ID=0 AND CHARINDEX(N'" + literal + "',[name])>0 " +
+            "ORDER BY CASE WHEN [name]=N'" + literal + "' THEN 0 ELSE 1 END," +
+            "LEN([name]),[name],OBJ_ID";
+        try
         {
-            if (product == null) continue;
-            items.Add(new Dictionary<string, object>
+            var database = GetDesignTreeDatabase(session);
+            try
             {
-                { "object_id", product.ObjectID },
-                { "identity", product.IdentityNo },
-                { "name", product.Name }
+                database.initialize_sql(sql);
+                database.execute_sql();
+            }
+            catch
+            {
+                CloseDesignTreeDatabase();
+                database = GetDesignTreeDatabase(session);
+                database.initialize_sql(sql);
+                database.execute_sql();
+            }
+            var items = new List<object>();
+            while (!database.is_eof())
+            {
+                items.Add(new Dictionary<string, object>
+                {
+                    { "object_id",
+                        Convert.ToInt32(database.get_field("object_id")) },
+                    { "identity",
+                        Convert.ToString(database.get_field("identity")) ?? "" },
+                    { "name",
+                        Convert.ToString(database.get_field("name")) ?? "" }
+                });
+                database.move_next();
+            }
+            return Ok(new Dictionary<string, object>
+            {
+                { "keyword", keyword },
+                { "items", items },
+                { "count", items.Count },
+                { "source", "caxa_dal_readonly" }
             });
         }
-        return Ok(new Dictionary<string, object>
+        catch (Exception ex)
         {
-            { "keyword", keyword },
-            { "items", items }
-        });
+            CloseDesignTreeDatabase();
+            return Err("read-only product query failed: " + ex.Message);
+        }
     }
 
     static Dictionary<string, object> CmdFindProductByPart(

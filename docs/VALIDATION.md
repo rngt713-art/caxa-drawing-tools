@@ -617,6 +617,28 @@
   `CAXA-Drawing-Uploader-Qt6-Preview.exe`
   `7c664c4d510910837ba47e10fc9d32f4ef1ed5bb58edfd56caa77cd9f207844a`。
 
+### 2.28 2026-12-08 诊断包索引越界复现与修复
+
+- 诊断包：
+  `CAXA-诊断包-20261208_152107.zip`，SHA-256
+  `1b2244c544f84ff4595d9d85ff8aef811ed5ca6f11214e2645d37582f8e1bef8`。
+- 失败任务 `T20261208152046-b61fbf` 没有 upload/relation/workflow operation
+  记录，确认失败发生在写 CAXA 之前，诊断包中无待核实写入。
+- 使用诊断中的两项 `03.HT.HGB-80300SFD`、`03.HEW.008030-21S01`
+  和 `D:\caxahelper` 凭据做只读复现，错误精确来自：
+  `find_products_by_name("HEW50-30 氦气压缩机") → query_product →
+  _svc.QueryProduct() → ArgumentOutOfRangeException(index)`。
+- 修复：`query_product` 改为固定只读 SQL 查询 `T_Product.[name]`；Python
+  仍按完整名称精确过滤并按实际 ProductFolder 消歧。
+- 修复后只读复测：`03.HT.HGB-80300SFD` 命中既有 Part `43771`；
+  `03.HEW.008030-21S01` 命中手动上传后的既有 Part `44774`，未执行任何重传。
+- 全量离线单测 **`380` 项通过**；回归测试固定检查 `CmdQueryProduct`
+  使用 `T_Product` 且不再调用 `_svc.QueryProduct`。
+- preview.28 已通过 12 秒启动冒烟：
+  `CAXA-Drawing-Uploader-Qt6-Preview.exe`
+  `77eec9340082e9f6bd9f62cc36a1035d95d80b30209a49b26bcf283f2b08b066`；
+  helper `4b6ffb1d58b66a68c05ab4dd40e62a858f9334e8e068b84e315aeb6fd16390c1`。
+
 ## 3. 真机验证状态矩阵
 
 下表区分**历史版本已在工作机/抓包验证过的功能**与**在 `79e5c28` 修改后仍待工作机小批验证的内容**：

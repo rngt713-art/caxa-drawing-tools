@@ -4,6 +4,7 @@ import json
 import os
 import unittest
 import uuid
+from pathlib import Path
 from unittest.mock import patch
 
 import _support
@@ -13,6 +14,26 @@ import staging
 import upload_core
 from caxa.bridge import CaxaError
 from caxa.uploader import DRAWING_2D, CaxaUploader, UnverifiedResult
+
+
+class HelperProductQueryGuardTests(unittest.TestCase):
+    def test_query_product_uses_fixed_readonly_sql(self):
+        source = (
+            Path(__file__).resolve().parents[1]
+            / "app"
+            / "caxa"
+            / "caxa_helper"
+            / "caxa_helper.cs"
+        ).read_text(encoding="utf-8")
+        method = source.split(
+            "static Dictionary<string, object> CmdQueryProduct",
+            1,
+        )[1].split(
+            "static Dictionary<string, object> CmdFindProductByPart",
+            1,
+        )[0]
+        self.assertIn("FROM T_Product", method)
+        self.assertNotIn("_svc.QueryProduct", method)
 
 
 class RuleBridge:

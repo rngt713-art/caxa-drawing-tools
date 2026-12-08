@@ -44,18 +44,19 @@
   - `app/caxa/caxa_helper/caxa_helper.exe` SHA-256：`14f9126f5764d6bd0eb4fc3b025bbcf6b416026f868787a1d22443dd5df15da7`（本机已通过 `vendor/caxa-2011r3/` + `build_helper.ps1 -Force` 重新编译并入库）
   - 离线验收：`compileall` 通过；全量离线单测 **379 项通过**；4 套外部验收
     脚本 **79 项全部通过**（独立 `19`、纯工艺 `2`、UI `49`、边界/C# `9`）。
-  - 当前预览包：`outputs/release-v1.4.0-qt6-preview.27/CAXA-Drawing-Uploader-Qt6-Preview.exe`
-    SHA-256 `7c664c4d510910837ba47e10fc9d32f4ef1ed5bb58edfd56caa77cd9f207844a`；
+  - 当前预览包：`outputs/release-v1.4.0-qt6-preview.28/CAXA-Drawing-Uploader-Qt6-Preview.exe`
+    SHA-256 `77eec9340082e9f6bd9f62cc36a1035d95d80b30209a49b26bcf283f2b08b066`；
     已通过 12 秒启动冒烟。
   - 当前 helper：`caxa_helper.cs`
-    `bfed3a24a128257b66c5fc6a68ce73a4cd23b5ae31c0d0c43393f1a615767327`；
+    `ab9b142d5c0a07004c3fd6cd700af91a25051e591dd79d7a3d8d974cf0317c40`；
     `caxa_helper.exe`
-    `0b2290361577f09daf104d5830d015f74d8ff41ace94948ce6f3817206d5269e`。
+    `4b6ffb1d58b66a68c05ab4dd40e62a858f9334e8e068b84e315aeb6fd16390c1`。
   - 使用 `D:\caxahelper` 凭据只读实测 `05.05.10.000101`：父链完整命中，
     优化路径合计约 `78.7ms`；原 EAP 根零件路径约 `1331.6ms`。
-  - 工作机验证重点：使用 `preview.27` 实测新图上传与多张旧图批量升版，确认不再
+  - 工作机验证重点：使用 `preview.28` 实测新图上传与多张旧图批量升版，确认不再
     出现 `Circular reference detected` 报错，且重复对象提示框自动选中并确认
     稳定无滞后；同时用未缓存账号复测 `05.05.10.0001`、`W30` 和上传页右键本地定位。
+  - 用户已手动上传图纸，现场复测不得重传；`preview.28` 修复产品名称查询索引越界。
 
 ## 当前 Qt6 预览分支历史记录（2026-12-03）
 
@@ -96,7 +97,7 @@
   修改派生整机号时二次确认，确认后允许上传并记录覆盖证据。
 - 写入和破坏性操作仍只允许 EAP SDK；直连数据库只限查询页固定只读 SQL。
 - 当前只读 SQL 例外仅限 `part_children_sql`、`part_parents_sql`、
-  `product_root_parts_sql` 与 `search_parts_sql`；
+  `product_root_parts_sql`、`query_product` 与 `search_parts_sql`；
   `BUSINESS_REQUIREMENTS.md` 已写明，不得扩展为通用 SQL 接口。
 - 当前预览工件：
   - helper 源码 SHA-256
@@ -272,5 +273,5 @@ Python 回归。CAXA SDK、COM、权限、弹窗、缓存刷新、真实写入�
 5. 验证右键“定位到设计树位置”对目录、产品、根 Part、归属/借用子项。
 6. 如现场数据库配置不可用，确认自动回退 EAP 分页且写入路径不受影响。
 7. 确认查询页的 SQL 仍只有 `part_children_sql`、`part_parents_sql`、
-   `product_root_parts_sql` 与 `search_parts_sql` 四个
+   `product_root_parts_sql`、`query_product` 与 `search_parts_sql` 五个
    固定入口，上传和所有关系/流程写入继续走 EAP。

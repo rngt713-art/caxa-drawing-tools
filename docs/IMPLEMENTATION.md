@@ -334,9 +334,9 @@ app/
   原生右键菜单；属性排序关闭，保持业务字段顺序。
 - 查询页复用上传页配置时按连接签名持久化一次。上传页保存前重新读取最新配置，
   仅覆盖上传字段，保留 `query_reuse_upload_config`、设计树排序等并发新配置。
-- `part_children_sql`、`part_parents_sql`、`product_root_parts_sql` 和
-  `search_parts_sql` 是当前设计树的固定只读 SQL 入口，均不接受任意 SQL、
-  表名或数据库连接参数。连接由
+- `part_children_sql`、`part_parents_sql`、`product_root_parts_sql`、
+  `query_product` 和 `search_parts_sql` 是当前设计树的固定只读 SQL 入口，
+  均不接受任意 SQL、表名或数据库连接参数。连接由
   `CxDalDatabaseMgr` 从 CAXA 自身配置建立，helper 不读取、记录或保存数据库
   密码。不得把该例外扩展到写入或通用查询接口。
 - 无缓存定位先用 `query_logic.build_owner_chain_to_roots()` 从目标 Part 向上
@@ -345,6 +345,10 @@ app/
   `product_root_parts_sql` 固定 JOIN；SQL 不可用时才逐级回退 EAP。
 - `query_part_navigation` 的精确图号选择优先调用 `search_parts_sql`，避免
   EAP `OP_Contain` 对 `05` 等短图号只返回前 500 条时漏掉精确原件。
+- Product 名称查找的 `query_product` 改为固定查询 `T_Product`，避免
+  `_svc.QueryProduct()` 在部分名称/数据组合上抛出
+  `ArgumentOutOfRangeException(index)`；返回仍按名称精确过滤并用实际
+  ProductFolder 消歧。
 - 上传页右侧设计树复用同一 `DesignTreeCache` 账号缓存。预检完成后
   `apply_precheck_info()` 调用 `merge_precheck_machine_nodes()`，把已知的
   ProductFolder、Product 和整机 Part 增量合并；合并保留原有同级节点，新节点
