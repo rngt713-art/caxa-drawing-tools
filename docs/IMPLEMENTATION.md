@@ -168,8 +168,9 @@ app/
     收尾时再写回断环副本，避免 `r["diag"]` 与 trace 相互引用；
   - `upload_core._safe_json_dumps()` 先正常序列化，遇到 `TypeError`/`ValueError`
     时递归清洗为无环 JSON；诊断字段问题不得逃出上传循环并覆盖实际写入结果。
-- `CaxaUploader._find_matching_drawing()` 比较名称时只忽略 `.pdf` 后缀前的
-  空白字符；图号、中文名或其他标点字符不同仍不会匹配，避免把不同图纸误合并。
+- `CaxaUploader._find_matching_drawing()` 先做 Unicode NFKC 归一化，使全角/
+  半角括号等兼容字符等价，再忽略空白；图号、中文名或其他实质字符不同仍不会
+  匹配，避免把不同图纸误合并。
 - **重复对象框确认加固**：
   - `SelectOptionAndVerify` 只匹配真实 Button 控件，先读已有选中态，再依次使用
     UI Automation、`BM_CLICK` 和 `WM_LBUTTONDOWN/UP`，每次都以

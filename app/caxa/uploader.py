@@ -18,6 +18,7 @@ import json
 import os
 import re
 import time
+import unicodedata
 from datetime import datetime
 from typing import Any
 
@@ -122,10 +123,10 @@ def normalize_class_name(value) -> str:
 
 
 def _drawing_name_match_key(value: str) -> str:
-    """Compare drawing names without whitespace immediately before .pdf."""
-    text = str(value or "").strip()
-    text = re.sub(r"\s+(?=\.pdf\s*$)", "", text, flags=re.IGNORECASE)
-    return text.strip().upper()
+    """Compare drawing names across full/half-width punctuation and whitespace."""
+    text = unicodedata.normalize("NFKC", str(value or "")).strip()
+    text = re.sub(r"\s+", "", text)
+    return text.upper()
 
 
 def _detach_trace_value(value: Any, _active: set[int] | None = None) -> Any:

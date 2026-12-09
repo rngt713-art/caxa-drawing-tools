@@ -17,7 +17,7 @@ from caxa.uploader import DRAWING_2D, CaxaUploader, UnverifiedResult
 
 
 class DrawingNameMatchTests(unittest.TestCase):
-    def test_matching_ignores_space_before_pdf_suffix(self):
+    def test_matching_normalizes_punctuation_and_whitespace(self):
         uploader = CaxaUploader(None)
         existing = {
             "object_id": 35759,
@@ -25,7 +25,7 @@ class DrawingNameMatchTests(unittest.TestCase):
         }
         matched = uploader._find_matching_drawing(
             [existing],
-            "01.21.01.SFD2-17 钣金（二潜水瓶防爆箱）.pdf",
+            "01.21.01.SFD2-17 钣金 (二潜水瓶防爆箱).pdf",
             "",
         )
         self.assertIs(matched, existing)
