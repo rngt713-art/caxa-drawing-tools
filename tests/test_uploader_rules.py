@@ -16,6 +16,34 @@ from caxa.bridge import CaxaError
 from caxa.uploader import DRAWING_2D, CaxaUploader, UnverifiedResult
 
 
+class DrawingNameMatchTests(unittest.TestCase):
+    def test_matching_ignores_space_before_pdf_suffix(self):
+        uploader = CaxaUploader(None)
+        existing = {
+            "object_id": 35759,
+            "name": "01.21.01.SFD2-17 钣金（二潜水瓶防爆箱） .pdf",
+        }
+        matched = uploader._find_matching_drawing(
+            [existing],
+            "01.21.01.SFD2-17 钣金（二潜水瓶防爆箱）.pdf",
+            "",
+        )
+        self.assertIs(matched, existing)
+
+    def test_matching_does_not_ignore_changed_chinese_name(self):
+        uploader = CaxaUploader(None)
+        existing = {
+            "object_id": 35759,
+            "name": "01.21.01.SFD2-17 钣金（二潜水防爆箱）.pdf",
+        }
+        matched = uploader._find_matching_drawing(
+            [existing],
+            "01.21.01.SFD2-17 钣金（二潜水瓶防爆箱）.pdf",
+            "",
+        )
+        self.assertIsNone(matched)
+
+
 class HelperProductQueryGuardTests(unittest.TestCase):
     def test_query_product_uses_fixed_readonly_sql(self):
         source = (

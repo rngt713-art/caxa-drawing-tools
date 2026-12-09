@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import time
 from datetime import datetime
 from typing import Any
@@ -118,6 +119,13 @@ def own_part_parent_ids(part_id: int, info: dict) -> list[int]:
 
 def normalize_class_name(value) -> str:
     return "".join(ch for ch in str(value or "").lower() if ch.isalnum())
+
+
+def _drawing_name_match_key(value: str) -> str:
+    """Compare drawing names without whitespace immediately before .pdf."""
+    text = str(value or "").strip()
+    text = re.sub(r"\s+(?=\.pdf\s*$)", "", text, flags=re.IGNORECASE)
+    return text.strip().upper()
 
 
 def _detach_trace_value(value: Any, _active: set[int] | None = None) -> Any:
@@ -1638,10 +1646,10 @@ class CaxaUploader:
         })
 
     def _find_matching_drawing(self, drawings: list[dict], name: str, draw_no: str) -> dict | None:
-        target_name = (name or "").strip().upper()
+        target_name = _drawing_name_match_key(name)
         target_no = (draw_no or "").strip().upper()
         for dr in drawings:
-            dr_name = str(dr.get("name") or "").strip().upper()
+            dr_name = _drawing_name_match_key(dr.get("name"))
             dr_no = str(dr.get("draw_no") or "").strip().upper()
             if (target_name and dr_name == target_name) or (target_no and dr_no == target_no):
                 return dr
