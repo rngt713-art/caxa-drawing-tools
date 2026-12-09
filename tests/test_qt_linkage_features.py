@@ -968,7 +968,7 @@ class TestUploadSideDesignTreeLinkage(unittest.TestCase, _IsolatedEnvMixin):
             self.assertTrue(other_folder_item.isExpanded())
             self.assertTrue(other_prod_item.isExpanded())
 
-            # 4. Selecting prechecked new item locates under 02.10.0001 as [预计新增] planned node,
+            # 4. Selecting prechecked new item locates under 02.10.0001 as 【新增】 planned node,
             # with distinct colors in both light and dark themes.
             new_tree_item = _find_upload_tree_item(page.tree, "01.10.02.888")
             page.tree.setCurrentItem(new_tree_item)
@@ -977,8 +977,8 @@ class TestUploadSideDesignTreeLinkage(unittest.TestCase, _IsolatedEnvMixin):
                 planned_node_id("01.10.02.888")
             )
             self.assertIsNotNone(planned_item)
-            self.assertIn("预计新增", planned_item.text(0))
-            self.assertIn("预计新增", planned_item.text(1))
+            self.assertIn("【新增】", planned_item.text(0))
+            self.assertEqual(planned_item.text(1), "新增")
             self.assertIs(page.side_design_tree.design_tree.currentItem(), planned_item)
             self.assertEqual(
                 planned_item.foreground(0).color().name().lower(),
@@ -1037,7 +1037,7 @@ class TestUploadSideDesignTreeLinkage(unittest.TestCase, _IsolatedEnvMixin):
             self.assertEqual(len(page.relations), rel_count_before)
             self.assertIsNotNone(_find_upload_tree_item(page.tree, "01.99.0001"))
 
-            # 6. Plan mutation updates planned nodes: removing the own relation removes [预计新增] node
+            # 6. Plan mutation updates planned nodes: removing the own relation removes 【新增】 node
             # and switches selection status to 待预检定位.
             page.relations = [
                 rel for rel in page.relations if rel.get("child_code") != "01.10.02.888"

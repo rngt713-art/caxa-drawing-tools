@@ -118,6 +118,176 @@ class UploadDesignTreeRegressionTests(unittest.TestCase):
             )
         )
 
+    def test_change_types_cover_new_and_existing_documents(self):
+        new_code = "01.10.0003"
+        upgrade_code = "01.10.0004"
+        add_code = "01.10.0005"
+        process_upgrade = "Z03.TEST.001"
+        process_add = "M03.TEST.001"
+        items = [
+            {
+                "code": new_code,
+                "name": "计划新增子件",
+                "kind": "component",
+                "prechecked": True,
+            },
+            {
+                "code": upgrade_code,
+                "name": "已有图纸甲",
+                "kind": "component",
+                "prechecked": True,
+                "existing_original": True,
+            },
+            {
+                "code": add_code,
+                "name": "已有宿主新增图纸",
+                "kind": "component",
+                "prechecked": True,
+                "existing_original": True,
+            },
+            {
+                "code": process_upgrade,
+                "name": "",
+                "kind": "process_doc",
+                "machine": self.machine,
+                "prechecked": True,
+            },
+            {
+                "code": process_add,
+                "name": "",
+                "kind": "process_doc",
+                "machine": self.machine,
+                "prechecked": True,
+            },
+        ]
+        relations = [
+            {
+                "parent_code": self.machine,
+                "child_code": new_code,
+                "link_type": "own",
+            }
+        ]
+        external = {
+            self.machine: {"object_id": self.root_part_id},
+            upgrade_code: {"object_id": 61},
+            add_code: {"object_id": 62},
+        }
+        precheck = {
+            "document_states": {
+                upgrade_code: {
+                    "known": True,
+                    "host_has_documents": True,
+                    "matching_document_id": 401,
+                },
+                add_code: {
+                    "known": True,
+                    "host_has_documents": True,
+                    "matching_document_id": 0,
+                },
+                process_upgrade: {
+                    "known": True,
+                    "host_has_documents": True,
+                    "matching_document_id": 501,
+                },
+                process_add: {
+                    "known": True,
+                    "host_has_documents": True,
+                    "matching_document_id": 0,
+                },
+            }
+        }
+        model = upload_design_tree.collect_planned_tree_nodes(
+            items, relations, external, precheck
+        )
+        self.assertEqual(
+            model["change_types"],
+            {
+                new_code: "新增",
+                upgrade_code: "图纸升版",
+                add_code: "图纸新增",
+                process_upgrade: "工艺文档升版",
+                process_add: "工艺文档新增",
+            },
+        )
+        self.assertEqual(
+            model["change_node_id_by_code"][new_code],
+            upload_design_tree.planned_node_id(new_code),
+        )
+        self.assertEqual(
+            model["change_node_id_by_code"][process_upgrade],
+            upload_design_tree.document_change_node_id(process_upgrade),
+        )
+        machine_overlays = model["document_overlays_by_parent"][
+            ("part", self.machine)
+        ]
+        self.assertEqual(
+            {row["change_type"] for row in machine_overlays},
+            {"工艺文档升版", "工艺文档新增"},
+        )
+
+    def test_document_change_overlays_attach_under_live_parts(self):
+        self._seed_parts()
+        parent_id = self._part_id(101, self.folder, self.root_part_id)
+        existing_code = "01.10.0004"
+        self.cache.replace_part_children(
+            parent_id,
+            [
+                {
+                    "child_id": 61,
+                    "identity": existing_code,
+                    "name": "已有图纸甲",
+                    "reference": False,
+                }
+            ],
+        )
+        self.panel._expand_node_preserving_others(parent_id)
+        items = [
+            {
+                "code": existing_code,
+                "name": "已有图纸甲",
+                "kind": "component",
+                "prechecked": True,
+                "existing_original": True,
+            },
+            {
+                "code": "Z03.TEST.001",
+                "name": "",
+                "kind": "process_doc",
+                "machine": self.machine,
+                "prechecked": True,
+            },
+        ]
+        precheck = {
+            "document_states": {
+                existing_code: {
+                    "known": True,
+                    "host_has_documents": True,
+                    "matching_document_id": 401,
+                },
+                "Z03.TEST.001": {
+                    "known": True,
+                    "host_has_documents": True,
+                    "matching_document_id": 0,
+                },
+            }
+        }
+        self.panel.sync_planned_nodes(
+            items,
+            [],
+            {self.machine: {"object_id": self.root_part_id}},
+            precheck,
+        )
+        upgrade_item = self.panel._planned_items_by_id[
+            upload_design_tree.document_change_node_id(existing_code)
+        ]
+        process_item = self.panel._planned_items_by_id[
+            upload_design_tree.document_change_node_id("Z03.TEST.001")
+        ]
+        self.assertIn("【图纸升版】", upgrade_item.text(0))
+        self.assertEqual(upgrade_item.text(1), "图纸升版")
+        self.assertIn("【工艺文档新增】", process_item.text(0))
+        self.assertEqual(process_item.text(1), "工艺文档新增")
+
     def test_cached_and_idle_selections_reject_late_locate_results(self):
         self._seed_parts()
         offline = {"01.10.9999": {"object_id": 1000}, self.machine: {"object_id": self.root_part_id}}

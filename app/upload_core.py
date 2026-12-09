@@ -810,6 +810,115 @@ def discover_existing_original_parts(
     return found
 
 
+def collect_existing_document_states(
+    uploader: CaxaUploader,
+    items: list[dict],
+    existing_parts: dict[str, dict],
+    machine_products: list[dict],
+    process_parents: list[dict],
+) -> dict[str, dict]:
+    """Read the target Part's document tab and classify matching documents.
+
+    Part existence alone cannot tell whether a drawing will be created or
+    upgraded.  This precheck reads each affected Part once, reuses the same
+    matching rules as upload, and exposes enough state for the design-tree
+    change overlay to distinguish new drawings from upgrades.
+    """
+    machine_by_code = {
+        drawing_bundle.normalize_code(row.get("code")): dict(row)
+        for row in machine_products or ()
+        if drawing_bundle.normalize_code(row.get("code"))
+    }
+    process_by_machine = {
+        drawing_bundle.normalize_code(row.get("code")): dict(row)
+        for row in process_parents or ()
+        if drawing_bundle.normalize_code(row.get("code"))
+    }
+    part_by_code: dict[str, dict] = {
+        drawing_bundle.normalize_code(code): dict(part)
+        for code, part in (existing_parts or {}).items()
+        if drawing_bundle.normalize_code(code) and isinstance(part, dict)
+    }
+    documents_by_part: dict[int, list[dict] | None] = {}
+    states: dict[str, dict] = {}
+
+    for item in items or ():
+        if not isinstance(item, dict):
+            continue
+        code = drawing_bundle.normalize_code(item.get("code"))
+        if not code:
+            continue
+        kind = str(item.get("kind") or "")
+        host_code = code
+        host_part = part_by_code.get(code)
+        if kind == "process_doc":
+            host_code = drawing_bundle.normalize_code(item.get("machine"))
+            host_part = (
+                machine_by_code.get(host_code)
+                or process_by_machine.get(host_code)
+                or part_by_code.get(host_code)
+            )
+        elif kind == "machine_drawing":
+            host_part = machine_by_code.get(code) or host_part
+        elif code.startswith("02."):
+            host_part = process_by_machine.get(code) or host_part
+
+        host_part_id = int(
+            (host_part or {}).get("part_id")
+            or (host_part or {}).get("object_id")
+            or 0
+        )
+        host_exists = bool(
+            host_part_id > 0
+            and (host_part or {}).get("part_exists", True)
+        )
+        documents: list[dict] | None = []
+        if host_part_id > 0:
+            if host_part_id not in documents_by_part:
+                try:
+                    documents = uploader.part_drawings(host_part_id)
+                except Exception:
+                    documents = None
+                documents_by_part[host_part_id] = documents
+            documents = documents_by_part[host_part_id]
+
+        matched = None
+        if documents is not None:
+            target_name = drawing_bundle.expected_drawing_filename(
+                code,
+                "" if kind == "process_doc" else str(item.get("name") or ""),
+            )
+            matcher = getattr(uploader, "_find_matching_drawing", None)
+            if callable(matcher):
+                matched = matcher(documents, target_name, code)
+        class_id = int((matched or {}).get("class_id") or 0)
+        class_name = str((matched or {}).get("class_name") or "")
+        states[code] = {
+            "known": documents is not None,
+            "host_code": host_code,
+            "host_part_id": host_part_id,
+            "host_exists": host_exists,
+            "host_document_count": (
+                len(documents) if documents is not None else None
+            ),
+            "host_has_documents": bool(documents),
+            "host_has_capp_documents": any(
+                int(row.get("class_id") or 0) == 1003
+                or str(row.get("class_name") or "").casefold()
+                == "cappdocument"
+                for row in documents or ()
+                if isinstance(row, dict)
+            ),
+            "matching_document_id": int((matched or {}).get("object_id") or 0),
+            "matching_class_id": class_id,
+            "matching_class_name": class_name,
+            "matching_iterator_no": str(
+                (matched or {}).get("iterator_no") or ""
+            ),
+        }
+    return states
+
+
 def apply_existing_original_rules(
     items: list[dict],
     relations: list[dict],
@@ -2794,6 +2903,13 @@ def precheck_with_caxa(
                 }
                 for code, part in sorted(existing_parts.items())
             ],
+            "document_states": collect_existing_document_states(
+                uploader,
+                selected,
+                existing_parts,
+                machine_products,
+                process_parents,
+            ),
             "existing_relation_items": [
                 {
                     "code": drawing_bundle.normalize_code(

@@ -36,6 +36,12 @@ def planned_node_id(code: str) -> str:
     return "planned:" + (drawing_bundle.normalize_code(code) or str(code or "").strip())
 
 
+def document_change_node_id(code: str) -> str:
+    return "change-document:" + (
+        drawing_bundle.normalize_code(code) or str(code or "").strip()
+    )
+
+
 def _item_has_existing_original(
     code: str,
     item: dict[str, Any] | None,
@@ -89,8 +95,15 @@ def collect_planned_tree_nodes(
     external_nodes: dict[str, dict] | None = None,
     precheck_info: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Compute planned ``[预计新增]`` nodes anchored only at precheck-confirmed locations."""
+    """Compute every affected drawing node anchored at precheck-confirmed locations.
+
+    New Parts remain synthetic Part nodes. Existing Parts receive synthetic
+    document children for drawing/process-document additions and upgrades, so
+    the design tree reflects every planned document change rather than only
+    newly created Part nodes.
+    """
     info = precheck_info if isinstance(precheck_info, dict) else {}
+    document_states = info.get("document_states") or {}
     by_code: dict[str, dict] = {}
     for item in items or ():
         code = drawing_bundle.normalize_code(item.get("code"))
@@ -317,6 +330,101 @@ def collect_planned_tree_nodes(
     for code in by_code:
         _resolve_placement(code)
 
+    change_type_by_code: dict[str, str] = {}
+    change_node_id_by_code: dict[str, str] = {}
+    document_overlays_by_parent: dict[tuple[str, str], list[dict[str, Any]]] = {}
+
+    def _change_type(
+        code: str,
+        item: dict,
+        has_original: bool,
+        place: dict[str, Any] | None,
+    ) -> str:
+        kind = str(item.get("kind") or "")
+        state = document_states.get(code)
+        state = state if isinstance(state, dict) else {}
+        matched = bool(state.get("matching_document_id"))
+        if kind == "process_doc":
+            machine = drawing_bundle.normalize_code(item.get("machine"))
+            host_exists, _host_pid = _item_has_existing_original(
+                machine,
+                by_code.get(machine),
+                external_nodes,
+                precheck_info,
+            )
+            if matched:
+                return "工艺文档升版"
+            if host_exists or machine in placements or bool(state.get("known")):
+                return "工艺文档新增"
+            return ""
+        if has_original:
+            if matched:
+                return "图纸升版"
+            if "known" in state:
+                return "图纸新增" if state.get("host_has_documents") else "新增"
+            # Older callers did not persist document state. Keep the previous
+            # conservative upgrade label instead of claiming a new Drawing.
+            return "图纸升版"
+        if place is not None:
+            return "新增"
+        return ""
+
+    for code, item in by_code.items():
+        kind = str(item.get("kind") or "")
+        has_original, _part_id = _item_has_existing_original(
+            code, item, external_nodes, precheck_info
+        )
+        place = placements.get(code)
+        change_type = _change_type(code, item, has_original, place)
+        if not change_type:
+            continue
+        change_type_by_code[code] = change_type
+        if kind != "process_doc" and place is not None and not has_original:
+            change_node_id_by_code[code] = planned_node_id(code)
+            continue
+
+        if kind == "process_doc":
+            host_code = drawing_bundle.normalize_code(item.get("machine"))
+        else:
+            host_code = code
+        if not host_code:
+            continue
+        host_exists, _host_pid = _item_has_existing_original(
+            host_code,
+            by_code.get(host_code),
+            external_nodes,
+            precheck_info,
+        )
+        if host_code in placements:
+            parent_kind, parent_key = "planned_part", host_code
+        elif host_exists:
+            parent_kind, parent_key = "part", host_code
+        else:
+            continue
+        node_id = document_change_node_id(code)
+        change_node_id_by_code[code] = node_id
+        row = {
+            "node_id": node_id,
+            "kind": "document",
+            "identity": code,
+            "name": str(item.get("name") or "").strip(),
+            "reference": False,
+            "planned": True,
+            "change_type": change_type,
+            "document_overlay": True,
+            "children_state": "complete",
+            "children_total": 0,
+            "data": {
+                "planned": True,
+                "document_overlay": True,
+                "change_type": change_type,
+                "code": code,
+            },
+        }
+        document_overlays_by_parent.setdefault(
+            (parent_kind, parent_key), []
+        ).append(row)
+
     children_by_parent_kind: dict[tuple[str, str], list[dict[str, Any]]] = {}
     for code, place in placements.items():
         if place.get("is_process_doc"):
@@ -341,7 +449,7 @@ def collect_planned_tree_nodes(
             ),
             "reference": False,
             "planned": True,
-            "planned_label": "预计新增",
+            "change_type": change_type_by_code.get(code, "新增"),
             "creates_product": bool(place.get("creates_product")),
             "children_state": "complete",
             "children_total": 0,
@@ -352,6 +460,9 @@ def collect_planned_tree_nodes(
     return {
         "placements": placements,
         "children_by_parent": children_by_parent_kind,
+        "document_overlays_by_parent": document_overlays_by_parent,
+        "change_types": change_type_by_code,
+        "change_node_id_by_code": change_node_id_by_code,
     }
 
 
@@ -399,6 +510,15 @@ def resolve_upload_tree_target(
     has_orig, part_id = _item_has_existing_original(
         lookup_code, lookup_item, external_nodes, precheck_info
     )
+    planned = collect_planned_tree_nodes(
+        items, relations, external_nodes, precheck_info
+    )
+    change_node_id = str(
+        planned.get("change_node_id_by_code", {}).get(code) or ""
+    )
+    change_type = str(
+        planned.get("change_types", {}).get(code) or ""
+    )
     if has_orig:
         return {
             "mode": "existing_original",
@@ -406,22 +526,19 @@ def resolve_upload_tree_target(
             "locate_kind": "part",
             "locate_code": lookup_code,
             "locate_part_id": part_id,
+            "change_node_id": change_node_id,
+            "change_type": change_type,
             "borrow_targets": borrow_targets,
         }
 
-    planned = collect_planned_tree_nodes(
-        items, relations, external_nodes, precheck_info
-    )
     place = planned["placements"].get(code)
     if place is not None:
         return {
             "mode": "planned_new",
             "code": code,
-            "planned_node_id": (
-                planned_node_id(place["parent_key"])
-                if place.get("is_process_doc")
-                else planned_node_id(code)
-            ),
+            "planned_node_id": change_node_id or planned_node_id(code),
+            "change_node_id": change_node_id,
+            "change_type": change_type,
             "anchor_kind": str(place["anchor_kind"]),
             "anchor_code": str(place.get("anchor_code") or ""),
             "anchor_part_id": int(place.get("anchor_part_id") or 0),
@@ -480,6 +597,9 @@ class UploadDesignTreePanel(QFrame):
         self._planned_model: dict[str, Any] = {
             "placements": {},
             "children_by_parent": {},
+            "document_overlays_by_parent": {},
+            "change_types": {},
+            "change_node_id_by_code": {},
         }
         self._borrow_buttons: list[QPushButton] = []
 
@@ -714,7 +834,8 @@ class UploadDesignTreePanel(QFrame):
         ident = str(row.get("identity") or "").strip()
         if row.get("planned"):
             base = ("%s %s" % (ident, name)).strip() if ident else (name or "未知对象")
-            return "[预计新增] %s" % base
+            change_type = str(row.get("change_type") or "新增").strip()
+            return "【%s】 %s" % (change_type, base)
         if kind == "root":
             return name or design_tree.ROOT_NODE_LABEL
         if kind == "folder":
@@ -724,7 +845,12 @@ class UploadDesignTreePanel(QFrame):
     @staticmethod
     def _type_label(row: dict[str, Any], *, cycle: bool = False) -> str:
         if row.get("planned"):
-            return "预计新增（产品）" if row.get("creates_product") else "预计新增"
+            change_type = str(row.get("change_type") or "新增").strip()
+            return (
+                "%s（产品）" % change_type
+                if row.get("creates_product")
+                else change_type
+            )
         kind = str(row.get("kind") or "")
         if cycle:
             return "循环引用"
@@ -1000,7 +1126,7 @@ class UploadDesignTreePanel(QFrame):
         self._apply_planned_overlay()
 
     # ------------------------------------------------------------------
-    # Planned Nodes Overlay ([预计新增])
+    # Planned Change Overlay
     # ------------------------------------------------------------------
 
     def sync_planned_nodes(
@@ -1010,7 +1136,7 @@ class UploadDesignTreePanel(QFrame):
         external_nodes: dict[str, dict] | None = None,
         precheck_info: dict[str, Any] | None = None,
     ) -> None:
-        """Refresh synthetic ``[预计新增]`` nodes without collapsing expanded branches."""
+        """Refresh synthetic change nodes without collapsing expanded branches."""
         self._plan_items = list(items or ())
         self._plan_relations = list(relations or ())
         self._plan_external = dict(external_nodes or {})
@@ -1070,8 +1196,28 @@ class UploadDesignTreePanel(QFrame):
             )
             for nrow in nested:
                 self._attach_planned_subtree(nrow, p_item)
+            self._attach_document_overlays(
+                p_item, "planned_part", child_code
+            )
             if nested:
                 p_item.setExpanded(True)
+
+    def _attach_document_overlays(
+        self,
+        parent_item: QTreeWidgetItem,
+        parent_kind: str,
+        parent_key: str,
+    ) -> None:
+        rows = (
+            self._planned_model.get("document_overlays_by_parent", {})
+            .get((parent_kind, parent_key), [])
+        )
+        for row in rows:
+            node_id = str(row.get("node_id") or "")
+            if node_id and node_id not in self._planned_items_by_id:
+                self._item_for_row(row, parent_item)
+        if rows:
+            parent_item.setExpanded(True)
 
     def _attach_planned_children_to_parent(self, parent_item: QTreeWidgetItem) -> None:
         prow = parent_item.data(0, Qt.ItemDataRole.UserRole)
@@ -1107,6 +1253,12 @@ class UploadDesignTreePanel(QFrame):
         for key in keys:
             for planned_row in children_by_parent.get(key) or []:
                 self._attach_planned_subtree(planned_row, parent_item)
+        if kind == "part":
+            ident = drawing_bundle.normalize_code(prow.get("identity"))
+            if ident:
+                self._attach_document_overlays(
+                    parent_item, "part", ident
+                )
 
     def _apply_planned_overlay(self) -> None:
         self.design_tree.setUpdatesEnabled(False)
@@ -1683,13 +1835,18 @@ class UploadDesignTreePanel(QFrame):
             return target
 
         if mode == "existing_original":
+            change_type = str(target.get("change_type") or "").strip()
             self._locate_and_select(
                 kind="part",
                 code=target["locate_code"],
                 part_id=int(target.get("locate_part_id") or 0),
                 folder_path="",
-                select_planned_id="",
-                status_prefix="已定位现网原件：%s" % target["locate_code"],
+                select_planned_id=str(target.get("change_node_id") or ""),
+                status_prefix=(
+                    "%s：%s" % (change_type, target["code"])
+                    if change_type
+                    else "已定位现网原件：%s" % target["locate_code"]
+                ),
             )
             return target
 
@@ -1701,8 +1858,16 @@ class UploadDesignTreePanel(QFrame):
             code=str(target.get("anchor_code") or ""),
             part_id=int(target.get("anchor_part_id") or 0),
             folder_path=str(target.get("anchor_folder") or ""),
-            select_planned_id=str(target.get("planned_node_id") or ""),
-            status_prefix="预计新增：%s（挂接于 %s）" % (target["code"], anchor_label),
+            select_planned_id=str(
+                target.get("change_node_id")
+                or target.get("planned_node_id")
+                or ""
+            ),
+            status_prefix="%s：%s（挂接于 %s）" % (
+                target.get("change_type") or "计划变更",
+                target["code"],
+                anchor_label,
+            ),
         )
         return target
 

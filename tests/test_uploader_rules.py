@@ -101,6 +101,63 @@ class HelperDrawingCodeFallbackTests(unittest.TestCase):
         self.assertIn("DrawingDrawNo(drawing)", source)
 
 
+class ExistingDocumentStateTests(unittest.TestCase):
+    def test_document_tab_states_distinguish_upgrade_and_addition(self):
+        uploader = CaxaUploader(None)
+        uploader.part_drawings = lambda part_id, **kwargs: [
+            {
+                "object_id": 401,
+                "class_id": 1002,
+                "class_name": "Drawing",
+                "draw_no": "01.10.0004",
+                "name": "01.10.0004 已有图纸甲.pdf",
+                "iterator_no": "b.2",
+            },
+            {
+                "object_id": 501,
+                "class_id": 1003,
+                "class_name": "CappDocument",
+                "draw_no": "Z03.TEST.001",
+                "name": "Z03.TEST.001.pdf",
+                "iterator_no": "a.3",
+            },
+        ]
+        states = upload_core.collect_existing_document_states(
+            uploader,
+            [
+                {
+                    "code": "01.10.0004",
+                    "name": "已有图纸甲",
+                    "kind": "component",
+                },
+                {
+                    "code": "01.10.0005",
+                    "name": "新增图纸乙",
+                    "kind": "component",
+                },
+                {
+                    "code": "Z03.TEST.001",
+                    "name": "",
+                    "kind": "process_doc",
+                    "machine": "03.TEST.001",
+                },
+            ],
+            {
+                "01.10.0004": {"object_id": 61},
+                "01.10.0005": {"object_id": 62},
+            },
+            [{"code": "03.TEST.001", "part_exists": True, "part_id": 51}],
+            [],
+        )
+        self.assertEqual(states["01.10.0004"]["matching_document_id"], 401)
+        self.assertEqual(states["01.10.0004"]["matching_iterator_no"], "b.2")
+        self.assertTrue(states["01.10.0005"]["host_has_documents"])
+        self.assertEqual(states["01.10.0005"]["matching_document_id"], 0)
+        self.assertEqual(states["Z03.TEST.001"]["matching_document_id"], 501)
+        self.assertTrue(states["Z03.TEST.001"]["host_has_capp_documents"])
+        self.assertEqual(states["Z03.TEST.001"]["host_part_id"], 51)
+
+
 class RuleBridge:
     def __init__(self, upload_result=None, children=None, fail_product_link=False):
         self.calls = []
