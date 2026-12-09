@@ -795,6 +795,10 @@
   `2c3ebf4d453f599a33445f3b8835aa78469b33931cb82324f944086627fcd8fe`；
   分发 ZIP SHA-256
   `53a7422073af11155de216216eda61ae7b9a94f76e1a08252ae8bfefea2bece2`。
+- GitHub prerelease
+  `v1.4.0-qt6-preview.32` 已发布到目标提交 `5128923`，上传 EXE、ZIP 和
+  `SHA256SUMS.txt`；GitHub 回读 digest 与本地 SHA-256 一致。该 tag 为预览
+  prerelease，不是正式 `v1.4.0` Release。
 
 ## 3. 真机验证状态矩阵
 

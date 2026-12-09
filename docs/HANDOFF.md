@@ -47,6 +47,10 @@
 - 分发 ZIP：
   `outputs/CAXA-Qt6-preview.32-设计树变更标记版.zip`
   SHA-256 `53a7422073af11155de216216eda61ae7b9a94f76e1a08252ae8bfefea2bece2`。
+- GitHub prerelease：
+  `https://github.com/rngt713-art/caxa-drawing-tools/releases/tag/v1.4.0-qt6-preview.32`
+  目标提交 `5128923`；上传 EXE、ZIP 和 `SHA256SUMS.txt`。该版本仍为预览
+  prerelease，不代表正式 `v1.4.0` Release。
 - `agent-mcp/requirements.txt` 的用户原有差异保持未提交。
 
 ### 远端新增修复 `22a2c30`
