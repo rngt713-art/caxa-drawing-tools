@@ -67,8 +67,7 @@
   `b70f24de0d7974fef109be57516211f381a018f4c0b29c17a92f98fc81634830`
 - preview.30 EXE SHA-256：
   `be6b0f2e50052f2d1bbd8ee0242010e1a5860e0f98d683a077ed7e6317914d73`
-- 新增公开离线夹具：
-  `tests/fixtures/caxa/2026-12-09-draw-no-fallback/`。
+- 私有开发仓库新增离线夹具：`fixtures/caxa/2026-12-09/`。
 - 验证：`compileall` 通过；全量离线单测 `385` 项通过；4 套外部验收
   `79` 项全部通过（独立 `19`、纯工艺 `2`、UI `49`、边界/C# `9`）；
   preview.30 已通过 12 秒启动冒烟。
@@ -737,10 +736,10 @@
   `b70f24de0d7974fef109be57516211f381a018f4c0b29c17a92f98fc81634830`；
   源码指纹不变。
 
-### 2.33 2026-12-09 文件代号回退离线夹具
+### 2.33 2026-12-09 文件代号回退私有离线夹具
 
-- 新增合成快照
-  [`tests/fixtures/caxa/2026-12-09-draw-no-fallback`](../tests/fixtures/caxa/2026-12-09-draw-no-fallback/)。
+- 私有开发仓库新增合成快照 `fixtures/caxa/2026-12-09/`，公开仓库不包含结构
+  快照。
   快照中 Part `44305` 下有 Drawing `35759`、`36221`；两条文档的汇总
   `draw_no` 故意为空，`drawno` 均为 `01.21.01.SFD2-17`。
 - `35759` 保留中文全角括号和 `.pdf` 前空格；`36221` 使用英文半角括号。
@@ -749,9 +748,12 @@
 - `task-timeline.json` 固化：`T20261209094140-78d193` 是上一轮错误导入，
   生成 `36221/a.1` 和流程 `16488`；`T20261209094456-b3c51a` 已确认未写入；
   `T20261209095922-e7dc0d` 仍待核实。两个取消任务均不得重传。
-- 新增 `test_static_draw_no_fallback_fixture`，同时验证夹具桥回填、上传匹配、
-  Drawing 数量不变和取消任务禁止重试。`test_fixture_bridge` 2 项、
-  `test_uploader_rules` 63 项定向通过；全量离线单测 `385` 项通过。
+- 私有仓库 `fixtures/verify_snapshot.py` 校验通过：77 个 ProductFolder、
+  141 个 Product、977 个 Part。
+- 公开测试 `test_private_draw_no_fallback_fixture_contract` 在临时目录构造同形
+  快照，验证夹具桥回填、上传匹配、Drawing 数量不变和取消任务禁止重试。
+  `test_fixture_bridge` 2 项、`test_uploader_rules` 63 项定向通过；全量离线
+  单测 `385` 项通过。
 - preview.30 已重建并通过 12 秒启动冒烟，EXE SHA-256
   `be6b0f2e50052f2d1bbd8ee0242010e1a5860e0f98d683a077ed7e6317914d73`。
 

@@ -28,9 +28,9 @@
   - `c9a605c` helper 通过 `drawno/DrawNo` 回退暴露文件代号；
   - `bf6a2ea` 记录单图升版误导入诊断；
   - `0183381` 修正取消任务时间线。
-- 新增公开合成夹具
-  `tests/fixtures/caxa/2026-12-09-draw-no-fallback/`，覆盖空 `DrawNo`、
-  有效 `drawno`、中文/英文括号名称、两个 Drawing 和取消任务不重传。
+- 私有开发仓库新增合成夹具 `fixtures/caxa/2026-12-09/`，覆盖空 `DrawNo`、
+  有效 `drawno`、中文/英文括号名称、两个 Drawing 和取消任务不重传。公开
+  仓库仅保留 `FixtureBridge` 兼容代码和临时快照回归。
 - 最新离线验证：`compileall` 通过；全量单测 **`385` 项通过**；4 套外部验收
   **`79` 项全部通过**（独立 `19`、纯工艺 `2`、UI `49`、边界/C# `9`）。
 - preview.30 已重建并通过 12 秒启动冒烟：

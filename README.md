@@ -43,10 +43,9 @@
 - Qt6 预览分支最新离线回归：385 项单元测试、9 项边界/C# 源码验收、真实 Tk
   UI 49 项、工艺 Tk UI 2 项通过。工作机真机验收与后续发布状态详见
   [验证记录](docs/VALIDATION.md)。
-- 公开仓库新增
-  [`2026-12-09-draw-no-fallback`](tests/fixtures/caxa/2026-12-09-draw-no-fallback/)
-  合成离线夹具，用于复现 `DrawNo` 为空、`drawno` 有值的重复 Drawing 场景，
-  并固化取消任务不得重传的时间线。
+- 私有开发仓库新增 `fixtures/caxa/2026-12-09` 合成离线夹具，用于复现
+  `DrawNo` 为空、`drawno` 有值的重复 Drawing 场景，并固化取消任务不得重传的
+  时间线；公开仓库只保留兼容桥接代码和动态回归。
 - 新增只读“图纸查询”页：同一图号唯一查到 Part 后，左侧只显示
   ProductFolder → Product → 真实归属上级 → 原件 → 直接子项；右侧按
   Drawing、工艺文档、3D 文档和其它分类显示属性，PDF 只嵌入第一页，

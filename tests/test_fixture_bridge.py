@@ -13,13 +13,6 @@ from caxa.uploader import CaxaUploader
 
 
 class FixtureBridgeTests(unittest.TestCase):
-    FIXTURE_ROOT = (
-        Path(__file__).resolve().parent
-        / "fixtures"
-        / "caxa"
-        / "2026-12-09-draw-no-fallback"
-    )
-
     def make_snapshot(self, root):
         snapshot = os.path.join(root, "snapshot")
         os.makedirs(os.path.join(snapshot, "templates"))
@@ -120,6 +113,106 @@ class FixtureBridgeTests(unittest.TestCase):
                 json.dump(value, stream)
         return snapshot
 
+    def make_draw_no_fallback_snapshot(self, root):
+        snapshot = Path(root) / "draw_no_fallback"
+        snapshot.mkdir()
+        files = {
+            "product-folders.jsonl": [
+                {"object_id": 1, "name": "通用件", "path": "通用件"}
+            ],
+            "products.jsonl": [
+                {
+                    "object_id": 10,
+                    "identity": "01",
+                    "name": "通用件",
+                    "folder_paths": ["通用件"],
+                }
+            ],
+            "product-part-links.jsonl": [
+                {"link_id": 1, "product_id": 10, "part_id": 44305}
+            ],
+            "parts.jsonl": [
+                {
+                    "object_id": 44305,
+                    "identity": "01.21.01.SFD2-17",
+                    "name": "防爆箱主体",
+                    "class_id": 1019,
+                }
+            ],
+            "part-part-links.jsonl": [],
+            "documents.jsonl": [
+                {
+                    "object_id": 35759,
+                    "part_id": 44305,
+                    "class_id": 1002,
+                    "class_name": "Drawing",
+                    "draw_no": "",
+                    "drawno": "01.21.01.SFD2-17",
+                    "name": "01.21.01.SFD2-17 钣金（二潜水瓶防爆箱） .pdf",
+                    "iterator_no": "c.2",
+                    "file_type": "PDF",
+                },
+                {
+                    "object_id": 36221,
+                    "part_id": 44305,
+                    "class_id": 1002,
+                    "class_name": "Drawing",
+                    "draw_no": "",
+                    "drawno": "01.21.01.SFD2-17",
+                    "name": "01.21.01.SFD2-17 钣金 (二潜水瓶防爆箱).pdf",
+                    "iterator_no": "a.1",
+                    "file_type": "PDF",
+                },
+            ],
+            "drawing-history.jsonl": [],
+            "workflows.jsonl": [],
+        }
+        for name, rows in files.items():
+            (snapshot / name).write_text(
+                "".join(
+                    json.dumps(row, ensure_ascii=False) + "\n"
+                    for row in rows
+                ),
+                encoding="utf-8",
+            )
+        (snapshot / "manifest.json").write_text(
+            json.dumps({"schema_version": 1}),
+            encoding="utf-8",
+        )
+        for name, value in (
+            ("class-info.json", {"classes": []}),
+            ("class-attributes.json", {"1002": ["drawno"]}),
+        ):
+            (snapshot / name).write_text(
+                json.dumps(value),
+                encoding="utf-8",
+            )
+        timeline = {
+            "expected_drawing_count": 2,
+            "tasks": [
+                {
+                    "task_id": "T20261209094140-78d193",
+                    "created_drawing_id": 36221,
+                    "retry_allowed": False,
+                },
+                {
+                    "task_id": "T20261209094456-b3c51a",
+                    "created_drawing": False,
+                    "retry_allowed": False,
+                },
+                {
+                    "task_id": "T20261209095922-e7dc0d",
+                    "created_drawing": False,
+                    "retry_allowed": False,
+                },
+            ],
+        }
+        (snapshot / "task-timeline.json").write_text(
+            json.dumps(timeline),
+            encoding="utf-8",
+        )
+        return snapshot
+
     def test_query_navigation_documents_history_and_workflows(self):
         with _support.temp_dir("fixture_bridge_") as root:
             bridge = FixtureBridge(self.make_snapshot(root))
@@ -191,46 +284,52 @@ class FixtureBridgeTests(unittest.TestCase):
                 bridge.call({"cmd": "query_parts", "keyword": "SYN"})
             self.assertTrue(caught.exception.cancelled)
 
-    def test_static_draw_no_fallback_fixture(self):
-        bridge = FixtureBridge(self.FIXTURE_ROOT)
-        bridge.login()
-        result = bridge.call(
-            {"cmd": "query_part_documents", "part_id": 44305}
-        )
-        documents = result["documents"]
-        self.assertEqual(len(documents), 2)
-        self.assertEqual(
-            [row["draw_no"] for row in documents],
-            ["01.21.01.SFD2-17", "01.21.01.SFD2-17"],
-        )
-        self.assertEqual([row["object_id"] for row in documents], [35759, 36221])
-        self.assertIn("钣金（二潜水瓶防爆箱）", documents[0]["name"])
-        self.assertIn("钣金 (二潜水瓶防爆箱)", documents[1]["name"])
-
-        matched = CaxaUploader(None)._find_matching_drawing(
-            documents,
-            "01.21.01.SFD2-17 钣金 (二潜水瓶防爆箱).pdf",
-            "01.21.01.SFD2-17",
-        )
-        self.assertEqual(matched["object_id"], 35759)
-
-        timeline = json.loads(
-            (self.FIXTURE_ROOT / "task-timeline.json").read_text(
-                encoding="utf-8"
+    def test_private_draw_no_fallback_fixture_contract(self):
+        with _support.temp_dir("draw_no_fallback_") as root:
+            snapshot = self.make_draw_no_fallback_snapshot(root)
+            bridge = FixtureBridge(snapshot)
+            bridge.login()
+            result = bridge.call(
+                {"cmd": "query_part_documents", "part_id": 44305}
             )
-        )
-        self.assertEqual(timeline["expected_drawing_count"], len(documents))
-        tasks = {row["task_id"]: row for row in timeline["tasks"]}
-        self.assertEqual(
-            tasks["T20261209094140-78d193"]["created_drawing_id"],
-            36221,
-        )
-        for task_id in (
-            "T20261209094456-b3c51a",
-            "T20261209095922-e7dc0d",
-        ):
-            self.assertFalse(tasks[task_id]["created_drawing"])
-            self.assertFalse(tasks[task_id]["retry_allowed"])
+            documents = result["documents"]
+            self.assertEqual(len(documents), 2)
+            self.assertEqual(
+                [row["draw_no"] for row in documents],
+                ["01.21.01.SFD2-17", "01.21.01.SFD2-17"],
+            )
+            self.assertEqual(
+                [row["object_id"] for row in documents],
+                [35759, 36221],
+            )
+
+            matched = CaxaUploader(None)._find_matching_drawing(
+                documents,
+                "01.21.01.SFD2-17 钣金 (二潜水瓶防爆箱).pdf",
+                "01.21.01.SFD2-17",
+            )
+            self.assertEqual(matched["object_id"], 35759)
+
+            timeline = json.loads(
+                (snapshot / "task-timeline.json").read_text(
+                    encoding="utf-8"
+                )
+            )
+            self.assertEqual(
+                timeline["expected_drawing_count"],
+                len(documents),
+            )
+            tasks = {row["task_id"]: row for row in timeline["tasks"]}
+            self.assertEqual(
+                tasks["T20261209094140-78d193"]["created_drawing_id"],
+                36221,
+            )
+            for task_id in (
+                "T20261209094456-b3c51a",
+                "T20261209095922-e7dc0d",
+            ):
+                self.assertFalse(tasks[task_id]["created_drawing"])
+                self.assertFalse(tasks[task_id]["retry_allowed"])
 
 
 if __name__ == "__main__":

@@ -99,28 +99,29 @@ python tests\run_external_acceptance.py tests\acceptance\process_only_ui_accepta
 
 ### 3.1 无 CAXA 离线夹具
 
-公开仓库包含一份脱敏合成夹具
-[`tests/fixtures/caxa/2026-12-09-draw-no-fallback`](../tests/fixtures/caxa/2026-12-09-draw-no-fallback/)，
-覆盖 `DrawNo` 汇总属性为空、`drawno` 实例属性有值、中文/英文括号名称差异、
-同一 Part 下两个 Drawing，以及 2026-12-09 的错误导入/取消任务时间线。定向
-回归：
+只读结构快照保存在私有开发仓库
+`rngt713-art/caxa-drawing-tools-private`，最新快照为
+`fixtures/caxa/2026-12-09/`。该快照覆盖 `DrawNo` 汇总属性为空、`drawno`
+实例属性有值、中文/英文括号名称差异、同一 Part 下两个 Drawing，以及
+2026-12-09 的错误导入/取消任务时间线。私有仓库校验：
 
 ```powershell
-python -m unittest discover -s tests -p "test_fixture_bridge.py" -v
+python fixtures\verify_snapshot.py
 ```
 
-更大规模的只读结构快照仍保存在私有开发仓库，不进入本公开仓库。将快照根目录设置到
+将快照根目录设置到
 `CAXA_FIXTURE_ROOT` 后，查询页会使用 `app/caxa/fixture_bridge.py`，不会启动
 `caxa_helper.exe`、读取上传账号或连接网络：
 
 ```powershell
-$env:CAXA_FIXTURE_ROOT = "D:\caxa-drawing-tools-private\fixtures\caxa\2026-11-30"
+$env:CAXA_FIXTURE_ROOT = "D:\caxa-drawing-tools-private\fixtures\caxa\2026-12-09"
 python .\app\upload_main.py
 ```
 
 离线模式会显示“离线夹具模式”，无需填写服务器、端口和用户名。快照应包含
 `manifest.json`、Product/Part/关系/文档/版次/流程 JSONL 和合成文件模板。
-私有仓库还应提供 `fixtures/verify_snapshot.py` 校验清单及全部 SHA-256。
+私有仓库的 `fixtures/verify_snapshot.py` 会校验清单、全部文件 SHA-256 和
+文件代号回退断言。
 
 该环境适用于查询页、文件名解析、树和文档归一化、PDF 预览、Windows 文件
 复制及纯 Python 回归。CAXA SDK、COM、权限、弹窗、缓存刷新、真实写入和网络
