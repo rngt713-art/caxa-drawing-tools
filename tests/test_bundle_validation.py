@@ -198,6 +198,29 @@ class FieldValidationTests(unittest.TestCase):
             [],
         )
 
+    def test_pdf_filename_suffix_is_not_part_of_drawing_code(self):
+        code = "Z03.HEW.008030-21S01.PDF"
+        normalized = drawing_bundle.normalize_code(code)
+        self.assertEqual(normalized, "Z03.HEW.008030-21S01")
+        self.assertEqual(
+            drawing_bundle.infer_kind(normalized),
+            ("process_doc", "03.HEW.008030-21S01"),
+        )
+        item = {
+            "code": normalized,
+            "name": "",
+            "kind": "process_doc",
+            "machine": "03.HEW.008030-21S01",
+        }
+        self.assertEqual(
+            drawing_bundle.item_problems(item, check_content=False),
+            [],
+        )
+        self.assertEqual(
+            drawing_bundle.normalize_code("01.21.01.SFD2-17.PDF"),
+            "01.21.01.SFD2-17",
+        )
+
     def test_confirmed_manual_process_machine_override_is_allowed(self):
         code = "M03.NA.030250-T01EX-EN"
         item = {

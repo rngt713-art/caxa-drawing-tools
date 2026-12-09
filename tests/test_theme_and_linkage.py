@@ -704,3 +704,36 @@ class QtThemeAndLinkageTests(unittest.TestCase):
                 export_dlg.close()
                 export_dlg.deleteLater()
                 _pump(self.app)
+
+    def test_single_upgrade_process_document_strips_pdf_suffix(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            local_pdf = Path(tmp) / "Z03.HEW.008030-21S01.pdf"
+            local_pdf.write_bytes(_MINIMAL_PDF)
+            dlg = QtUpgradeDrawingDialog(
+                target_code="Z03.HEW.008030-21S01.PDF",
+                target_kind="process_doc",
+                target_machine="03.HEW.008030-21S01",
+                local_pdf_path=str(local_pdf),
+                upload_settings={
+                    "ip": "127.0.0.1",
+                    "port": 8900,
+                    "user": "tester",
+                    "start_workflow": False,
+                },
+            )
+            try:
+                self.assertEqual(
+                    dlg.code_edit.text(),
+                    "Z03.HEW.008030-21S01",
+                )
+                item = dlg.build_upgrade_item()
+                self.assertEqual(item["code"], "Z03.HEW.008030-21S01")
+                self.assertEqual(item["machine"], "03.HEW.008030-21S01")
+                self.assertEqual(
+                    drawing_bundle.item_problems(item, check_content=True),
+                    [],
+                )
+            finally:
+                dlg.close()
+                dlg.deleteLater()
+                _pump(self.app)

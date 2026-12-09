@@ -171,6 +171,9 @@ app/
 - `CaxaUploader._find_matching_drawing()` 先做 Unicode NFKC 归一化，使全角/
   半角括号等兼容字符等价，再忽略空白；图号、中文名或其他实质字符不同仍不会
   匹配，避免把不同图纸误合并。
+- `relations.normalize_code()` 统一剥离末尾 `.PDF`。单图升版在 `draw_no`
+  为空时可以从 Drawing 文件名回退提取图号，但 `.PDF` 不得进入图号或
+  `Z03.* → 03.*` 的所属整机推导。
 - helper 的 `DrawingDrawNo()` 优先读取 `DrawNo`，为空时回退实例属性
   `drawno/DrawNo`；`part_drawings`、`query_part_documents` 和上传匹配均使用
   该值。Python 端若仍收到空 `draw_no`，再从规范文件名的图号前缀解析。

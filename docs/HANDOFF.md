@@ -32,18 +32,18 @@
   有效 `drawno`、中文/英文括号名称、两个 Drawing 和取消任务不重传。公开
   仓库仅保留 `FixtureBridge` 兼容代码和临时快照回归；私有提交为
   `b5acb4fafa5c025e2755050c209ccd90f137b3a3`。
-- 最新离线验证：`compileall` 通过；全量单测 **`385` 项通过**；4 套外部验收
+- 最新离线验证：`compileall` 通过；全量单测 **`387` 项通过**；4 套外部验收
   **`79` 项全部通过**（独立 `19`、纯工艺 `2`、UI `49`、边界/C# `9`）。
-- preview.30 已重建并通过 12 秒启动冒烟：
-  `outputs/release-v1.4.0-qt6-preview.30/CAXA-Drawing-Uploader-Qt6-Preview.exe`
-  SHA-256 `be6b0f2e50052f2d1bbd8ee0242010e1a5860e0f98d683a077ed7e6317914d73`。
+- preview.31 已重建并通过 12 秒启动冒烟：
+  `outputs/release-v1.4.0-qt6-preview.31/CAXA-Drawing-Uploader-Qt6-Preview.exe`
+  SHA-256 `55b3cb4cafe183054bd716c8e9e660c1bf4af310d9d38f61747aec3564e2b98e`。
 - helper 源码 SHA-256
   `7a97173f522c26dbf75a1f93215ee12db1e3070254ea9ccf9317b91afaab0664`；
   preview.30 重编 EXE SHA-256
   `b70f24de0d7974fef109be57516211f381a018f4c0b29c17a92f98fc81634830`。
 - 分发 ZIP：
-  `outputs/CAXA-Qt6-preview.30-文件代号回退版.zip`
-  SHA-256 `4a80d95871b60159ca921ee9a8070fab06fb5f52e1110b52cae42f439ad78473`。
+  `outputs/CAXA-Qt6-preview.31-工艺文档后缀修复版.zip`
+  SHA-256 `d213f27d9ae089e2a224554f7d2461984b906cd799875cd443678e2baec8c1eb`。
 - `agent-mcp/requirements.txt` 的用户原有差异保持未提交。
 
 ### 远端新增修复 `22a2c30`

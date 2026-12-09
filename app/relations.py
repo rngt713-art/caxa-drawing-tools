@@ -47,13 +47,16 @@ def normalize_code(value: str) -> str:
     text = str(value or "").strip()
     if not text:
         return ""
-    return (
+    normalized = (
         text.replace("，", ",")
         .replace("：", ":")
         .replace("。", ".")
         .replace("（", "(")
         .replace("）", ")")
     ).upper()
+    if normalized.endswith(".PDF"):
+        normalized = normalized[:-4].rstrip(" .")
+    return normalized
 
 
 def is_done(relation: dict) -> bool:
