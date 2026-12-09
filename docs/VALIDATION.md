@@ -663,7 +663,7 @@
   设计树 SQL 定位、Product 名称 SQL 查询和「在设计树里定位」。
 - 合并后重新编译：
   `caxa_helper.cs` `809a8e7f19c144dfd1f375edbe53ba1ad809b43fb19d054b428fbccb1a414b94`；
-  `caxa_helper.exe` `860471ccc6d58495565a0b74cf04beb7d45f1c918824173d567c27057a46349f`。
+  `caxa_helper.exe` `d4a279dbba4a40f15db047e85c9668517bb282c0567a27731c3078b298616a9a`。
 - 验证：`compileall` 通过；全量离线单测 **`380` 项通过**；4 套外部验收
   **`79` 项全部通过**；helper x86 编译通过。
 - preview.29：
