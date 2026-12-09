@@ -679,8 +679,18 @@
 - 12 月 7 日 journal `T20261207165400-54dc41` 的 target filename 为
   `01.21.01.SFD2-17 钣金 (二潜水瓶防爆箱).pdf`，`append_iteration=false`，
   结果 `remote_id=36203 iterator=a.3`。
-- 修正：`_find_matching_drawing()` 使用 Unicode NFKC 归一化并忽略空白，
-  使中文/英文括号和空格差异匹配；中文名或其他实质字符差异仍保持不匹配。
+- 12 月 9 日复测又在同一 Part `44305` 下出现 Drawing `36221 / a.1`，说明
+  修复前仍会新建文档。
+- helper 复核发现 `summary drawing.DrawNo` 对这两个文档返回空，但实例属性
+  `drawno` 有值；现已增加 `DrawingDrawNo()` 回退，只读查询可返回
+  `01.21.01.SFD2-17`。
+- 修正：`_find_matching_drawing()` 优先使用文件代号，代号为空时从规范文件名
+  前缀解析；名称比较使用 Unicode NFKC 并忽略空白，使中文/英文括号和空格差异
+  匹配，中文名或其他实质字符差异仍保持不匹配。
+- 修正后 helper 指纹：`caxa_helper.cs`
+  `7a97173f522c26dbf75a1f93215ee12db1e3070254ea9ccf9317b91afaab0664`；
+  `caxa_helper.exe`
+  `f9621bb6292dcfa07a4b26dc035597b9b83a02bef5e9e94d82427e112ee03b35`。
 
 ## 3. 真机验证状态矩阵
 

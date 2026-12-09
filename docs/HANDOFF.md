@@ -49,17 +49,17 @@
        - **情形 B（已激活前台但回读 `选中=False`：`01.21.01.SFD2-17-06`）**：已在 [`app/caxa/caxa_helper/caxa_helper.cs`](../app/caxa/caxa_helper/caxa_helper.cs) `SelectOptionAndVerify` 严格保留 `IsButtonControl(h)` + `BM_GETCHECK == 1` 验真守卫，新增提前已选中检查及 `WM_LBUTTONDOWN` + `WM_LBUTTONUP` 回退（绝不强行 `BM_SETCHECK` 伪造选中态），并输出详细 UIA/控件诊断日志。
        - **情形 C（导入确认框阻塞 1 秒引起的抢点竞态：`01.21.01.SFD2-17-01-02` / `-0702`）**：将 `ClickDialogPrimaryButton` 改为异步 `PostMessageW`（优先 `WM_COMMAND + ctrl_id`）避免在 `OnOK` 同步导入期间阻塞轮询线程；`ActivateAutoDialog` 已可见且前台时跳过多余 `ShowWindowAsync` 重绘，`StartDialogAutoConfirmer` 在 `_autoEnabled` 期间轮询间隔缩至 80ms；已在 [`tests/test_helper_confirmation_guards.py`](../tests/test_helper_confirmation_guards.py) 新增对应静态守卫断言。
 - **最新构建与测试基线（2026-12-09）**：
-  - `app/caxa/caxa_helper/caxa_helper.cs` SHA-256：`809a8e7f19c144dfd1f375edbe53ba1ad809b43fb19d054b428fbccb1a414b94`
-  - `app/caxa/caxa_helper/caxa_helper.exe` SHA-256：`d4a279dbba4a40f15db047e85c9668517bb282c0567a27731c3078b298616a9a`（合并后重新编译）
+  - `app/caxa/caxa_helper/caxa_helper.cs` SHA-256：`7a97173f522c26dbf75a1f93215ee12db1e3070254ea9ccf9317b91afaab0664`
+  - `app/caxa/caxa_helper/caxa_helper.exe` SHA-256：`f9621bb6292dcfa07a4b26dc035597b9b83a02bef5e9e94d82427e112ee03b35`（文件代号回退后重新编译）
   - 离线验收：`compileall` 通过；全量离线单测 **380 项通过**；4 套外部验收
     脚本 **79 项全部通过**（独立 `19`、纯工艺 `2`、UI `49`、边界/C# `9`）。
   - 当前预览包：`outputs/release-v1.4.0-qt6-preview.29/CAXA-Drawing-Uploader-Qt6-Preview.exe`
     SHA-256 `9f291092fb0f9dbb07a519404eff747db4c17b4af8d79a4798745f6daf7e44d2`；
     已通过 12 秒启动冒烟。
   - 当前 helper：`caxa_helper.cs`
-    `809a8e7f19c144dfd1f375edbe53ba1ad809b43fb19d054b428fbccb1a414b94`；
+    `7a97173f522c26dbf75a1f93215ee12db1e3070254ea9ccf9317b91afaab0664`；
     `caxa_helper.exe`
-    `d4a279dbba4a40f15db047e85c9668517bb282c0567a27731c3078b298616a9a`。
+    `f9621bb6292dcfa07a4b26dc035597b9b83a02bef5e9e94d82427e112ee03b35`。
   - 使用 `D:\caxahelper` 凭据只读实测 `05.05.10.000101`：父链完整命中，
     优化路径合计约 `78.7ms`；原 EAP 根零件路径约 `1331.6ms`。
   - 工作机验证重点：使用 `preview.29` 实测新图上传与多张旧图批量升版，确认不再

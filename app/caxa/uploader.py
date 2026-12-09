@@ -1652,6 +1652,11 @@ class CaxaUploader:
         for dr in drawings:
             dr_name = _drawing_name_match_key(dr.get("name"))
             dr_no = str(dr.get("draw_no") or "").strip().upper()
+            if not dr_no and dr.get("name"):
+                parsed_code, _parsed_name, _errors = (
+                    drawing_bundle.parse_drawing_filename(str(dr["name"]))
+                )
+                dr_no = drawing_bundle.normalize_code(parsed_code).upper()
             if (target_name and dr_name == target_name) or (target_no and dr_no == target_no):
                 return dr
         return None

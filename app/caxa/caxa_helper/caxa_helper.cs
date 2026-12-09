@@ -4206,10 +4206,11 @@ class CaxaHelper
                 {
                     IEAPDrawingEntity de = comp.Entity as IEAPDrawingEntity;
                     if (de == null) continue;
-                    bool nameHit = !string.IsNullOrEmpty(name) &&
-                        string.Equals(de.Name, name, StringComparison.OrdinalIgnoreCase);
+                    bool nameHit = DrawingNameMatches(de, name);
                     bool drawNoHit = onDuplicate == "new_version" && !string.IsNullOrEmpty(drawNo) &&
-                        string.Equals(de.DrawNo, drawNo, StringComparison.OrdinalIgnoreCase);
+                        string.Equals(
+                            DrawingDrawNo(de), drawNo,
+                            StringComparison.OrdinalIgnoreCase);
                     if (nameHit || drawNoHit)
                     {
                         diag["exists"] = de.ObjectID;
@@ -4323,10 +4324,11 @@ class CaxaHelper
                             {
                                 IEAPDrawingEntity de = comp.Entity as IEAPDrawingEntity;
                                 if (de == null) continue;
-                                bool nameHit = !string.IsNullOrEmpty(name) &&
-                                    string.Equals(de.Name, name, StringComparison.OrdinalIgnoreCase);
+                                bool nameHit = DrawingNameMatches(de, name);
                                 bool drawNoHit = !string.IsNullOrEmpty(drawNo) &&
-                                    string.Equals(de.DrawNo, drawNo, StringComparison.OrdinalIgnoreCase);
+                                    string.Equals(
+                                        DrawingDrawNo(de), drawNo,
+                                        StringComparison.OrdinalIgnoreCase);
                                 if (nameHit || drawNoHit)
                                 {
                                     dr = de;
@@ -5295,6 +5297,49 @@ class CaxaHelper
         catch { return ""; }
     }
 
+    static string DrawingDrawNo(IEAPDrawingEntity drawing)
+    {
+        if (drawing == null) return "";
+        try
+        {
+            string value = drawing.DrawNo;
+            if (!string.IsNullOrWhiteSpace(value)) return value.Trim();
+        }
+        catch { }
+        foreach (string propertyName in new[] { "drawno", "DrawNo" })
+        {
+            try
+            {
+                string value = drawing.GetValueAsString(propertyName);
+                if (!string.IsNullOrWhiteSpace(value)) return value.Trim();
+            }
+            catch { }
+        }
+        return "";
+    }
+
+    static string DrawingNameMatchKey(string value)
+    {
+        string normalized = (value ?? "").Normalize(NormalizationForm.FormKC);
+        var result = new StringBuilder(normalized.Length);
+        foreach (char ch in normalized)
+        {
+            if (!char.IsWhiteSpace(ch))
+                result.Append(char.ToUpperInvariant(ch));
+        }
+        return result.ToString();
+    }
+
+    static bool DrawingNameMatches(
+        IEAPDrawingEntity drawing, string targetName)
+    {
+        if (drawing == null || string.IsNullOrEmpty(targetName)) return false;
+        return string.Equals(
+            DrawingNameMatchKey(drawing.Name),
+            DrawingNameMatchKey(targetName),
+            StringComparison.Ordinal);
+    }
+
     static Dictionary<string, object> CmdQueryPartDocuments(
         Dictionary<string, object> a)
     {
@@ -5331,7 +5376,7 @@ class CaxaHelper
                     { "object_id", drawing.ObjectID },
                     { "class_id", drawing.ClassID },
                     { "class_name", GetClassNameByID(session, drawing.ClassID) },
-                    { "draw_no", drawing.DrawNo ?? "" },
+                    { "draw_no", DrawingDrawNo(drawing) },
                     { "name", drawing.Name ?? DrawingProperty(drawing, "name") },
                     { "file_name", drawing.FileName ?? "" },
                     { "iterator_no", drawing.IteratorNo ?? "" },
@@ -5801,7 +5846,7 @@ class CaxaHelper
                 }
                 catch { }
                 try { d["name"] = de.Name; } catch { }
-                try { d["draw_no"] = de.DrawNo; } catch { }
+                try { d["draw_no"] = DrawingDrawNo(de); } catch { }
                 try { d["state"] = de.StateExt; } catch { }
                 try { d["file_name"] = de.FileName; } catch { }
                 try { d["iterator_no"] = de.IteratorNo; } catch { }

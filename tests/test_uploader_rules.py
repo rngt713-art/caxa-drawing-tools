@@ -43,6 +43,20 @@ class DrawingNameMatchTests(unittest.TestCase):
         )
         self.assertIsNone(matched)
 
+    def test_matching_falls_back_to_code_from_drawing_name(self):
+        uploader = CaxaUploader(None)
+        existing = {
+            "object_id": 35759,
+            "name": "01.21.01.SFD2-17 旧名称（二潜水瓶防爆箱）.pdf",
+            "draw_no": "",
+        }
+        matched = uploader._find_matching_drawing(
+            [existing],
+            "01.21.01.SFD2-17 新名称 (二潜水瓶防爆箱).pdf",
+            "01.21.01.SFD2-17",
+        )
+        self.assertIs(matched, existing)
+
 
 class HelperProductQueryGuardTests(unittest.TestCase):
     def test_query_product_uses_fixed_readonly_sql(self):

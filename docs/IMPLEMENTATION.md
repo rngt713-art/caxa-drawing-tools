@@ -171,6 +171,9 @@ app/
 - `CaxaUploader._find_matching_drawing()` 先做 Unicode NFKC 归一化，使全角/
   半角括号等兼容字符等价，再忽略空白；图号、中文名或其他实质字符不同仍不会
   匹配，避免把不同图纸误合并。
+- helper 的 `DrawingDrawNo()` 优先读取 `DrawNo`，为空时回退实例属性
+  `drawno/DrawNo`；`part_drawings`、`query_part_documents` 和上传匹配均使用
+  该值。Python 端若仍收到空 `draw_no`，再从规范文件名的图号前缀解析。
 - **重复对象框确认加固**：
   - `SelectOptionAndVerify` 只匹配真实 Button 控件，先读已有选中态，再依次使用
     UI Automation、`BM_CLICK` 和 `WM_LBUTTONDOWN/UP`，每次都以
