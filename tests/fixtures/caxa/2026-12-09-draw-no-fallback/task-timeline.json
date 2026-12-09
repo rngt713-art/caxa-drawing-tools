@@ -1,0 +1,33 @@
+{
+  "schema_version": 1,
+  "expected_drawing_count": 2,
+  "tasks": [
+    {
+      "task_id": "T20261209094140-78d193",
+      "time": "2026-12-09 09:41:40",
+      "state": "completed",
+      "pre_read_match": false,
+      "created_drawing": true,
+      "created_drawing_id": 36221,
+      "created_iterator": "a.1",
+      "started_workflow_id": 16488,
+      "retry_allowed": false
+    },
+    {
+      "task_id": "T20261209094456-b3c51a",
+      "time": "2026-12-09 09:44:56",
+      "state": "confirmed_no_write",
+      "pre_read_match": false,
+      "created_drawing": false,
+      "retry_allowed": false
+    },
+    {
+      "task_id": "T20261209095922-e7dc0d",
+      "time": "2026-12-09 09:59:22",
+      "state": "pending_verification",
+      "pre_read_match": false,
+      "created_drawing": false,
+      "retry_allowed": false
+    }
+  ]
+}

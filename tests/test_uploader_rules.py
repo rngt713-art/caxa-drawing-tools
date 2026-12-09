@@ -78,6 +78,29 @@ class HelperProductQueryGuardTests(unittest.TestCase):
         self.assertNotIn("_svc.QueryProduct", method)
 
 
+class HelperDrawingCodeFallbackTests(unittest.TestCase):
+    def test_drawing_draw_no_falls_back_to_instance_property(self):
+        source = (
+            Path(__file__).resolve().parents[1]
+            / "app"
+            / "caxa"
+            / "caxa_helper"
+            / "caxa_helper.cs"
+        ).read_text(encoding="utf-8")
+        method = source.split(
+            "static string DrawingDrawNo(IEAPDrawingEntity drawing)",
+            1,
+        )[1].split(
+            "static string DrawingNameMatchKey(string value)",
+            1,
+        )[0]
+        self.assertIn("drawing.DrawNo", method)
+        self.assertIn('"drawno", "DrawNo"', method)
+        self.assertIn("GetValueAsString(propertyName)", method)
+        self.assertIn("DrawingDrawNo(de)", source)
+        self.assertIn("DrawingDrawNo(drawing)", source)
+
+
 class RuleBridge:
     def __init__(self, upload_result=None, children=None, fail_product_link=False):
         self.calls = []

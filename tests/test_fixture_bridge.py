@@ -5,12 +5,21 @@ from __future__ import annotations
 import json
 import os
 import unittest
+from pathlib import Path
 
 import _support
 from caxa.fixture_bridge import FixtureBridge
+from caxa.uploader import CaxaUploader
 
 
 class FixtureBridgeTests(unittest.TestCase):
+    FIXTURE_ROOT = (
+        Path(__file__).resolve().parent
+        / "fixtures"
+        / "caxa"
+        / "2026-12-09-draw-no-fallback"
+    )
+
     def make_snapshot(self, root):
         snapshot = os.path.join(root, "snapshot")
         os.makedirs(os.path.join(snapshot, "templates"))
@@ -181,6 +190,47 @@ class FixtureBridgeTests(unittest.TestCase):
             with self.assertRaises(CaxaError) as caught:
                 bridge.call({"cmd": "query_parts", "keyword": "SYN"})
             self.assertTrue(caught.exception.cancelled)
+
+    def test_static_draw_no_fallback_fixture(self):
+        bridge = FixtureBridge(self.FIXTURE_ROOT)
+        bridge.login()
+        result = bridge.call(
+            {"cmd": "query_part_documents", "part_id": 44305}
+        )
+        documents = result["documents"]
+        self.assertEqual(len(documents), 2)
+        self.assertEqual(
+            [row["draw_no"] for row in documents],
+            ["01.21.01.SFD2-17", "01.21.01.SFD2-17"],
+        )
+        self.assertEqual([row["object_id"] for row in documents], [35759, 36221])
+        self.assertIn("钣金（二潜水瓶防爆箱）", documents[0]["name"])
+        self.assertIn("钣金 (二潜水瓶防爆箱)", documents[1]["name"])
+
+        matched = CaxaUploader(None)._find_matching_drawing(
+            documents,
+            "01.21.01.SFD2-17 钣金 (二潜水瓶防爆箱).pdf",
+            "01.21.01.SFD2-17",
+        )
+        self.assertEqual(matched["object_id"], 35759)
+
+        timeline = json.loads(
+            (self.FIXTURE_ROOT / "task-timeline.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        self.assertEqual(timeline["expected_drawing_count"], len(documents))
+        tasks = {row["task_id"]: row for row in timeline["tasks"]}
+        self.assertEqual(
+            tasks["T20261209094140-78d193"]["created_drawing_id"],
+            36221,
+        )
+        for task_id in (
+            "T20261209094456-b3c51a",
+            "T20261209095922-e7dc0d",
+        ):
+            self.assertFalse(tasks[task_id]["created_drawing"])
+            self.assertFalse(tasks[task_id]["retry_allowed"])
 
 
 if __name__ == "__main__":

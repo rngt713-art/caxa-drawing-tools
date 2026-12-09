@@ -99,7 +99,17 @@ python tests\run_external_acceptance.py tests\acceptance\process_only_ui_accepta
 
 ### 3.1 无 CAXA 离线夹具
 
-只读结构快照保存在私有开发仓库，不进入本公开仓库。将快照根目录设置到
+公开仓库包含一份脱敏合成夹具
+[`tests/fixtures/caxa/2026-12-09-draw-no-fallback`](../tests/fixtures/caxa/2026-12-09-draw-no-fallback/)，
+覆盖 `DrawNo` 汇总属性为空、`drawno` 实例属性有值、中文/英文括号名称差异、
+同一 Part 下两个 Drawing，以及 2026-12-09 的错误导入/取消任务时间线。定向
+回归：
+
+```powershell
+python -m unittest discover -s tests -p "test_fixture_bridge.py" -v
+```
+
+更大规模的只读结构快照仍保存在私有开发仓库，不进入本公开仓库。将快照根目录设置到
 `CAXA_FIXTURE_ROOT` 后，查询页会使用 `app/caxa/fixture_bridge.py`，不会启动
 `caxa_helper.exe`、读取上传账号或连接网络：
 

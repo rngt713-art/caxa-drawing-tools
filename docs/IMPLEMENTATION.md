@@ -174,6 +174,12 @@ app/
 - helper 的 `DrawingDrawNo()` 优先读取 `DrawNo`，为空时回退实例属性
   `drawno/DrawNo`；`part_drawings`、`query_part_documents` 和上传匹配均使用
   该值。Python 端若仍收到空 `draw_no`，再从规范文件名的图号前缀解析。
+  离线 `FixtureBridge` 使用同一回退顺序，保证合成快照能覆盖现场属性差异。
+- 公开夹具
+  [`tests/fixtures/caxa/2026-12-09-draw-no-fallback`](../tests/fixtures/caxa/2026-12-09-draw-no-fallback/)
+  固化同一 Part 下中文/英文括号名称、空 `draw_no`、有效 `drawno`、两个
+  Drawing 和三次任务时间线。回归同时断言上传匹配命中旧 Drawing，以及
+  `09:44`、`09:59` 取消任务没有新增对象且不得重传。
 - **重复对象框确认加固**：
   - `SelectOptionAndVerify` 只匹配真实 Button 控件，先读已有选中态，再依次使用
     UI Automation、`BM_CLICK` 和 `WM_LBUTTONDOWN/UP`，每次都以

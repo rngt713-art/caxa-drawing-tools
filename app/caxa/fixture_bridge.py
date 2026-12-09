@@ -185,12 +185,19 @@ class FixtureBridge:
             for row in self._part_children(part_id)
         ]
 
+    def _drawing_draw_no(self, row: dict) -> str:
+        for key in ("draw_no", "drawno", "DrawNo"):
+            value = str(row.get(key) or "").strip()
+            if value:
+                return value
+        return ""
+
     def _document_item(self, row: dict) -> dict:
         return {
             "object_id": int(row["object_id"]),
             "class_id": int(row["class_id"]),
             "class_name": row.get("class_name") or "",
-            "draw_no": row.get("draw_no") or "",
+            "draw_no": self._drawing_draw_no(row),
             "name": row.get("name") or "",
             "file_name": row.get("file_name") or "",
             "iterator_no": row.get("iterator_no") or "",

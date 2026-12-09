@@ -19,7 +19,31 @@
 
 > 继续改代码、重构或处理外部评审前，请先读 [`BUSINESS_REQUIREMENTS.md`](BUSINESS_REQUIREMENTS.md)、[`IMPLEMENTATION.md`](IMPLEMENTATION.md)，涉及 helper/CAXA 接口时加读 [`CAXA_INTERNALS.md`](CAXA_INTERNALS.md)。
 
-## 当前 Qt6 预览分支（2026-12-08 合并交接）
+## 当前 Qt6 预览分支（2026-12-09 文件代号回退交接）
+
+- GitHub 远端基线：`28583f9`（导入框单次点击锁合并完成）。
+- 本轮已纳入的 5 个原有修复与记录提交：
+  - `1f75a63` 忽略 `.pdf` 前空白；
+  - `a0dd5b8` NFKC 归一化全/半角括号并忽略名称空白；
+  - `c9a605c` helper 通过 `drawno/DrawNo` 回退暴露文件代号；
+  - `bf6a2ea` 记录单图升版误导入诊断；
+  - `0183381` 修正取消任务时间线。
+- 新增公开合成夹具
+  `tests/fixtures/caxa/2026-12-09-draw-no-fallback/`，覆盖空 `DrawNo`、
+  有效 `drawno`、中文/英文括号名称、两个 Drawing 和取消任务不重传。
+- 最新离线验证：`compileall` 通过；全量单测 **`385` 项通过**；4 套外部验收
+  **`79` 项全部通过**（独立 `19`、纯工艺 `2`、UI `49`、边界/C# `9`）。
+- preview.30 已重建并通过 12 秒启动冒烟：
+  `outputs/release-v1.4.0-qt6-preview.30/CAXA-Drawing-Uploader-Qt6-Preview.exe`
+  SHA-256 `be6b0f2e50052f2d1bbd8ee0242010e1a5860e0f98d683a077ed7e6317914d73`。
+- helper 源码 SHA-256
+  `7a97173f522c26dbf75a1f93215ee12db1e3070254ea9ccf9317b91afaab0664`；
+  preview.30 重编 EXE SHA-256
+  `b70f24de0d7974fef109be57516211f381a018f4c0b29c17a92f98fc81634830`。
+- 分发 ZIP：
+  `outputs/CAXA-Qt6-preview.30-文件代号回退版.zip`
+  SHA-256 `9bed27a7f684f838bc411a4df63b596973b505825ac2483ce335038745c07de8`。
+- `agent-mcp/requirements.txt` 的用户原有差异保持未提交。
 
 ### 远端新增修复 `22a2c30`
 

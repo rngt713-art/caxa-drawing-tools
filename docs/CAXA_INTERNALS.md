@@ -95,6 +95,12 @@
   `part_drawings` 完整时间线、helper 原始返回和 iterator/history 变化，待复现
   后再决定是否调整回读策略。
 - **文件名与版次字段兼容**：部分环境下 `part_drawings` 的实际文件名保存在 `name` 字段而 `file_name` 为空，恢复核对逻辑必须同时匹配两者；同时不能用旧 `DocumentOfWFInstance` 历史流程关联判定禁止升版，反审回到「设计」态的图纸可正常追加版次。
+- **文件代号字段兼容（2026-12-09 现场确认）**：界面“文件代号”有值时，
+  `IEAPDrawingEntity.DrawNo` 仍可能返回空；必须继续调用实例属性
+  `GetValueAsString("drawno")`，必要时再试 `"DrawNo"`。helper 的
+  `DrawingDrawNo()` 统一处理该回退，`part_drawings`、`query_part_documents`
+  和重复对象匹配均不得直接信任汇总属性 `DrawNo`。Python 端还应从规范文件名
+  前缀解析图号，作为第二道只读兜底。
 - **导入/追加区分**：上传弹窗中的“在现有版本上追加新的版次”底层是在同一 `Drawing(1002)` 与同一 `drawingRev` 下追加 `drawingItr(3221) + File(3064)`；不能将其与 `EAPDrawingEntity.NewRelease()`（`new_release`）混淆。
 - **低层 `InputFileToPart` 一次只允许尝试一个类**：该调用是写入，
   返回 `null` 或抛异常不能证明没有创建对象。过去按

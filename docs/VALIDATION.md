@@ -50,6 +50,29 @@
 - 本地预览 `v1.4.0-qt6-preview.8` SHA-256：
   `9a087d30feec53d3e37fab860ea04514a5fcbdb6feb3a3408d1bab11b0fb5929`
 
+### 1.3 2026-12-09 文件代号回退与离线夹具基线
+
+- 分支：`feat/qt6-frontend`
+- GitHub 远端基线：`28583f9 Merge remote-tracking branch
+  'origin/feat/qt6-frontend' into feat/qt6-frontend`
+- 本轮本地修复与记录：
+  - `1f75a63 fix(upload): ignore whitespace before pdf suffix`
+  - `a0dd5b8 fix(upload): normalize fullwidth punctuation in drawing names`
+  - `c9a605c fix(helper): expose drawing code for duplicate matching`
+  - `bf6a2ea docs: record single-upgrade duplicate diagnosis`
+  - `0183381 docs: clarify canceled upgrade task timeline`
+- helper 源码 SHA-256：
+  `7a97173f522c26dbf75a1f93215ee12db1e3070254ea9ccf9317b91afaab0664`
+- helper EXE SHA-256（preview.30 重编）：
+  `b70f24de0d7974fef109be57516211f381a018f4c0b29c17a92f98fc81634830`
+- preview.30 EXE SHA-256：
+  `be6b0f2e50052f2d1bbd8ee0242010e1a5860e0f98d683a077ed7e6317914d73`
+- 新增公开离线夹具：
+  `tests/fixtures/caxa/2026-12-09-draw-no-fallback/`。
+- 验证：`compileall` 通过；全量离线单测 `385` 项通过；4 套外部验收
+  `79` 项全部通过（独立 `19`、纯工艺 `2`、UI `49`、边界/C# `9`）；
+  preview.30 已通过 12 秒启动冒烟。
+
 ---
 
 ## 2. 当前离线全量验证（2026-11-30）
@@ -710,6 +733,27 @@
   `7a97173f522c26dbf75a1f93215ee12db1e3070254ea9ccf9317b91afaab0664`；
   `caxa_helper.exe`
   `f9621bb6292dcfa07a4b26dc035597b9b83a02bef5e9e94d82427e112ee03b35`。
+- preview.30 重新编译 helper 后 EXE 指纹为
+  `b70f24de0d7974fef109be57516211f381a018f4c0b29c17a92f98fc81634830`；
+  源码指纹不变。
+
+### 2.33 2026-12-09 文件代号回退离线夹具
+
+- 新增合成快照
+  [`tests/fixtures/caxa/2026-12-09-draw-no-fallback`](../tests/fixtures/caxa/2026-12-09-draw-no-fallback/)。
+  快照中 Part `44305` 下有 Drawing `35759`、`36221`；两条文档的汇总
+  `draw_no` 故意为空，`drawno` 均为 `01.21.01.SFD2-17`。
+- `35759` 保留中文全角括号和 `.pdf` 前空格；`36221` 使用英文半角括号。
+  `FixtureBridge` 按 `draw_no → drawno → DrawNo` 顺序回填文件代号，确保
+  `CaxaUploader._find_matching_drawing()` 优先命中旧 Drawing `35759`。
+- `task-timeline.json` 固化：`T20261209094140-78d193` 是上一轮错误导入，
+  生成 `36221/a.1` 和流程 `16488`；`T20261209094456-b3c51a` 已确认未写入；
+  `T20261209095922-e7dc0d` 仍待核实。两个取消任务均不得重传。
+- 新增 `test_static_draw_no_fallback_fixture`，同时验证夹具桥回填、上传匹配、
+  Drawing 数量不变和取消任务禁止重试。`test_fixture_bridge` 2 项、
+  `test_uploader_rules` 63 项定向通过；全量离线单测 `385` 项通过。
+- preview.30 已重建并通过 12 秒启动冒烟，EXE SHA-256
+  `be6b0f2e50052f2d1bbd8ee0242010e1a5860e0f98d683a077ed7e6317914d73`。
 
 ## 3. 真机验证状态矩阵
 
@@ -725,6 +769,7 @@
 | **仅限本批新建借用的原地撤回** | *新功能* | **待真机首次验证** | 已完成单测与 UI 离线全覆盖，须按 [`BUILD_AND_TEST.md`](BUILD_AND_TEST.md) §4.2 `T5` 完成工作机实测 |
 | 自动覆盖更新器（`update_checker.py`） | 已在 `v1.2.0+` Release 链验证思路 | **待回归确认** | 本轮加固了 HTTPS 校验与替换失败回滚；待下一正式 Release 实测 |
 | **Qt6 设计树、名称搜索与取消** | 2026-12-01 已在公司 CAXA 客户端完成只读验证 | **功能完成，待业务现场小批验收** | 名称搜索、`01.10` 子项加载和取消已现场验证；仍需按 [`BUILD_AND_TEST.md`](BUILD_AND_TEST.md) §4.3 完成目录、回退、缓存和反向定位验收 |
+| **重复 Drawing 文件代号回退与名称归一化** | 2026-12-09 已用现场只读数据确认 `drawno` 有值、汇总 `DrawNo` 为空 | **离线夹具完成，待真机升版复测** | 必须用新包验证已有 Drawing 先命中文件代号，再进入“追加新的版次”；取消任务保持待核实且禁止重传 |
 
 ---
 
