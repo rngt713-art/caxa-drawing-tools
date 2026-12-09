@@ -28,6 +28,7 @@
   非阻塞 `PostMessageW`，`22a2c30` 再增加按 `_uploadSequence` 隔离的
   `importClickedSeq` 单次点击锁和 `IsWindowEnabled(dlg)` 守卫。
 - 已保留远端新增的静态守卫回归；合并后以本地重新编译的 helper 指纹为准。
+- 远端提交已拣选为本地 `fad886d`。
 
 - **工作区路径**：
   `C:\Users\user\Documents\Codex\2026-11-04\bang\release\caxa-drawing-tools\work\qt6-preview`
@@ -47,24 +48,24 @@
        - **情形 A（安全守卫拦截：`01.21.01.SFD2-17`）**：`drawing_count: 1` 但 `pre_read_match=false`，Python 按安全规则下发 `allow_dup=False`、`scope_denied` 拦截属预期保护；已在 `pre_read_done` 补充已有图纸摘要，便于后续直接核实名称/图号差异。
        - **情形 B（已激活前台但回读 `选中=False`：`01.21.01.SFD2-17-06`）**：已在 [`app/caxa/caxa_helper/caxa_helper.cs`](../app/caxa/caxa_helper/caxa_helper.cs) `SelectOptionAndVerify` 严格保留 `IsButtonControl(h)` + `BM_GETCHECK == 1` 验真守卫，新增提前已选中检查及 `WM_LBUTTONDOWN` + `WM_LBUTTONUP` 回退（绝不强行 `BM_SETCHECK` 伪造选中态），并输出详细 UIA/控件诊断日志。
        - **情形 C（导入确认框阻塞 1 秒引起的抢点竞态：`01.21.01.SFD2-17-01-02` / `-0702`）**：将 `ClickDialogPrimaryButton` 改为异步 `PostMessageW`（优先 `WM_COMMAND + ctrl_id`）避免在 `OnOK` 同步导入期间阻塞轮询线程；`ActivateAutoDialog` 已可见且前台时跳过多余 `ShowWindowAsync` 重绘，`StartDialogAutoConfirmer` 在 `_autoEnabled` 期间轮询间隔缩至 80ms；已在 [`tests/test_helper_confirmation_guards.py`](../tests/test_helper_confirmation_guards.py) 新增对应静态守卫断言。
-- **最新构建与测试基线（2026-12-08）**：
-  - `app/caxa/caxa_helper/caxa_helper.cs` SHA-256：`09eaac6ff4cb3f9c9955d4143330293e18847ed01a4e2024575ce230c9b779b1`
-  - `app/caxa/caxa_helper/caxa_helper.exe` SHA-256：`14f9126f5764d6bd0eb4fc3b025bbcf6b416026f868787a1d22443dd5df15da7`（本机已通过 `vendor/caxa-2011r3/` + `build_helper.ps1 -Force` 重新编译并入库）
-  - 离线验收：`compileall` 通过；全量离线单测 **379 项通过**；4 套外部验收
+- **最新构建与测试基线（2026-12-09）**：
+  - `app/caxa/caxa_helper/caxa_helper.cs` SHA-256：`809a8e7f19c144dfd1f375edbe53ba1ad809b43fb19d054b428fbccb1a414b94`
+  - `app/caxa/caxa_helper/caxa_helper.exe` SHA-256：`860471ccc6d58495565a0b74cf04beb7d45f1c918824173d567c27057a46349f`（合并后重新编译）
+  - 离线验收：`compileall` 通过；全量离线单测 **380 项通过**；4 套外部验收
     脚本 **79 项全部通过**（独立 `19`、纯工艺 `2`、UI `49`、边界/C# `9`）。
-  - 当前预览包：`outputs/release-v1.4.0-qt6-preview.28/CAXA-Drawing-Uploader-Qt6-Preview.exe`
-    SHA-256 `77eec9340082e9f6bd9f62cc36a1035d95d80b30209a49b26bcf283f2b08b066`；
+  - 当前预览包：`outputs/release-v1.4.0-qt6-preview.29/CAXA-Drawing-Uploader-Qt6-Preview.exe`
+    SHA-256 `9f291092fb0f9dbb07a519404eff747db4c17b4af8d79a4798745f6daf7e44d2`；
     已通过 12 秒启动冒烟。
   - 当前 helper：`caxa_helper.cs`
-    `ab9b142d5c0a07004c3fd6cd700af91a25051e591dd79d7a3d8d974cf0317c40`；
+    `809a8e7f19c144dfd1f375edbe53ba1ad809b43fb19d054b428fbccb1a414b94`；
     `caxa_helper.exe`
-    `4b6ffb1d58b66a68c05ab4dd40e62a858f9334e8e068b84e315aeb6fd16390c1`。
+    `860471ccc6d58495565a0b74cf04beb7d45f1c918824173d567c27057a46349f`。
   - 使用 `D:\caxahelper` 凭据只读实测 `05.05.10.000101`：父链完整命中，
     优化路径合计约 `78.7ms`；原 EAP 根零件路径约 `1331.6ms`。
-  - 工作机验证重点：使用 `preview.28` 实测新图上传与多张旧图批量升版，确认不再
+  - 工作机验证重点：使用 `preview.29` 实测新图上传与多张旧图批量升版，确认不再
     出现 `Circular reference detected` 报错，且重复对象提示框自动选中并确认
     稳定无滞后；同时用未缓存账号复测 `05.05.10.0001`、`W30` 和上传页右键本地定位。
-  - 用户已手动上传图纸，现场复测不得重传；`preview.28` 修复产品名称查询索引越界。
+  - 用户已手动上传图纸，现场复测不得重传；`preview.29` 合并导入框单次点击锁。
 
 ## 当前 Qt6 预览分支历史记录（2026-12-03）
 

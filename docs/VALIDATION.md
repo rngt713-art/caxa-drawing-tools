@@ -649,13 +649,28 @@
 - **本轮加固与重构产物**：
   - 在 `a02aa07` 已改为非阻塞 `PostMessageW` 的基础上，于 [`app/caxa/caxa_helper/caxa_helper.cs`](../app/caxa/caxa_helper/caxa_helper.cs) `StartDialogAutoConfirmer()` 为「导入文件确认对话框」补齐 `importClickedSeq != uploadSequence` 单次点击锁与 `IsWindowEnabled(dlg)` 状态守卫，并在日志记录 `hwnd / pid / seq`。
   - 在 [`tests/test_helper_confirmation_guards.py`](../tests/test_helper_confirmation_guards.py) 补充 `importClickedSeq` 与 `IsWindowEnabled(dlg)` 静态守卫断言。
-  - 重新编译指纹：`caxa_helper.cs` SHA-256 `78fbc88a420bedac06193dc3d5d55fbae3295ce700002bcfbc33ec9529923c34`，`caxa_helper.exe` SHA-256 `8b6abb0b90334ad43dce801588d469ddadd939a8fed844c6f14451c41434019e`。
+  - 远端提交原指纹：`caxa_helper.cs` `78fbc88a420bedac06193dc3d5d55fbae3295ce700002bcfbc33ec9529923c34`，`caxa_helper.exe` `8b6abb0b90334ad43dce801588d469ddadd939a8fed844c6f14451c41434019e`。
 - **离线验证结果**：
   - `python -m compileall -q app tests`：通过；
   - `test_helper_confirmation_guards`（`8` 项）+ `test_uploader_rules`（`58` 项）：`66` 项全部通过；
   - 边界/C# 源码验收 `boundary_acceptance.py`：`9` 项全部通过；
   - 全量离线单元测试 `python -m unittest discover -s tests -p "test_*.py" -q`：**`371` 项通过（`skipped=2`）**。
   - 待现场验证：工作机拉取最新分支（含本地设计树性能优化如需一并发布请先推送合流）并重打包 EXE 分发给李秋雨等同事，实测旧图纸升版只追加 1 个版次、不再叠出多余版次或触发循环引用报错。
+
+### 2.30 2026-12-09 合并远端导入框单次点击锁
+
+- 远端 `22a2c30` 已拣选为本地 `fad886d`，保留远端静态守卫回归并叠加本地
+  设计树 SQL 定位、Product 名称 SQL 查询和「在设计树里定位」。
+- 合并后重新编译：
+  `caxa_helper.cs` `809a8e7f19c144dfd1f375edbe53ba1ad809b43fb19d054b428fbccb1a414b94`；
+  `caxa_helper.exe` `860471ccc6d58495565a0b74cf04beb7d45f1c918824173d567c27057a46349f`。
+- 验证：`compileall` 通过；全量离线单测 **`380` 项通过**；4 套外部验收
+  **`79` 项全部通过**；helper x86 编译通过。
+- preview.29：
+  `CAXA-Drawing-Uploader-Qt6-Preview.exe`
+  `9f291092fb0f9dbb07a519404eff747db4c17b4af8d79a4798745f6daf7e44d2`；
+  12 秒启动冒烟通过。
+
 ## 3. 真机验证状态矩阵
 
 下表区分**历史版本已在工作机/抓包验证过的功能**与**在 `79e5c28` 修改后仍待工作机小批验证的内容**：
