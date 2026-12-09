@@ -30,7 +30,8 @@
   - `0183381` 修正取消任务时间线。
 - 私有开发仓库新增合成夹具 `fixtures/caxa/2026-12-09/`，覆盖空 `DrawNo`、
   有效 `drawno`、中文/英文括号名称、两个 Drawing 和取消任务不重传。公开
-  仓库仅保留 `FixtureBridge` 兼容代码和临时快照回归。
+  仓库仅保留 `FixtureBridge` 兼容代码和临时快照回归；私有提交为
+  `b5acb4fafa5c025e2755050c209ccd90f137b3a3`。
 - 最新离线验证：`compileall` 通过；全量单测 **`385` 项通过**；4 套外部验收
   **`79` 项全部通过**（独立 `19`、纯工艺 `2`、UI `49`、边界/C# `9`）。
 - preview.30 已重建并通过 12 秒启动冒烟：
@@ -42,7 +43,7 @@
   `b70f24de0d7974fef109be57516211f381a018f4c0b29c17a92f98fc81634830`。
 - 分发 ZIP：
   `outputs/CAXA-Qt6-preview.30-文件代号回退版.zip`
-  SHA-256 `9bed27a7f684f838bc411a4df63b596973b505825ac2483ce335038745c07de8`。
+  SHA-256 `4a80d95871b60159ca921ee9a8070fab06fb5f52e1110b52cae42f439ad78473`。
 - `agent-mcp/requirements.txt` 的用户原有差异保持未提交。
 
 ### 远端新增修复 `22a2c30`
