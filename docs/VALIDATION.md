@@ -800,6 +800,18 @@
   `SHA256SUMS.txt`；GitHub 回读 digest 与本地 SHA-256 一致。该 tag 为预览
   prerelease，不是正式 `v1.4.0` Release。
 
+### 2.36 2026-12-09 修复上传页设计树远端定位未缓存零件 `UnboundLocalError`
+
+- **问题根因**：拉取远端 `09e6b7b` 后代码审阅发现，[`app/qt_ui/upload_design_tree.py`](../app/qt_ui/upload_design_tree.py)
+  `UploadDesignTreePanel._locate_and_select()` 的后台线程 `_worker()` 在循环 `for prod in product_contexts:` 中先读取 `chain[0][0]` 检查根零件缓存，而后才通过 `query_logic.build_owner_chain_to_roots(...)` 给 `chain` 赋值；当上传页定位缓存中尚未收录的普通零件或图纸变更时，会直接触发 `UnboundLocalError`。
+- **修复内容**：
+  - 改为先调 `_product_root_parts(pid)` 并写入 `cache.replace_product_roots([prod_node], roots)`，再由 `root_ids` 调用 `build_owner_chain_to_roots(...)` 计算 `chain`，校验 `chain[0][0] in root_ids` 及根零件缓存节点存在后逐级加载子项。
+  - 在 [`tests/test_upload_design_tree_regressions.py`](../tests/test_upload_design_tree_regressions.py) 新增 `test_cold_part_locate_loads_remote_chain_without_unbound_local_error`，在空零件缓存下完整跑通 `navigate → products_in_folder → product_root_parts_sql → part_parents_sql → part_children_sql` 远端定位并验证真实归属 Part 下挂载变更节点。
+- **验证结果**：
+  - `python -m compileall -q app tests`：通过；
+  - 定向回归（`test_upload_design_tree_regressions` `10` 项 + `test_qt_linkage_features` + `test_theme_and_linkage` + `test_query_feature`）：沙箱 `58/59` 通过（仅 `test_file_clipboard_contains_real_file_drop` 受沙箱剪贴板权限限制）；
+  - 宿主机全量离线单元测试 `python -m unittest discover -s tests -p "test_*.py" -q`：**`391` 项通过（`skipped=2`）**。
+
 ## 3. 真机验证状态矩阵
 
 下表区分**历史版本已在工作机/抓包验证过的功能**与**在 `79e5c28` 修改后仍待工作机小批验证的内容**：

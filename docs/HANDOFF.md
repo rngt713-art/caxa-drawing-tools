@@ -19,9 +19,12 @@
 
 > 继续改代码、重构或处理外部评审前，请先读 [`BUSINESS_REQUIREMENTS.md`](BUSINESS_REQUIREMENTS.md)、[`IMPLEMENTATION.md`](IMPLEMENTATION.md)，涉及 helper/CAXA 接口时加读 [`CAXA_INTERNALS.md`](CAXA_INTERNALS.md)。
 
-## 当前 Qt6 预览分支（2026-12-09 文件代号回退交接）
+## 当前 Qt6 预览分支（2026-12-09 文件代号回退交接与设计树定位修复）
 
-- GitHub 远端基线：`28583f9`（导入框单次点击锁合并完成）。
+- **最近补充修复（基于 `09e6b7b`）**：
+  - 修复 [`app/qt_ui/upload_design_tree.py`](../app/qt_ui/upload_design_tree.py) `_locate_and_select` 后台定位未缓存零件/图纸时在 `chain` 赋值前读取 `chain[0][0]` 触发的 `UnboundLocalError`，改为先拉取并写入产品根零件缓存再计算归属父链。
+  - [`tests/test_upload_design_tree_regressions.py`](../tests/test_upload_design_tree_regressions.py) 新增冷缓存零件远端定位回归（`10` 项全部通过）；全量离线单元测试 **`391` 项通过**（`skipped=2`）。
+- GitHub 远端上一基线：`09e6b7b` / `28583f9`（导入框单次点击锁合并与 `preview.32` 预发布）。
 - 本轮已纳入的 5 个原有修复与记录提交：
   - `1f75a63` 忽略 `.pdf` 前空白；
   - `a0dd5b8` NFKC 归一化全/半角括号并忽略名称空白；
@@ -62,6 +65,8 @@
 - 已保留远端新增的静态守卫回归；合并后以本地重新编译的 helper 指纹为准。
 - 远端提交已拣选为本地 `fad886d`。
 
+### 工作机合并基线（2026-12-07～2026-12-09：`9affebc` / `preview.29`）
+
 - **工作区路径**：
   `C:\Users\user\Documents\Codex\2026-11-04\bang\release\caxa-drawing-tools\work\qt6-preview`
 - **当前分支与基线**：`feat/qt6-frontend`。本地 `12e024d` 包含 W30 完整目录定位
@@ -88,10 +93,6 @@
   - 当前预览包：`outputs/release-v1.4.0-qt6-preview.29/CAXA-Drawing-Uploader-Qt6-Preview.exe`
     SHA-256 `9f291092fb0f9dbb07a519404eff747db4c17b4af8d79a4798745f6daf7e44d2`；
     已通过 12 秒启动冒烟。
-  - 当前 helper：`caxa_helper.cs`
-    `7a97173f522c26dbf75a1f93215ee12db1e3070254ea9ccf9317b91afaab0664`；
-    `caxa_helper.exe`
-    `f9621bb6292dcfa07a4b26dc035597b9b83a02bef5e9e94d82427e112ee03b35`。
   - 使用 `D:\caxahelper` 凭据只读实测 `05.05.10.000101`：父链完整命中，
     优化路径合计约 `78.7ms`；原 EAP 根零件路径约 `1331.6ms`。
   - 工作机验证重点：使用 `preview.29` 实测新图上传与多张旧图批量升版，确认不再

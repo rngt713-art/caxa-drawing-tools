@@ -2020,14 +2020,8 @@ class UploadDesignTreePanel(QFrame):
                         design_tree.folder_node_id(p_str),
                         service.products_in_folder(p_str),
                     )
-                root_node = design_tree.part_node_id(prod_node, chain[0][0])
-                if cache.node(root_node) is None:
-                    roots = _product_root_parts(pid)
-                    cache.replace_product_roots([prod_node], roots)
-                    if cache.node(root_node) is None:
-                        continue
-                else:
-                    roots = _product_root_parts(pid)
+                roots = _product_root_parts(pid)
+                cache.replace_product_roots([prod_node], roots)
                 root_ids = {
                     int(row.get("object_id") or row.get("part_id") or 0)
                     for row in roots
@@ -2039,6 +2033,9 @@ class UploadDesignTreePanel(QFrame):
                     parent_rows,
                 )
                 if not chain or chain[0][0] not in root_ids:
+                    continue
+                root_node = design_tree.part_node_id(prod_node, chain[0][0])
+                if cache.node(root_node) is None:
                     continue
                 parent_node = prod_node
                 for idx, (cid, _cident) in enumerate(chain):

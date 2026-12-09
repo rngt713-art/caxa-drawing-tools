@@ -459,6 +459,77 @@ class UploadDesignTreeRegressionTests(unittest.TestCase):
             self.assertEqual(self.panel.locate_status_label.text(), status)
             self.assertIsNone(self.panel.design_tree.currentItem())
 
+    def test_cold_part_locate_loads_remote_chain_without_unbound_local_error(self):
+        child_code = "01.10.0007"
+        child_id = 77
+        self.service.navigate.return_value = {
+            "part": {"object_id": child_id, "identity": child_code, "name": "冷缓存子件"},
+            "products": [
+                {
+                    "product_id": 101,
+                    "product_identity": "PRODUCT-101",
+                    "folder_paths": [self.folder],
+                }
+            ],
+        }
+        self.service.products_in_folder.return_value = [
+            {"object_id": 101, "identity": "PRODUCT-101", "name": "试验产品"}
+        ]
+        self.service.product_root_parts_sql.return_value = [
+            {"object_id": self.root_part_id, "identity": self.machine, "name": "试验整机"}
+        ]
+        self.service.part_parents_sql.return_value = [
+            {
+                "parent_id": self.root_part_id,
+                "parent_identity": self.machine,
+                "parent_name": "试验整机",
+                "reference": False,
+            }
+        ]
+        self.service.part_children_sql.return_value = [
+            {
+                "child_id": child_id,
+                "identity": child_code,
+                "name": "冷缓存子件",
+                "reference": False,
+            }
+        ]
+        items = [
+            {
+                "code": child_code,
+                "name": "冷缓存子件",
+                "kind": "component",
+                "prechecked": True,
+                "existing_original": True,
+            }
+        ]
+        with patch.object(upload_design_tree, "run_in_daemon", side_effect=self._run_inline):
+            self.panel.locate_upload_target(
+                child_code,
+                items,
+                [],
+                {child_code: {"object_id": child_id}},
+            )
+
+        current = self.panel.design_tree.currentItem()
+        self.assertIsNotNone(current)
+        data = current.data(0, Qt.ItemDataRole.UserRole) or {}
+        self.assertTrue(data.get("planned"))
+        self.assertEqual(data.get("identity"), child_code)
+        self.assertIsNotNone(current.parent())
+        parent_data = current.parent().data(0, Qt.ItemDataRole.UserRole) or {}
+        self.assertEqual(
+            (parent_data.get("object_id"), parent_data.get("identity")),
+            (child_id, child_code),
+        )
+        self.assertTrue(self.cache.find_part_nodes(child_id))
+        self.assertIn(child_code, self.panel.locate_status_label.text())
+        self.assertNotIn("定位失败", self.panel.locate_status_label.text())
+        self.service.navigate.assert_called_once_with(child_code)
+        self.service.product_root_parts_sql.assert_called_once_with(101)
+        self.service.part_parents_sql.assert_called_once_with(child_id)
+        self.service.part_children_sql.assert_called_once_with(self.root_part_id)
+
 
 if __name__ == "__main__":
     unittest.main()
