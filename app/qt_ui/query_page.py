@@ -3821,11 +3821,22 @@ class QtQueryPage(QWidget):
     ) -> None:
         if self._closed or request_id != self._query_request:
             return
+        stage = str(getattr(exc, "stage", "") or "").strip()
+        message = str(exc)
+        detail = str(getattr(exc, "detail", "") or "").strip()
+        if stage and stage.casefold() not in message.casefold():
+            message = "%s：%s" % (stage, message)
+        if detail and detail.casefold() not in message.casefold():
+            message += "\n%s" % detail
         self._set_query_busy(False)
         self._set_lower_busy(False)
-        self.status_label.setText("查询失败：%s" % exc)
+        self.status_label.setText("查询失败：%s" % message)
         self._show_placeholder("查询失败。")
-        QMessageBox.critical(self, "图纸查询失败", "%s\n\n%s" % (identity, exc))
+        QMessageBox.critical(
+            self,
+            "图纸查询失败",
+            "%s\n\n%s" % (identity, message),
+        )
 
     def _on_search_done(
         self,

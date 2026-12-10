@@ -51,6 +51,50 @@ class BridgeProtocolTests(unittest.TestCase):
                 self.assertEqual(bridge._ensure_ready.call_count, 2)
                 bridge._drop_process.assert_called_once_with()
 
+    def test_transient_event_propagation_error_retries_known_read_once(self):
+        bridge = self.bridge_with_replies(
+            '{"ok":false,"error":"行为传播执行被终止"}',
+            '{"ok":true,"items":[]}',
+        )
+        command = {"cmd": "query_part_navigation", "identity": "01"}
+
+        self.assertEqual(bridge.call(command), {"ok": True, "items": []})
+
+        self.assertEqual(
+            bridge._send_raw.call_args_list,
+            [call(command), call(command)],
+        )
+        self.assertEqual(bridge._ensure_ready.call_count, 2)
+        bridge._drop_process.assert_called_once_with()
+
+    def test_transient_event_propagation_error_does_not_retry_write(self):
+        bridge = self.bridge_with_replies(
+            '{"ok":false,"error":"行为传播执行被终止"}',
+            '{"ok":true}',
+        )
+        command = {"cmd": "unlink_part_relation"}
+
+        with self.assertRaises(CaxaError) as caught:
+            bridge.call(command)
+
+        self.assertEqual(str(caught.exception), "行为传播执行被终止")
+        bridge._send_raw.assert_called_once_with(command)
+        bridge._drop_process.assert_not_called()
+
+    def test_permanent_read_error_is_not_retried(self):
+        bridge = self.bridge_with_replies(
+            '{"ok":false,"error":"part not found: 42"}',
+            '{"ok":true}',
+        )
+        command = {"cmd": "query_part_navigation", "identity": "01"}
+
+        with self.assertRaises(CaxaError) as caught:
+            bridge.call(command)
+
+        self.assertEqual(str(caught.exception), "part not found: 42")
+        bridge._send_raw.assert_called_once_with(command)
+        bridge._drop_process.assert_not_called()
+
     def test_lost_reply_replays_auto_confirm_through_wrapper(self):
         bridge = self.bridge_with_replies(None, '{"ok":true,"enabled":true}')
         bridge._allow_helper_foreground = Mock()

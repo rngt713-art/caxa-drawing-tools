@@ -68,7 +68,7 @@
 - preview.32 EXE SHA-256：
   `2c3ebf4d453f599a33445f3b8835aa78469b33931cb82324f944086627fcd8fe`
 - 私有开发仓库新增离线夹具：`fixtures/caxa/2026-12-09/`。
-- 验证：`compileall` 通过；全量离线单测 `391` 项通过；4 套外部验收
+- 验证：`compileall` 通过；全量离线单测当前 `394` 项通过；4 套外部验收
   `79` 项全部通过（独立 `19`、纯工艺 `2`、UI `49`、边界/C# `9`）；
   preview.32 已通过 12 秒启动冒烟。
 
@@ -862,6 +862,29 @@
 - 宿主环境复核：`python -m unittest discover -s tests -p "test_*.py" -q`
   共 **391 项通过**；`python -m compileall -q app tests` 通过。
 - 本轮仅更新重构方案和验收文档，未修改 Python/C# 运行代码，也未连接真实 CAXA。
+
+### 2.40 2026-12-10 查询偶发“行为传播执行被终止”诊断与恢复
+
+- 现场诊断包 `CAXA-诊断包-20261210_155836.zip` 中，查询 `400410` 后选择
+  `01.74.02.40041000-Z2`；搜索候选已返回，失败发生在其后的选中文档加载链路。
+- 现场部署 helper SHA-256 为 `860471…`（对应 preview.29）。使用同一 helper、
+  同一 CAXA 服务和同一目标对象连续执行 `navigate + documents` 3 次均成功；
+  再用两个独立 helper 会话并发执行各 8 次也全部成功，因此不是该图号、权限或
+  关系数据导致的确定性失败，而是 CAXA EAP 会话偶发终止只读操作。
+- 统一重构会删除选图后的重型 `query_part_navigation`，可明显缩小触发面，但
+  文档读取仍需要 EAP，不能仅凭重构保证不再发生，因此先做兼容修复。
+- [`app/caxa/bridge.py`](../app/caxa/bridge.py) 对只读 allowlist 增加窄范围恢复：
+  仅当 helper 返回精确的 `行为传播执行被终止` 时，丢弃当前 helper 会话、重新登录
+  并重试一次；写命令、未知命令、超时和普通业务错误仍保持原有单次语义。
+- [`app/qt_ui/query_page.py`](../app/qt_ui/query_page.py) 的错误状态和弹窗现在附带
+  helper stage/detail，后续诊断包可直接区分搜索、导航、文档或下载阶段。
+- [`tests/test_bridge_protocol.py`](../tests/test_bridge_protocol.py) 新增瞬态只读
+  错误重试、写命令不重试和永久业务错误不重试 3 项回归。
+- 验证：`compileall` 通过；全量离线单元测试 **394 项通过**。
+- 已重建 onefile 预览包
+  `outputs/release-v1.4.0-qt6-preview.33/CAXA-Drawing-Uploader-Qt6-Preview.exe`，
+  SHA-256 `2a4bc352ee50aba6f6fc07d558463a5c2f6ed5b9ac963f17a595f8e22de36d65`；
+  12 秒启动冒烟通过。
 
 ## 3. 真机验证状态矩阵
 

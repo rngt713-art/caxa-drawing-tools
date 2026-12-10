@@ -24,7 +24,8 @@
 - **当前远端 head：`51922f4`。**
 - **最近补充修复（基于 `09e6b7b`）**：
   - 修复 [`app/qt_ui/upload_design_tree.py`](../app/qt_ui/upload_design_tree.py) `_locate_and_select` 后台定位未缓存零件/图纸时在 `chain` 赋值前读取 `chain[0][0]` 触发的 `UnboundLocalError`，改为先拉取并写入产品根零件缓存再计算归属父链。
-  - [`tests/test_upload_design_tree_regressions.py`](../tests/test_upload_design_tree_regressions.py) 新增冷缓存零件远端定位回归（`10` 项全部通过）；全量离线单元测试 **`391` 项通过**（`skipped=2`）。
+  - [`tests/test_upload_design_tree_regressions.py`](../tests/test_upload_design_tree_regressions.py) 新增冷缓存零件远端定位回归（`10` 项全部通过）；全量离线单元测试 **`394` 项通过**（`skipped=2`）。
+  - 查询偶发 `行为传播执行被终止`：确认是 CAXA EAP 会话瞬态错误；只读 allowlist 遇到该精确错误时重建 helper 会话并重试一次，写命令仍不重试；查询错误弹窗补 stage/detail。
 - GitHub 远端上一基线：`09e6b7b` / `28583f9`（导入框单次点击锁合并与 `preview.32` 预发布）。
 - 本轮已纳入的 5 个原有修复与记录提交：
   - `1f75a63` 忽略 `.pdf` 前空白；
@@ -39,8 +40,12 @@
 - 上传页右侧设计树已标记全部受影响文档：`新增`、`图纸新增`、`图纸升版`、
   `工艺文档新增`、`工艺文档升版`。预检按宿主 Part 当前文档页签与同图号匹配
   结果分类，既有文档节点挂在真实归属 Part 下。
-- 最新离线验证：`compileall` 通过；全量单测 **`391` 项通过**；4 套外部验收
+- 最新离线验证：`compileall` 通过；全量单测 **`394` 项通过**；4 套外部验收
   **`79` 项全部通过**（独立 `19`、纯工艺 `2`、UI `49`、边界/C# `9`）。
+- 查询瞬态错误修复后已重建 preview.33：
+  `outputs/release-v1.4.0-qt6-preview.33/CAXA-Drawing-Uploader-Qt6-Preview.exe`
+  SHA-256 `2a4bc352ee50aba6f6fc07d558463a5c2f6ed5b9ac963f17a595f8e22de36d65`；
+  12 秒启动冒烟通过。
 - Tk 与 Qt 查询页、单图升版预览均已支持 PDF 多页翻页、左右旋转 90°、
   适应窗口、100%/加减缩放、`Ctrl+滚轮` 和拖拽，不再只显示第一页。
 - preview.32 已重建并通过 12 秒启动冒烟：
@@ -77,7 +82,7 @@
 - 目标架构一次定稿，实施按依赖分阶段提交和验证；不保留旧接口、双路径，也不
   分批交付半成品。
 - 详细设计见 [`IMPLEMENTATION.md`](IMPLEMENTATION.md) §15，验收见
-  [`BUILD_AND_TEST.md`](BUILD_AND_TEST.md) §4.4；当前基线为 `391` 项单测和
+  [`BUILD_AND_TEST.md`](BUILD_AND_TEST.md) §4.4；当前基线为 `394` 项单测和
   `compileall` 通过。下一步按 §15.11 先建立领域契约，再直接切换查询页和上传页。
 
 ### 远端新增修复 `22a2c30`

@@ -71,6 +71,13 @@ READ_COMMANDS = frozenset(
     }
 )
 
+# CAXA 2011 EAP occasionally terminates a valid read with this event-propagation
+# error. A fresh helper session succeeds on retry; ordinary business errors must
+# keep their single-attempt behavior.
+TRANSIENT_READ_ERROR_MARKERS = (
+    "行为传播执行被终止",
+)
+
 
 class CaxaError(Exception):
     """Structured helper/CAXA failure."""
@@ -587,9 +594,28 @@ class CaxaBridge:
                         cancelled=True,
                     )
                 if not resp.get("ok"):
-                    raise self._helper_error(resp, cmd)
+                    helper_error = self._helper_error(resp, cmd)
+                    if (
+                        idempotent
+                        and attempt + 1 < attempts
+                        and self._is_transient_read_error(helper_error)
+                    ):
+                        self._drop_process()
+                        continue
+                    raise helper_error
                 return resp
             raise last_error or CaxaError("CAXA 调用失败", stage=stage)
+
+    @staticmethod
+    def _is_transient_read_error(exc: CaxaError) -> bool:
+        text = "\n".join(
+            value
+            for value in (str(exc), exc.detail or "")
+            if value
+        )
+        return any(
+            marker in text for marker in TRANSIENT_READ_ERROR_MARKERS
+        )
 
     @staticmethod
     def _helper_error(resp: dict, cmd: dict) -> CaxaError:
