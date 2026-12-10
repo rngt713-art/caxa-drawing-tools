@@ -478,3 +478,102 @@ app/
 - 设计树排序支持图号/名称各自升序或降序，选择写入
   `design_tree_sort_mode`；产品按显示名称排序，Part/根零件按图号排序。上传页
   保存配置时会重新读取最新配置，不能覆盖查询页刚写入的排序模式。
+
+## 15. 统一 Part 上下文、设计树定位与查询解析（设计稿，尚未实现）
+
+本节记录下一步重构的统一边界。当前版本仍使用下文列出的分散实现；本轮只先
+固化设计和验收要求，不改变现有代码行为。
+
+### 15.1 当前重复路径
+
+- 查询页顶部搜索：`search_parts()` 找到图号后调用 `navigate()`，再单独调用
+  `documents()`。
+- 查询页设计树点击：已经拿到 `part_id/identity`，仍调用 `navigate()` 和
+  `documents()`；两项都完成后才显示属性。
+- 查询页“定位到设计树”：缓存未命中时自行组合 Product 上下文、父链 SQL、根零件
+  SQL 和子项 SQL。
+- 上传页右侧设计树搜索和“在设计树里定位”：另有一套相似的
+  `navigate → product_context → parent chain → root part → children` 实现。
+- `query_part_navigation` 内部还会重复候选搜索、刷新 Part、Product 上下文、
+  父链和全部直接子项；其中多项对“只显示属性”并非必需。
+
+结果是同一 Part 在查询搜索、设计树点击、查询页定位、上传页定位中走不同数据源、
+不同缓存和不同取消逻辑，性能与错误表现不一致。
+
+### 15.2 统一数据模型：`PartContext`
+
+所有入口统一解析为同一个可序列化对象，至少包含：
+
+- `part`：`part_id / identity / name / MaterialNo / description / creator /
+  creationdate / lastmodifier / lastmodifydate`；
+- `products`：实际 Product、规范化 ProductFolder 路径和产品名称；
+- `own_parents`：只包含 `reference=False` 的真实归属父级；
+- `children_summary`：直接子项总数、归属数、借用数；
+- `children`：仅在调用方明确需要时返回，支持完整或分页；
+- `design_path`：ProductFolder → Product → 根 Part → 目标 Part 的规范化节点链；
+- `document_summary`：文档数量和分类计数；
+- `documents`：仅在第二阶段或明确请求时返回；
+- `source` 与 `timings`：标明 SQL/EAP/缓存来源及各阶段耗时。
+
+`PartContext` 只描述只读事实，不负责 UI 展示、上传计划或远端写。
+
+### 15.3 统一解析入口
+
+拟提供两个逻辑入口：
+
+1. `resolve_part_by_id(part_id, hints=None, include=...)`
+   - 设计树点击、上传页定位和当前查询结果都应优先走此入口；
+   - `hints` 可携带树节点已有的 `identity/name/product_id/folder_path/parent_id`；
+   - Part 基础属性、Product 上下文、父链和子项统计优先使用固定只读 SQL；
+   - 父链在 Product 根 Part 停止，只接受可从 `root` 到达的完整 ProductFolder 路径。
+2. `resolve_part_by_query(text, include=...)`
+   - 顶部搜索框使用；
+   - 先 `search_parts_sql` 做图号/名称候选排序；
+   - 唯一结果立即转 `resolve_part_by_id`；多结果先让操作员选择；
+   - 同图号多个 Part、路径不唯一或 SQL 不可用时，按现有规则阻止或回退 EAP。
+
+helper 侧应形成一个固定只读组合命令，或明确编排现有固定只读 SQL；不得新增任意
+SQL、表名或连接参数。建议避免重复调用当前重型 `query_part_navigation`，而是在
+`part_id` 已知时只请求属性、上下文和调用方要求的子项。
+
+### 15.4 统一设计树路径解析
+
+- `PartContext.design_path` 是查询页和上传页唯一可信的定位结果。
+- `DesignTreeCache` 负责把 `design_path` 映射为可展开的节点 ID，并提供
+  “只展开目标链、保留其他展开分支”的唯一实现。
+- 借用分支只用于展示借用关系，不作为原件归属路径；同一 Part 有多个非借用归属
+  或根路径不唯一时必须阻止自动定位。
+- 上传页的“预计新增/图纸新增/图纸升版/工艺文档新增/工艺文档升版”只作为
+  `design_path` 叶节点上的计划覆盖层，不参与路径计算。
+
+### 15.5 UI 分阶段加载
+
+查询页和上传页共享同一顺序：
+
+1. `basic`：用设计树行或搜索结果立即显示图号、名称、Object ID 和已知宿主路径；
+2. `context`：补齐物料编码、ProductFolder、Product、真实归属上级和子项统计；
+3. `documents`：填充文档页签；
+4. `sizes`：后台补充文件大小，不阻塞属性和导航；
+5. `design_path`：缓存命中则立即展开，未命中才在后台补齐精确路径。
+
+每次点击递增统一的 `context_generation`。返回结果必须同时匹配当前
+`part_id/identity/account/cache_path`，旧回包不得覆盖新选择。
+
+### 15.6 缓存、请求去重与取消
+
+- 内存缓存键统一为 `(account_key, part_id)`，图号只作为索引，不作为主键。
+- 同一 `part_id` 的并发解析合并为一个 in-flight 请求；重复点击等待同一结果。
+- `DesignTreeCache` 持久缓存 ProductFolder、Product、Part 路径和可失效的
+  `PartContext` 摘要；文档和高频变化字段保留短 TTL 或每次读取。
+- 新搜索、切换 Part、切换账号或关闭页面时，取消旧请求并使旧回包失效。
+- 文件大小补全不得占用导航主锁；至少应成为可取消低优先级任务，并在新导航开始
+  时主动让路。
+
+### 15.7 迁移顺序
+
+1. 先补 `PartContext` 数据模型、固定只读解析入口和离线契约测试；
+2. 将查询页顶部搜索改为 `resolve_part_by_query`；
+3. 将查询页设计树点击改为 `part_id` 优先并分阶段显示；
+4. 将查询页定位、上传页搜索/定位统一到 `design_path` 解析；
+5. 删除各页面重复的 `navigate/parent/root/children` 编排；
+6. 最后调整文件大小补全的锁与取消策略，并做现场性能对比。
