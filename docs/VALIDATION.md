@@ -840,7 +840,23 @@
   时会产生额外排队。
 - 统一 `PartContext/design_path` 重构方案已写入
   [`IMPLEMENTATION.md`](IMPLEMENTATION.md) §15；本轮未修改运行代码，待重构后
-  用 §4.4 U1–U7 做性能和一致性验收。
+  用 §4.4 U0–U12 做性能和一致性验收。
+
+### 2.39 2026-12-10 外部全面评审复核与重构基线
+
+- 对基于 `e91a136` 的外部评审逐项对照实际代码；按 ID 重复完整导航、
+  ProductFolder 规则不一致、父链失败语义折叠、多 `node_id` 选择规则分散、
+  后台缓存写入绕过请求编号、`abort()` 为会话级取消、`part_info` 过重等结论
+  均已从源码确认。
+- 采纳 `PartContextResolver + DesignTreeLocator`、按 section 加载、
+  owner/borrow 路径意图、canonical ProductFolder、来源/完整性证据和固定只读
+  helper 边界；同时增加 `DesignTreeLoader`、cache `write_seq` 和 QueryService
+  优先级闸门，覆盖原评审中仍需补强的分页与后台任务路径。
+- 不采纳原评审的渐进兼容落地方式。Qt6 预览分支直接切换到最终接口和两页调用点，
+  合入前删除旧 `navigate/parent/root/children` 定位编排，不保留过渡开关。
+- 宿主环境复核：`python -m unittest discover -s tests -p "test_*.py" -q`
+  共 **391 项通过**；`python -m compileall -q app tests` 通过。
+- 本轮仅更新重构方案和验收文档，未修改 Python/C# 运行代码，也未连接真实 CAXA。
 
 ## 3. 真机验证状态矩阵
 

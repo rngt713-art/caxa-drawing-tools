@@ -63,16 +63,20 @@
   实际分发继续使用 onefile。
 - `agent-mcp/requirements.txt` 已按 `.gitattributes` 统一为 LF，工作树干净。
 
-### 下一步重构：统一查询与设计树解析（仅完成设计，未改代码）
+### 下一步重构：统一查询与设计树解析（最终方案已定，未改代码）
 
 - 已确认当前查询搜索、查询页点击、查询页定位、上传页搜索/定位各自组合不同流程。
-- 统一方案固定为 `PartContext + design_path`，入口收敛为
-  `resolve_part_by_query()` 与 `resolve_part_by_id()`。
+- 统一方案固定为 `PartContext + DesignPath`，公共入口收敛为
+  `PartContextResolver.search/resolve`；查询页和上传页一次切换，不保留新旧
+  双路径或兼容开关。
 - 设计树点击必须优先使用已有 `part_id`，属性、文档、文件大小分阶段加载。
-- 查询页和上传页共用同一 SQLite 路径缓存、展开逻辑和请求失效机制。
+- 查询页和上传页共用同一 SQLite 路径缓存、`DesignTreeLoader`、定位路径规则和
+  请求失效机制；各自保留 QueryService 会话、QTreeWidget、菜单和上传计划 overlay。
+- 评审已确认现有 `DesignTreeCache` 可保留，仅做加列式 `write_seq` 提交控制；
+  不重写 schema，不把两页合成一个通用树控件。
 - 详细设计见 [`IMPLEMENTATION.md`](IMPLEMENTATION.md) §15，验收见
-  [`BUILD_AND_TEST.md`](BUILD_AND_TEST.md) §4.4；本轮不改代码，下一步按迁移顺序
-  先补离线契约和固定只读 helper 接口。
+  [`BUILD_AND_TEST.md`](BUILD_AND_TEST.md) §4.4；当前基线为 `391` 项单测和
+  `compileall` 通过。下一步按 §15.11 先建立领域契约，再直接切换查询页和上传页。
 
 ### 远端新增修复 `22a2c30`
 

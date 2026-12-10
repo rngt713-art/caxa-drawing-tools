@@ -207,6 +207,11 @@ Qt6 预览版在 T7 基础上追加以下检查：
 | **U5** | 构造 SQL 失败、父链不唯一、借用分支重复 | 按统一规则回退或阻止；不得选中借用路径或猜测短目录 |
 | **U6** | 上一 Part 正在补文件大小，立即点击另一 Part | 新导航不被旧下载阻塞，旧大小任务可取消 |
 | **U7** | 连续快速切换 Part/账号 | 旧线程和旧回包不能覆盖当前选择；账号间缓存不串用 |
+| **U8** | 已知 `part_id` 点击 Part | 不调用 `search_parts_sql`、EAP `query_parts` 或 `query_part_navigation`；只按 ID 读取所需 section |
+| **U9** | Product 有多个有效 ProductFolder，或 Part 有多个 owner 父级 | 显式 hint 命中时可定位；否则返回 `AMBIGUOUS` 并保留候选，不取第一个 |
+| **U10** | 从借用子项定位，或同一 Part 同时有 owner/borrow 节点 | `borrow_display` 必须匹配指定 parent/link 且为 `reference=True`；owner 路径不经过借用边 |
+| **U11** | SQL 成功返回空、SQL/EAP 全部失败、分页中断 | 分别得到 `EMPTY`、`ERROR`、`PARTIAL`；空列表不能覆盖失败语义 |
+| **U12** | 旧请求在新请求之后完成并尝试写缓存 | cache `write_seq` 拒绝旧写入；旧 UI 回包不能覆盖当前选择 |
 
 ---
 
