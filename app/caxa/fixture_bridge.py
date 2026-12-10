@@ -5,8 +5,14 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import time
 from collections import defaultdict
 from pathlib import Path
+
+try:
+    from part_context import PROTOCOL_VERSION, parse_optional_bool
+except ImportError:
+    from ..part_context import PROTOCOL_VERSION, parse_optional_bool
 
 from .bridge import CaxaError
 
@@ -62,10 +68,13 @@ class FixtureBridge:
             self.children_by_part[int(link["parent_id"])].append(link)
             self.parents_by_part[int(link["child_id"])].append(link)
         self.product_by_part = {}
+        self.products_by_part = defaultdict(list)
         for link in self.product_part_links:
-            self.product_by_part[int(link["part_id"])] = int(
-                link["product_id"]
-            )
+            pid = int(link["part_id"])
+            prod_id = int(link["product_id"])
+            self.product_by_part[pid] = prod_id
+            if prod_id not in self.products_by_part[pid]:
+                self.products_by_part[pid].append(prod_id)
         self.history_by_drawing = defaultdict(list)
         for row in self.history:
             self.history_by_drawing[int(row["drawing_id"])].append(row)
@@ -74,6 +83,13 @@ class FixtureBridge:
             self.workflows_by_document[int(row["document_id"])].append(row)
         self.logged_in = False
         self._aborted = False
+        self._session_generation = 0
+        self._folder_index_built_at = 0.0
+        self._folder_paths_built_at = 0.0
+
+    @property
+    def session_generation(self) -> int:
+        return int(self._session_generation)
 
     def _ok(self, **payload) -> dict:
         return {"ok": True, **payload}
@@ -84,7 +100,14 @@ class FixtureBridge:
     def login(self, *_args, **_kwargs) -> dict:
         self._aborted = False
         self.logged_in = True
-        return self._ok(logged_in=True, fixture=True)
+        self._session_generation += 1
+        self._folder_index_built_at = 0.0
+        self._folder_paths_built_at = 0.0
+        return self._ok(
+            logged_in=True,
+            fixture=True,
+            session_generation=self._session_generation,
+        )
 
     def stop(self):
         self.logged_in = False
@@ -128,23 +151,66 @@ class FixtureBridge:
             "folder_paths": list(row.get("folder_paths") or []),
         }
 
-    def _part_parents(self, part_id: int) -> list[dict]:
+    def _parse_ref(
+        self,
+        raw: object,
+        *,
+        present: bool = True,
+        default_if_missing: bool | None = None,
+        warnings: list[str] | None = None,
+        label: str = "",
+    ) -> bool | None:
+        if not present:
+            return default_if_missing
+        parsed = parse_optional_bool(raw)
+        if parsed is None and warnings is not None:
+            warnings.append(
+                "%s reference 字段无法解析: %r" % (label or "关系", raw)
+            )
+        return parsed
+
+    def _part_parents(
+        self,
+        part_id: int,
+        *,
+        warnings: list[str] | None = None,
+    ) -> list[dict]:
         rows = []
-        for link in self.parents_by_part.get(part_id, []):
+        for index, link in enumerate(self.parents_by_part.get(part_id, [])):
             parent = self.part_by_id[int(link["parent_id"])]
+            link_id = int(link.get("link_id") or (index + 1))
+            serial_no = int(
+                link.get("serial_no", link.get("serial", -1))
+                if link.get("serial_no", link.get("serial")) is not None
+                else -1
+            )
+            ref_val = self._parse_ref(
+                link.get("reference"),
+                present="reference" in link,
+                default_if_missing=None,
+                warnings=warnings,
+                label="父级关系(link_id=%s)" % link_id,
+            )
             rows.append(
                 {
                     "parent_id": int(parent["object_id"]),
                     "parent_identity": parent.get("identity") or "",
                     "parent_name": parent.get("name") or "",
-                    "reference": bool(link.get("reference")),
-                    "link_id": int(link["link_id"]),
-                    "link_class_id": 1037,
+                    "reference": ref_val,
+                    "link_id": link_id,
+                    "link_class_id": int(link.get("link_class_id") or 1037),
+                    "serial_no": serial_no,
                 }
             )
+        rows.sort(key=lambda r: (int(r.get("serial_no", -1)), int(r.get("link_id", 0))))
         return rows
 
-    def _part_children(self, part_id: int) -> list[dict]:
+    def _part_children(
+        self,
+        part_id: int,
+        *,
+        warnings: list[str] | None = None,
+    ) -> list[dict]:
         rows = []
         for index, link in enumerate(self.children_by_part.get(part_id, [])):
             child_id = int(link["child_id"])
@@ -152,23 +218,35 @@ class FixtureBridge:
             serial_no = int(link.get("serial_no", link.get("serial", index + 1)) or 0)
             link_id = int(link.get("link_id") or (index + 1))
             raw_qty = link.get("quantity", 1)
+            ref_val = self._parse_ref(
+                link.get("reference"),
+                present="reference" in link,
+                default_if_missing=None,
+                warnings=warnings,
+                label="子项关系(link_id=%s)" % link_id,
+            )
             rows.append(
                 {
                     "child_id": child_id,
                     "child_identity": child.get("identity") or "",
                     "child_name": child.get("name") or "",
-                    "reference": bool(link.get("reference")),
+                    "reference": ref_val,
                     "quantity": "" if raw_qty is None else str(raw_qty),
                     "serial": serial_no,
                     "serial_no": serial_no,
                     "link_id": link_id,
-                    "link_class_id": 1037,
+                    "link_class_id": int(link.get("link_class_id") or 1037),
                     "has_children": bool(self.children_by_part.get(child_id)),
                 }
             )
         return rows
 
-    def _part_children_eap(self, part_id: int) -> list[dict]:
+    def _part_children_eap(
+        self,
+        part_id: int,
+        *,
+        warnings: list[str] | None = None,
+    ) -> list[dict]:
         return [
             {
                 key: row[key]
@@ -182,7 +260,7 @@ class FixtureBridge:
                     "link_class_id",
                 )
             }
-            for row in self._part_children(part_id)
+            for row in self._part_children(part_id, warnings=warnings)
         ]
 
     def _drawing_draw_no(self, row: dict) -> str:
@@ -192,7 +270,19 @@ class FixtureBridge:
                 return value
         return ""
 
-    def _document_item(self, row: dict) -> dict:
+    def _document_item(
+        self,
+        row: dict,
+        *,
+        warnings: list[str] | None = None,
+    ) -> dict:
+        ref_val = self._parse_ref(
+            row.get("reference"),
+            present="reference" in row,
+            default_if_missing=False,
+            warnings=warnings,
+            label="文档(%s)" % row.get("object_id"),
+        )
         return {
             "object_id": int(row["object_id"]),
             "class_id": int(row["class_id"]),
@@ -212,7 +302,7 @@ class FixtureBridge:
             "redline": row.get("redline") or "",
             "file_size": 0,
             "template_file": row.get("template_file") or "",
-            "reference": bool(row.get("reference")),
+            "reference": ref_val,
             "link_object_id": int(row.get("link_object_id") or 0),
             "link_class_id": int(row.get("link_class_id") or 0),
         }
@@ -291,12 +381,120 @@ class FixtureBridge:
                 )
 
             rows.sort(key=_fixture_rank)
+            has_more = len(rows) > limit
             rows = rows[:limit]
             return self._ok(
                 keyword=raw_keyword,
                 items=rows,
                 count=len(rows),
+                truncated=has_more,
+                has_more=has_more,
+                complete=True,
+                warnings=[],
+                errors=[],
+                elapsed_ms=0,
                 source="fixture_readonly",
+                observed_at=time.time(),
+                protocol_version=PROTOCOL_VERSION,
+                session_generation=self._session_generation,
+            )
+        if name == "query_product":
+            raw_keyword = str(cmd.get("keyword") or "").strip()
+            if not raw_keyword:
+                raise CaxaError("keyword is required", stage="query_product")
+            raw_keyword = raw_keyword[:200]
+            keyword = raw_keyword.casefold()
+            matched = []
+            for row in self.products:
+                pname = str(row.get("name") or "")
+                if keyword in pname.casefold():
+                    matched.append(
+                        {
+                            "object_id": int(row["object_id"]),
+                            "identity": str(row.get("identity") or ""),
+                            "name": pname,
+                        }
+                    )
+            matched.sort(
+                key=lambda item: (
+                    0 if item["name"].casefold() == keyword else 1,
+                    len(item["name"]),
+                    item["name"],
+                    int(item["object_id"]),
+                )
+            )
+            matched = matched[:500]
+            return self._ok(
+                keyword=raw_keyword,
+                items=matched,
+                count=len(matched),
+                source="fixture_readonly",
+                complete=True,
+                warnings=[],
+                errors=[],
+                elapsed_ms=0,
+                observed_at=time.time(),
+                protocol_version=PROTOCOL_VERSION,
+                session_generation=self._session_generation,
+            )
+        if name == "part_basic_by_id":
+            part_id = int(cmd.get("part_id") or 0)
+            if part_id <= 0:
+                raise CaxaError("part_id must be positive", stage="part_basic_by_id")
+            part = self.part_by_id.get(part_id)
+            if part is None:
+                raise CaxaError(
+                    "part not found: %s" % part_id, stage="part_basic_by_id"
+                )
+            class_id = int(part.get("class_id") or 1019)
+            identity = str(part.get("identity") or "")
+            part_name = str(part.get("name") or "")
+            part_dict = {
+                "object_id": part_id,
+                "class_id": class_id,
+                "identity": identity,
+                "name": part_name,
+                "MaterialNo": str(part.get("MaterialNo") or ""),
+                "description": str(part.get("description") or ""),
+                "creator": str(part.get("creator") or ""),
+                "creationdate": str(part.get("creationdate") or ""),
+                "lastmodifier": str(part.get("lastmodifier") or ""),
+                "lastmodifydate": str(part.get("lastmodifydate") or ""),
+            }
+            return self._ok(
+                part_id=part_id,
+                part=part_dict,
+                object_id=part_id,
+                class_id=class_id,
+                identity=identity,
+                name=part_name,
+                source="fixture_readonly",
+                complete=True,
+                warnings=[],
+                errors=[],
+                elapsed_ms=0,
+                observed_at=time.time(),
+                protocol_version=PROTOCOL_VERSION,
+                session_generation=self._session_generation,
+            )
+        if name == "part_parents_sql":
+            part_id = int(cmd.get("part_id") or 0)
+            if part_id <= 0:
+                raise CaxaError("part_id must be positive", stage="part_parents_sql")
+            warnings: list[str] = []
+            parents = self._part_parents(part_id, warnings=warnings)
+            return self._ok(
+                part_id=part_id,
+                parents=parents,
+                count=len(parents),
+                source="fixture_readonly",
+                complete=True,
+                warnings=warnings,
+                errors=[],
+                elapsed_ms=0,
+                observed_at=time.time(),
+                protocol_version=PROTOCOL_VERSION,
+                session_generation=self._session_generation,
             )
         if name == "find_part":
             keyword = str(cmd.get("keyword") or "").casefold()
@@ -340,6 +538,12 @@ class FixtureBridge:
                         "folder_paths": list(product.get("folder_paths") or []),
                     }
                 )
+            nav_warnings: list[str] = []
+            all_parents = self._part_parents(part_id, warnings=nav_warnings)
+            own_parents = [
+                row for row in all_parents if row.get("reference") is False
+            ]
+            children = self._part_children(part_id, warnings=nav_warnings)
             return self._ok(
                 part={
                     "object_id": part_id,
@@ -352,18 +556,31 @@ class FixtureBridge:
                     "lastmodifier": "",
                     "lastmodifydate": "",
                 },
-                own_parents=self._part_parents(part_id),
-                children=self._part_children(part_id),
+                own_parents=own_parents,
+                children=children,
                 products=products,
-                warnings=[],
+                warnings=nav_warnings,
             )
         if name == "query_part_documents":
             part_id = int(cmd["part_id"])
+            doc_warnings: list[str] = []
             documents = [
-                self._document_item(row)
+                self._document_item(row, warnings=doc_warnings)
                 for row in self.documents_by_part.get(part_id, [])
             ]
-            return self._ok(part_id=part_id, documents=documents)
+            return self._ok(
+                part_id=part_id,
+                count=len(documents),
+                documents=documents,
+                warnings=doc_warnings,
+                errors=[],
+                complete=True,
+                elapsed_ms=0,
+                source="fixture_readonly",
+                observed_at=time.time(),
+                protocol_version=PROTOCOL_VERSION,
+                session_generation=self._session_generation,
+            )
         if name == "drawing_history":
             drawing_id = int(cmd["drawing_id"])
             rows = []
@@ -424,15 +641,33 @@ class FixtureBridge:
                 version_object_id=version_id or None,
             )
         if name == "product_folder_index":
-            return self._ok(items=self.folders, complete=True, errors=[])
+            force_refresh = bool(cmd.get("force_refresh"))
+            if force_refresh or self._folder_index_built_at <= 0.0:
+                self._folder_index_built_at = time.time()
+            return self._ok(
+                items=self.folders,
+                complete=True,
+                errors=[],
+                built_at=self._folder_index_built_at,
+                elapsed_ms=0,
+                session_generation=self._session_generation,
+                protocol_version=PROTOCOL_VERSION,
+            )
         if name == "product_folder_paths":
             product_id = int(cmd["product_id"])
+            force_refresh = bool(cmd.get("force_refresh"))
+            if force_refresh or self._folder_paths_built_at <= 0.0:
+                self._folder_paths_built_at = time.time()
             product = self.product_by_id.get(product_id, {})
             return self._ok(
                 product_id=product_id,
                 paths=list(product.get("folder_paths") or []),
                 complete=True,
                 errors=[],
+                built_at=self._folder_paths_built_at,
+                elapsed_ms=0,
+                session_generation=self._session_generation,
+                protocol_version=PROTOCOL_VERSION,
             )
         if name == "list_products":
             return self._ok(
@@ -469,6 +704,7 @@ class FixtureBridge:
                 ids.add(int(cmd["product_id"]))
             grouped: dict[int, list[dict]] = {}
             order: list[int] = []
+            warnings: list[str] = []
             for link in self.product_part_links:
                 product_id = int(link["product_id"])
                 if product_id not in ids:
@@ -477,7 +713,20 @@ class FixtureBridge:
                 if product_id not in grouped:
                     grouped[product_id] = []
                     order.append(product_id)
-                grouped[product_id].append(self._part_item(part))
+                link_id = int(link.get("link_id") or 0)
+                link_class_id = int(link.get("link_class_id") or 1036)
+                ref_val = self._parse_ref(
+                    link.get("reference"),
+                    present="reference" in link,
+                    default_if_missing=False,
+                    warnings=warnings,
+                    label="产品根零件关系(link_id=%s)" % link_id,
+                )
+                row = self._part_item(part)
+                row["link_id"] = link_id
+                row["link_class_id"] = link_class_id
+                row["reference"] = ref_val
+                grouped[product_id].append(row)
             items = [
                 {
                     "product_id": product_id,
@@ -485,7 +734,54 @@ class FixtureBridge:
                 }
                 for product_id in order
             ]
-            return self._ok(items=items)
+            return self._ok(items=items, warnings=warnings)
+        if name == "product_root_parts_sql":
+            product_id = int(cmd.get("product_id") or 0)
+            if product_id <= 0:
+                raise CaxaError(
+                    "product_id must be positive", stage="product_root_parts_sql"
+                )
+            warnings = []
+            items = []
+            for link in self.product_part_links:
+                if int(link["product_id"]) != product_id:
+                    continue
+                part = self.part_by_id.get(int(link["part_id"]))
+                if part is None:
+                    continue
+                link_id = int(link.get("link_id") or 0)
+                link_class_id = int(link.get("link_class_id") or 1036)
+                ref_val = self._parse_ref(
+                    link.get("reference"),
+                    present="reference" in link,
+                    default_if_missing=False,
+                    warnings=warnings,
+                    label="根零件关系(link_id=%s)" % link_id,
+                )
+                items.append(
+                    {
+                        "object_id": int(part["object_id"]),
+                        "identity": str(part.get("identity") or ""),
+                        "name": str(part.get("name") or ""),
+                        "link_id": link_id,
+                        "link_class_id": link_class_id,
+                        "reference": ref_val,
+                    }
+                )
+            items.sort(key=lambda r: (r["identity"], int(r["object_id"])))
+            return self._ok(
+                product_id=product_id,
+                items=items,
+                count=len(items),
+                source="fixture_readonly",
+                complete=True,
+                warnings=warnings,
+                errors=[],
+                elapsed_ms=0,
+                observed_at=time.time(),
+                protocol_version=PROTOCOL_VERSION,
+                session_generation=self._session_generation,
+            )
         if name in ("product_root_part", "find_part_in_product"):
             product_id = int(cmd["product_id"])
             identity = str(cmd.get("identity") or cmd.get("keyword") or "")
@@ -510,12 +806,17 @@ class FixtureBridge:
             part = self.part_by_id.get(part_id)
             if part is None:
                 raise CaxaError("part not found: %s" % part_id, stage="part_children")
-            children = self._part_children_eap(part_id)
+            warnings: list[str] = []
+            children = self._part_children_eap(part_id, warnings=warnings)
             return self._ok(
                 part_id=part_id,
                 identity=part.get("identity") or "",
                 children=children,
                 count=len(children),
+                warnings=warnings,
+                complete=True,
+                protocol_version=PROTOCOL_VERSION,
+                session_generation=self._session_generation,
             )
         if name == "part_children_page":
             part_id = int(cmd["part_id"])
@@ -525,7 +826,8 @@ class FixtureBridge:
             part = self.part_by_id.get(part_id)
             if part is None:
                 raise CaxaError("part not found: %s" % part_id, stage="part_children_page")
-            children = self._part_children_eap(part_id)
+            warnings = []
+            children = self._part_children_eap(part_id, warnings=warnings)
             page = children[start : start + limit]
             next_offset = start + len(page)
             return self._ok(
@@ -536,6 +838,10 @@ class FixtureBridge:
                 next_offset=next_offset,
                 has_more=next_offset < len(children),
                 total_count=len(children),
+                warnings=warnings,
+                complete=True,
+                protocol_version=PROTOCOL_VERSION,
+                session_generation=self._session_generation,
             )
         if name == "part_children_sql":
             part_id = int(cmd["part_id"])
@@ -543,7 +849,8 @@ class FixtureBridge:
                 raise CaxaError(
                     "part_id must be positive", stage="part_children_sql"
                 )
-            children = self._part_children(part_id)
+            warnings = []
+            children = self._part_children(part_id, warnings=warnings)
             children.sort(key=lambda r: (int(r.get("serial_no", 0)), int(r.get("link_id", 0))))
             limit = cmd.get("limit")
             if limit is not None:
@@ -563,8 +870,14 @@ class FixtureBridge:
                     "children": page,
                     "count": len(page),
                     "source": "fixture_readonly",
+                    "complete": True,
+                    "warnings": warnings,
+                    "errors": [],
                     "elapsed_ms": 0,
                     "has_more": has_more,
+                    "observed_at": time.time(),
+                    "protocol_version": PROTOCOL_VERSION,
+                    "session_generation": self._session_generation,
                 }
                 if page:
                     extra["next_serial"] = page[-1]["serial_no"]
@@ -575,8 +888,48 @@ class FixtureBridge:
                 children=children,
                 count=len(children),
                 source="fixture_readonly",
+                complete=True,
+                warnings=warnings,
+                errors=[],
                 elapsed_ms=0,
+                observed_at=time.time(),
+                protocol_version=PROTOCOL_VERSION,
+                session_generation=self._session_generation,
             )
+        if name == "find_products_by_part":
+            part_id = int(cmd.get("part_id") or 0)
+            identity = str(cmd.get("identity") or "").strip().casefold()
+            limit = max(1, int(cmd.get("limit") or 20))
+            matched_part_ids = []
+            if part_id > 0:
+                matched_part_ids.append(part_id)
+            elif identity:
+                for row in self.parts:
+                    if str(row.get("identity") or "").strip().casefold() == identity:
+                        matched_part_ids.append(int(row["object_id"]))
+            items = []
+            seen_prods = set()
+            for pid in matched_part_ids:
+                for prod_id in self.products_by_part.get(pid, []):
+                    if prod_id in seen_prods:
+                        continue
+                    product = self.product_by_id.get(prod_id)
+                    if not product:
+                        continue
+                    seen_prods.add(prod_id)
+                    items.append(
+                        {
+                            "object_id": prod_id,
+                            "class_id": int(product.get("class_id") or 1012),
+                            "class_name": "Product",
+                            "IdentityNo": product.get("identity") or "",
+                            "name": product.get("name") or "",
+                            "folder_paths": list(product.get("folder_paths") or []),
+                        }
+                    )
+                    if len(items) >= limit:
+                        break
+            return self._ok(identity=identity.upper(), items=items)
         if name == "related_objects":
             object_id = int(cmd["object_id"])
             role = str(cmd.get("role_name") or "")
@@ -601,20 +954,20 @@ class FixtureBridge:
                     for row in self._part_children(object_id)
                 ]
             elif role == "TopAssemblyInProd":
-                product_id = self.product_by_part.get(object_id)
-                product = self.product_by_id.get(product_id)
-                items = (
-                    [
+                items = []
+                for product_id in self.products_by_part.get(object_id, []):
+                    product = self.product_by_id.get(product_id)
+                    if not product:
+                        continue
+                    items.append(
                         {
                             "class_name": "Product",
                             "object_id": product_id,
                             "IdentityNo": product.get("identity") or "",
                             "name": product.get("name") or "",
+                            "folder_paths": list(product.get("folder_paths") or []),
                         }
-                    ]
-                    if product
-                    else []
-                )
+                    )
             elif role == "DocumentOfWFInstance":
                 items = [
                     {

@@ -13,8 +13,10 @@ from pathlib import Path
 import config
 import drawing_bundle
 import journal as journal_module
+import query_logic
 import update_checker
 import upload_ui_logic as ui_logic
+from part_context import UpgradeDocumentRequest
 from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (
@@ -56,6 +58,7 @@ from upload_core import (
 from version import __version__
 
 from qt_ui import LINK_TYPE_LABEL
+from qt_ui.query_dialogs import QtUpgradeDrawingDialog
 from qt_ui.upload_design_tree import UploadDesignTreePanel
 from qt_ui.upload_dialogs import (
     AddRelationDialog,
@@ -107,6 +110,12 @@ class QtUploadPage(QWidget):
         self._update_busy_label = ""
         self._daily_update_timer: QTimer | None = None
         self._relaunch_timer: QTimer | None = None
+        self._side_tree_sync_timer = QTimer(self)
+        self._side_tree_sync_timer.setSingleShot(True)
+        self._side_tree_sync_timer.setInterval(0)
+        self._side_tree_sync_timer.timeout.connect(
+            self._sync_side_design_tree_selection
+        )
 
         self.action_buttons: list[QPushButton] = []
         self._settings_inputs: list[QWidget] = []
@@ -133,7 +142,11 @@ class QtUploadPage(QWidget):
 
     def shutdown(self) -> None:
         self._closed = True
-        for timer in (self._daily_update_timer, self._relaunch_timer):
+        for timer in (
+            self._daily_update_timer,
+            self._relaunch_timer,
+            self._side_tree_sync_timer,
+        ):
             if timer is not None:
                 try:
                     timer.stop()
@@ -296,6 +309,9 @@ class QtUploadPage(QWidget):
         self.side_design_tree.addExternalNodesRequested.connect(
             self.add_external_nodes
         )
+        self.caxaWriteCompleted.connect(
+            self.side_design_tree.sync_after_caxa_write
+        )
         self.side_design_tree.hide()
         self.workspace_splitter.addWidget(self.side_design_tree)
         self.workspace_splitter.setStretchFactor(0, 3)
@@ -416,10 +432,10 @@ class QtUploadPage(QWidget):
             lambda title, msg: QMessageBox.warning(self, title, msg)
         )
         self.tree.itemSelectionChanged.connect(
-            self._sync_side_design_tree_selection
+            self._schedule_side_design_tree_sync
         )
         self.tree.currentItemChanged.connect(
-            lambda _cur, _prev: self._sync_side_design_tree_selection()
+            lambda _cur, _prev: self._schedule_side_design_tree_sync()
         )
 
     def _set_settings_visible(self, visible: bool) -> None:
@@ -899,6 +915,8 @@ class QtUploadPage(QWidget):
 
     def locate_in_side_design_tree(self, code: str) -> None:
         """Locate an upload row or its planned target in the docked design tree."""
+        if self._side_tree_sync_timer.isActive():
+            self._side_tree_sync_timer.stop()
         normalized = drawing_bundle.normalize_code(code)
         if not normalized:
             return
@@ -924,7 +942,18 @@ class QtUploadPage(QWidget):
             self._last_precheck_info,
         )
 
+    def _schedule_side_design_tree_sync(self) -> None:
+        if (
+            self._closed
+            or not hasattr(self, "side_design_tree")
+            or self.side_design_tree.isHidden()
+        ):
+            return
+        self._side_tree_sync_timer.start()
+
     def _sync_side_design_tree_selection(self) -> None:
+        if self._side_tree_sync_timer.isActive():
+            self._side_tree_sync_timer.stop()
         if (
             not hasattr(self, "side_design_tree")
             or self.side_design_tree.isHidden()
@@ -1976,6 +2005,263 @@ class QtUploadPage(QWidget):
         settings = dict(self._build_settings())
         settings["duplicate_policy"] = "append_iteration"
         return settings, self._workflow_options()
+
+    def handle_upgrade_drawing_request(
+        self,
+        req: UpgradeDocumentRequest | dict,
+        *,
+        parent_widget: QWidget | None = None,
+        service_provider=None,
+        query_settings: dict | None = None,
+    ) -> None:
+        """Coordinate a single-drawing upgrade request from QtQueryPage."""
+        host = parent_widget or self
+        if self._closed:
+            return
+        if self.is_busy():
+            QMessageBox.warning(
+                host,
+                "正在处理",
+                "上传页当前有任务在执行，请等待完成后再发起升版。",
+            )
+            return
+        if self._blocked_by_update():
+            QMessageBox.warning(
+                host,
+                "正在更新",
+                "正在下载或安装更新，暂时不能开始 CAXA 写入。",
+            )
+            return
+        extra: dict = {}
+        if isinstance(req, dict):
+            extra = dict(req)
+            inner = extra.get("request")
+            if isinstance(inner, UpgradeDocumentRequest):
+                req_obj = inner
+            else:
+                req_obj = UpgradeDocumentRequest(
+                    part_id=int(
+                        extra.get("target_part_id") or extra.get("part_id") or 0
+                    ),
+                    part_code=str(
+                        extra.get("part_code") or extra.get("target_code") or ""
+                    ),
+                    part_name=str(
+                        extra.get("part_name") or extra.get("target_name") or ""
+                    ),
+                    document=dict(
+                        extra.get("current_document")
+                        or extra.get("document")
+                        or {}
+                    ),
+                    series_product_name=str(
+                        extra.get("series_product_name") or ""
+                    ),
+                    series_product_folder=str(
+                        extra.get("series_product_folder") or ""
+                    ),
+                )
+        elif isinstance(req, UpgradeDocumentRequest):
+            req_obj = req
+        else:
+            return
+        doc = dict(req_obj.document or {})
+        if (
+            int(req_obj.part_id or 0) <= 0
+            or int(doc.get("object_id") or 0) <= 0
+            or int(doc.get("class_id") or 0) not in (1002, 1003)
+            or not drawing_bundle.is_valid_code(req_obj.part_code)
+        ):
+            QMessageBox.warning(host, "无法升版", "缺少有效的零件或文档对象。")
+            return
+        try:
+            settings, wf_options = self.current_upgrade_config()
+        except ui_logic.SettingsError as exc:
+            QMessageBox.warning(
+                host,
+                "上传页配置不完整",
+                "%s\n请先在上传页填写完整的 CAXA 服务器与账号配置。" % exc,
+            )
+            return
+        if isinstance(query_settings, dict):
+            q_ip = str(
+                query_settings.get("server_ip") or query_settings.get("ip") or ""
+            ).strip()
+            q_port_raw = query_settings.get("server_port")
+            if q_port_raw is None or q_port_raw == "":
+                q_port_raw = query_settings.get("port")
+            try:
+                q_port = int(q_port_raw or 0)
+            except (TypeError, ValueError):
+                q_port = 0
+            if q_ip and (
+                q_ip.casefold() != str(settings.get("ip") or "").strip().casefold()
+                or (q_port > 0 and q_port != int(settings.get("port") or 0))
+            ):
+                QMessageBox.warning(
+                    host,
+                    "CAXA 服务器或端口不同",
+                    "请让查询页和上传页连接同一 CAXA 服务器及端口，再为所选文档升版。",
+                )
+                return
+
+        part_code = drawing_bundle.normalize_code(req_obj.part_code)
+        is_process = query_logic.is_process_document(doc)
+        if is_process:
+            doc_code = drawing_bundle.normalize_code(
+                doc.get("draw_no") or doc.get("name")
+            )
+            _k, inferred_machine = drawing_bundle.infer_kind(doc_code)
+            target_code = str(
+                extra.get("target_code")
+                or (doc_code if drawing_bundle.is_valid_code(doc_code) else part_code)
+            )
+            target_kind = str(extra.get("target_kind") or "process_doc")
+            target_machine = str(
+                extra.get("target_machine") or part_code or inferred_machine or ""
+            )
+        else:
+            target_code = str(extra.get("target_code") or part_code)
+            inferred_kind, inferred_machine = drawing_bundle.infer_kind(part_code)
+            target_kind = str(extra.get("target_kind") or inferred_kind)
+            target_machine = str(
+                extra.get("target_machine") or inferred_machine or ""
+            )
+        doc_filename = str(doc.get("file_name") or doc.get("name") or "").strip()
+        target_filename = str(
+            extra.get("target_filename")
+            or (doc_filename if doc_filename.lower().endswith(".pdf") else "")
+        )
+
+        local_pdf, _ = QFileDialog.getOpenFileName(
+            host,
+            "选择用于升版 %s 的本地 PDF 图纸" % target_code,
+            "",
+            "PDF (*.pdf)",
+        )
+        if not local_pdf:
+            return
+        dlg = QtUpgradeDrawingDialog(
+            host,
+            target_code=target_code,
+            target_name=str(
+                extra.get("target_name") or req_obj.part_name or ""
+            ).strip(),
+            target_kind=target_kind,
+            target_machine=target_machine,
+            target_filename=target_filename,
+            series_product_name=str(req_obj.series_product_name or "").strip(),
+            series_product_folder=str(req_obj.series_product_folder or "").strip(),
+            local_pdf_path=local_pdf,
+            upload_settings=settings,
+            service_provider=service_provider,
+            query_settings=query_settings,
+            current_document=doc,
+            target_part_id=int(req_obj.part_id),
+        )
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        item = dlg.upgrade_manifest_item()
+        if not item:
+            return
+        manifest = {
+            "schema": "caxa-drawing-upload-bundle",
+            "schema_version": 1,
+            "batch_id": "UPG-%s" % target_code,
+            "items": [item],
+            "assemblies": [],
+            "manual_borrows": [],
+            "relations": [],
+            "warnings": [],
+        }
+        snapshot = ui_logic.snapshot_manifest(manifest)
+        snapshot["force_new_task"] = True
+        self._launch_single_upgrade(
+            snapshot, settings, wf_options, item, host_widget=host
+        )
+
+    def _launch_single_upgrade(
+        self,
+        snapshot: dict,
+        settings: dict,
+        wf_options: dict,
+        item: dict,
+        *,
+        host_widget: QWidget | None = None,
+    ) -> None:
+        host = host_widget or self
+        code = str(item.get("code") or "")
+        self.set_busy(True)
+        self.log(
+            "从图纸查询发起单图升版：%s（%s）"
+            % (code, item.get("target") or item.get("source") or "")
+        )
+        self._set_status("正在升版 %s…" % code)
+
+        def worker():
+            return upload_bundle(
+                snapshot,
+                ui_logic.account_from(settings),
+                on_duplicate="append_iteration",
+                borrow_missing=True,
+                start_workflow=bool(settings.get("start_workflow")),
+                workflow_only=False,
+                workflow_template_id=int(wf_options.get("template_id", 1)),
+                workflow_template_instance_id=int(
+                    wf_options.get("template_instance_id", 31)
+                ),
+                workflow_process_def_id=str(
+                    wf_options.get("process_def_id", "2")
+                ),
+                workflow_activity_def_id=str(
+                    wf_options.get("activity_def_id", "4")
+                ),
+                performer_name=(
+                    str(settings.get("performer") or "")
+                    or str(wf_options.get("default_performer") or "")
+                ),
+                log=self.log,
+                force_new_task=True,
+                auto_confirm="yes",
+            )
+
+        def done(result: dict) -> None:
+            if self._closed:
+                return
+            self.set_busy(False)
+            summary = ui_logic.summary_message(result)
+            if result.get("ok"):
+                self._set_status("升版完成：%s" % code)
+                QMessageBox.information(host, "升版完成", summary)
+            else:
+                self._set_status("升版未全部成功：%s" % code)
+                QMessageBox.warning(host, "升版结果（需人工确认）", summary)
+            folder = str(item.get("series_product_folder") or "").strip()
+            self._emit_caxa_write_completed(
+                codes=[code],
+                folder_paths=[folder] if folder else None,
+                reason="single_upgrade",
+            )
+
+        def error(exc: Exception) -> None:
+            if self._closed:
+                return
+            self.set_busy(False)
+            self.log(
+                "单图升版失败 %s：%s: %s" % (code, type(exc).__name__, exc)
+            )
+            self._set_status("升版失败：%s" % exc)
+            QMessageBox.critical(
+                host, "升版失败", "%s: %s" % (type(exc).__name__, exc)
+            )
+
+        run_in_daemon(
+            worker,
+            on_result=done,
+            on_error=error,
+            parent=self,
+            name="caxa-qt-single-upgrade",
+        )
 
     def _emit_caxa_write_completed(
         self,

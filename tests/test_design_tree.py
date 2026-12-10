@@ -221,7 +221,9 @@ class DesignTreeCacheTests(unittest.TestCase):
             )
             self.assertEqual(cache.node(root_part)["children_state"], "partial")
             self.assertEqual(
-                cache.node(design_tree.part_node_id(root_part, 101))["children_state"],
+                cache.node(
+                    design_tree.part_edge_node_id(root_part, 1037, 1)
+                )["children_state"],
                 "complete",
             )
             cache.append_part_children(
@@ -240,6 +242,9 @@ class DesignTreeCacheTests(unittest.TestCase):
             )
             self.assertEqual(cache.node(root_part)["children_state"], "complete")
             self.assertEqual(len(cache.children(root_part)), 2)
+            self.assertIsNotNone(
+                cache.node(design_tree.part_edge_node_id(root_part, 1037, 2))
+            )
 
             bulk_folders = [
                 {"object_id": 1000 + i, "name": f"Dir{i}", "path": f"Dir{i}"}

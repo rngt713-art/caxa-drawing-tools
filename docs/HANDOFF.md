@@ -23,7 +23,25 @@
 > [`CORE_CONSTRAINTS.md`](CORE_CONSTRAINTS.md)。该声明只在 Qt6 预览分支尚未
 > 正式发版、尚未合并时有效；合并或正式发布后不得继续据此进行整体重写。
 
-## 当前 Qt6 预览分支（2026-12-10 设计树定位修复与文档校准）
+## 当前 Qt6 预览分支（2026-12-10 PartContext + DesignPath + DesignTreeStore 统一查询架构重构）
+
+- **架构重构完成（尚未构建新的预览 EXE / Release，仅代码、helper 与文档提交至 `feat/qt6-frontend`，`main` 保持 `0a26bd2` 未改动）**：
+  - 新增统一领域模型与单飞/并发上下文解析层 [`app/part_context.py`](../app/part_context.py)：定义 `ReferenceState`（三态 `OWN / BORROW / UNKNOWN`）、`ReadState`、`FreshnessState`、`PathState`、`PathIntent`、`RequestPriority`、`CancellationToken`、`DesignPath`、`OwnerChainEvidence`、`PartContext`、`LocateResult`、`UpgradeDocumentRequest` 与 `PartReadPort`，并通过 `PartContextResolver`（基于 `(account_key, part_id, session_generation, section_name)` single-flight 复用、先沿父链爬升再定位所属产品）统一各端查询路径。
+  - 升级本机 SQLite 设计树存储至 Schema `v3` 并拆出加载/定位/UI 展开层：[`app/design_tree.py`](../app/design_tree.py)（基于 `part_edge_node_id` / `product_root_node_id` 稳定节点 ID、单调 `node_write_seq`、`children_staging` 暂存换代机制、`canonical_account_key`）、[`app/design_tree_loader.py`](../app/design_tree_loader.py)（`DesignTreeLoader`）、[`app/design_tree_locator.py`](../app/design_tree_locator.py)（`DesignTreeLocator`：`OWNER` / `BORROW_DISPLAY` / `PRODUCT` / `FOLDER` / `UPLOAD_ANCHOR`）及 [`app/qt_ui/design_tree_presenter.py`](../app/qt_ui/design_tree_presenter.py)（共享保留其余展开分支的链展开器）。
+  - C# helper、桥接与统一服务/夹具契约重整：[`app/caxa/caxa_helper/caxa_helper.cs`](../app/caxa/caxa_helper/caxa_helper.cs) 与重编 [`app/caxa/caxa_helper/caxa_helper.exe`](../app/caxa/caxa_helper/caxa_helper.exe) 新增 `part_basic_by_id`、`link_id` / `link_class_id` / 严格三态 `reference`、`TOP (limit + 1)` `truncated` / `has_more` 及目录索引 `built_at` / `session_generation` / `force_refresh`；[`app/caxa/bridge.py`](../app/caxa/bridge.py) 将 `part_basic_by_id` 纳入 `READ_COMMANDS` 并在 helper 重建连接时递增 `session_generation`；[`app/caxa/fixture_bridge.py`](../app/caxa/fixture_bridge.py) 与 [`app/query_service.py`](../app/query_service.py) 同步实现 `PartReadPort` 与边界取消控制，并完整保留 `app/query_view.py`（Tk）同名公共接口与 [`app/query_logic.py`](../app/query_logic.py) 归一化兼容。
+  - Qt6 双页 UI 收口到公共架构：[`app/qt_ui/query_page.py`](../app/qt_ui/query_page.py) 改由 `PartContextResolver` / `DesignTreeLoader` / `DesignTreeLocator` 驱动、Part 点击即显与后台取消下载大小，单图升版改为发射 `upgradeDrawingRequested`；[`app/qt_ui/upload_design_tree.py`](../app/qt_ui/upload_design_tree.py)、[`app/qt_ui/upload_page.py`](../app/qt_ui/upload_page.py) 与 [`app/qt_main.py`](../app/qt_main.py) 改用统一解析/定位与选区去抖合并、经 `MainWindow` 路由单图升版与写后增量失效同步，同时保留 `CaxaUploader` / `upload_core.py` / `recovery_verifier.py` 写前后权威 EAP 回读隔离。
+- **Helper 校验和（`build/caxa_helper.json` 已同步更新）**：
+  - `app/caxa/caxa_helper/caxa_helper.cs` SHA-256：`cc059e4f57bb38a3648ce460681317ce9fb4a6225d65686fe6639ca92cb188a6`
+  - `app/caxa/caxa_helper/caxa_helper.exe` SHA-256：`3b7ece075118dc65481b8d43009b7930991c892da2dee15bb6611e9138b97eb4`
+- **本轮全量离线验证**：
+  - `python -m compileall -q app`：通过（exit 0）。
+  - 全量单元测试 `python -m unittest discover -s tests -q`：**`417` 项运行通过**（`skipped=2`，含新建 `tests/test_helper_part_read_contracts.py` 与 `tests/test_part_context_refactor.py` 以及更新后的设计树/Qt 回归）。
+  - 4 套外部验收脚本：`tests/acceptance/independent_acceptance.py`（`19` 项通过）、`boundary_acceptance.py`（`9` 项通过）、`ui_acceptance.py`（`49` 项通过）、`process_only_ui_acceptance.py`（`2` 项通过），共 **`79` 项全部通过**。
+  - Qt6 `MainWindow` 离屏启动冒烟（`QT_QPA_PLATFORM=offscreen`）：成功创建 `上传`、`图纸查询` 双页签并正常关闭。
+- **待真机验证重点**：
+  - 在工作机实测重建后的 `caxa_helper.exe`（`part_basic_by_id`、SQL `link_id` / `link_class_id`、目录索引错误恢复、`"行为传播执行被终止"` 触发 helper 重连后 `session_generation` 递增、查询页与上传页右侧设计树真机点击/搜索/借用定位与单图升版写后同步），以及 [`BUILD_AND_TEST.md`](BUILD_AND_TEST.md) §4.4 `U0–U22` 中依赖真实 CAXA 客户端的条目。
+
+### 上一里程碑：preview.33（2026-12-10 设计树定位修复与 `5675c12` 文档校准）
 
 - **查询瞬态修复功能提交：`dc4d8af`。**
 - preview.33 已包含查询瞬态错误恢复和 stage/detail 诊断强化；预览 EXE

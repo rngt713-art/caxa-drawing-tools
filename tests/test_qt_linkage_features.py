@@ -32,6 +32,13 @@ if HAS_PYSIDE6:
     import qt_main
     import recovery_verifier
     import upload_ui_logic as ui_logic
+    from part_context import (
+        FreshnessState,
+        PartBasic,
+        ReadResult,
+        ReadState,
+        UpgradeDocumentRequest,
+    )
     from upload_core import content_digest
     from qt_ui import LIGHT_PALETTE, DARK_PALETTE, PALETTE, set_active_palette
     from qt_ui.query_dialogs import QtUpgradeDrawingDialog
@@ -387,6 +394,9 @@ class TestUploadVersionAndPendingEvidence(unittest.TestCase, _IsolatedEnvMixin):
         root = self.root
 
         class _ExactVersionService:
+            account_key = "127.0.0.1|8900|read-only-test-user"
+            session_generation = 1
+
             def connect(self, settings: dict) -> None:
                 return None
 
@@ -395,6 +405,31 @@ class TestUploadVersionAndPendingEvidence(unittest.TestCase, _IsolatedEnvMixin):
 
             def abort(self) -> None:
                 return None
+
+            def part_basic_by_id(self, part_id: int, *, token=None, priority=None):
+                return ReadResult(
+                    value=PartBasic(
+                        part_id=301,
+                        identity="01.10.01.001",
+                        name="支架",
+                        class_id=1019,
+                    ),
+                    state=ReadState.LOADED,
+                    source="fake",
+                    complete=True,
+                    freshness=FreshnessState.FRESH,
+                    session_generation=self.session_generation,
+                )
+
+            def part_documents_read(self, part_id: int, *, token=None, priority=None):
+                return ReadResult(
+                    value=tuple(self.documents(part_id)),
+                    state=ReadState.LOADED,
+                    source="fake",
+                    complete=True,
+                    freshness=FreshnessState.FRESH,
+                    session_generation=self.session_generation,
+                )
 
             def navigate(self, code: str) -> dict:
                 return {
@@ -524,12 +559,24 @@ class TestUploadVersionAndPendingEvidence(unittest.TestCase, _IsolatedEnvMixin):
                 self.assertIsNone(QtQueryPage._match_uploaded_document([wrong_document], payload))
 
     def test_upgrade_context_menu_requires_a_concrete_document(self):
-        upload_page = SimpleNamespace(is_busy=lambda: False)
+        upload_page = QtUploadPage()
+        upload_page.ip_edit.setText("127.0.0.1")
+        upload_page.port_edit.setText("8900")
+        upload_page.user_edit.setText("tester")
         page = QtQueryPage(upload_page=upload_page)
         try:
             self.assertFalse(any("为此图纸升版" in a.text() for a in page.design_menu.actions()))
-            doc = {"object_id": 9001, "class_id": 1002, "name": "支架.pdf", "file_type": "pdf"}
-            page._navigation = {"part": {"object_id": 301, "identity": "01.10.01.001"}}
+            doc = {
+                "object_id": 9001,
+                "class_id": 1002,
+                "name": "01.10.01.001 支架.pdf",
+                "file_name": "01.10.01.001 支架.pdf",
+                "file_type": "pdf",
+            }
+            page._navigation = {
+                "part": {"object_id": 301, "identity": "01.10.01.001", "name": "支架"},
+                "products": [{"product_name": "试验产品", "folder_paths": ["产品/试验系列"]}],
+            }
             page._fill_documents([doc])
             table = page._doc_tables["drawing"]
             table.blockSignals(True)
@@ -542,10 +589,64 @@ class TestUploadVersionAndPendingEvidence(unittest.TestCase, _IsolatedEnvMixin):
                 table.blockSignals(False)
             self.assertTrue(page._doc_upgrade_action.isVisible())
             self.assertTrue(page._doc_upgrade_action.isEnabled())
-            with patch.object(page, "_upgrade_selected_drawing") as upgrade:
-                page._document_action("upgrade")
-                self.assertEqual(upgrade.call_args.kwargs["current_document"]["object_id"], 9001)
-                self.assertEqual(upgrade.call_args.kwargs["target_part_id"], 301)
+
+            emitted: list[UpgradeDocumentRequest] = []
+            page.upgradeDrawingRequested.connect(emitted.append)
+            page._document_action("upgrade")
+            self.assertEqual(len(emitted), 1)
+            req = emitted[0]
+            self.assertIsInstance(req, UpgradeDocumentRequest)
+            self.assertEqual(req.part_id, 301)
+            self.assertEqual(req.part_code, "01.10.01.001")
+            self.assertEqual(req.document["object_id"], 9001)
+            self.assertEqual(req.series_product_name, "试验产品")
+            self.assertEqual(req.series_product_folder, "产品/试验系列")
+
+            # QtUploadPage.handle_upgrade_drawing_request rejects mismatched server/port cleanly
+            with patch("qt_ui.upload_page.QMessageBox.warning") as mismatch_warn:
+                upload_page.handle_upgrade_drawing_request(
+                    req,
+                    parent_widget=page,
+                    query_settings={"server_ip": "127.0.0.1", "server_port": 8901, "user": "tester"},
+                )
+            mismatch_warn.assert_called_once()
+
+            # QtUploadPage.handle_upgrade_drawing_request runs single-drawing upgrade and emits caxaWriteCompleted
+            pdf_path = _write_mini_pdf(self.root / "upgrade_local.pdf")
+            upgrade_item = {
+                "code": "01.10.01.001",
+                "name": "支架",
+                "kind": "component",
+                "source": "upgrade_local.pdf",
+                "target": "01.10.01.001 支架.pdf",
+                "file_path": pdf_path,
+                "series_product_folder": "产品/试验系列",
+            }
+            writes: list[dict] = []
+            upload_page.caxaWriteCompleted.connect(writes.append)
+            with (
+                patch("qt_ui.upload_page.QFileDialog.getOpenFileName", return_value=(pdf_path, "PDF (*.pdf)")),
+                patch("qt_ui.upload_page.QtUpgradeDrawingDialog") as dlg_cls,
+                patch("qt_ui.upload_page.upload_bundle", return_value={"ok": True, "rows": []}) as up_fn,
+                patch("qt_ui.upload_page.QMessageBox.information"),
+            ):
+                dlg_cls.return_value.exec.return_value = QDialog.DialogCode.Accepted
+                dlg_cls.return_value.upgrade_manifest_item.return_value = upgrade_item
+                upload_page.handle_upgrade_drawing_request(
+                    req,
+                    parent_widget=page,
+                    service_provider=page._service_instance,
+                    query_settings={"server_ip": "127.0.0.1", "server_port": 8900, "user": "tester"},
+                )
+                ok = _wait_until(
+                    self.app,
+                    lambda: len(writes) == 1 and not upload_page.is_busy(),
+                    timeout=3.0,
+                )
+            self.assertTrue(ok)
+            up_fn.assert_called_once()
+            self.assertEqual(writes[0]["codes"], ["01.10.01.001"])
+            self.assertEqual(writes[0]["reason"], "single_upgrade")
 
             page._navigation = {"part": {"object_id": 0, "identity": "01.10.01.001"}}
             with patch.object(table, "itemAt", return_value=table.item(0, 0)):
@@ -554,6 +655,8 @@ class TestUploadVersionAndPendingEvidence(unittest.TestCase, _IsolatedEnvMixin):
         finally:
             page.shutdown()
             page.deleteLater()
+            upload_page.shutdown()
+            upload_page.deleteLater()
 
     def test_upload_tree_context_menus_and_readonly_pending_evidence(self):
         # Create a journal with 1 confirmed legacy upload (no iterator_no/class_id) + 1 pending upload.
@@ -1034,6 +1137,14 @@ class TestUploadSideDesignTreeLinkage(unittest.TestCase, _IsolatedEnvMixin):
             part_menu.actions()[0].trigger()
             _pump_events(self.app)
             self.assertIn("01.99.0001", page.external_nodes)
+            self.assertEqual(
+                page.external_nodes["01.99.0001"].get("series_product_name"),
+                "其他产品",
+            )
+            self.assertEqual(
+                page.external_nodes["01.99.0001"].get("series_product_folder"),
+                "01 通用/其他分支",
+            )
             self.assertEqual(len(page.relations), rel_count_before)
             self.assertIsNotNone(_find_upload_tree_item(page.tree, "01.99.0001"))
 
@@ -1219,6 +1330,72 @@ class TestUploadSideDesignTreeLinkage(unittest.TestCase, _IsolatedEnvMixin):
         finally:
             win.close()
             win.deleteLater()
+
+    def test_mainwindow_routes_upgrade_request_and_caxa_write_sync(self):
+        win = qt_main.MainWindow()
+        try:
+            req = UpgradeDocumentRequest(
+                part_id=301,
+                part_code="01.10.01.001",
+                part_name="支架",
+                document={"object_id": 9001, "class_id": 1002},
+            )
+            with patch.object(
+                win.upload_page, "handle_upgrade_drawing_request"
+            ) as mocked_upgrade:
+                win.query_page.upgradeDrawingRequested.emit(req)
+                _pump_events(self.app)
+                mocked_upgrade.assert_called_once()
+                self.assertIs(mocked_upgrade.call_args.args[0], req)
+                self.assertIs(
+                    mocked_upgrade.call_args.kwargs["parent_widget"],
+                    win.query_page,
+                )
+                self.assertEqual(
+                    mocked_upgrade.call_args.kwargs["service_provider"],
+                    win.query_page._service_instance,
+                )
+
+            with (
+                patch.object(win.query_page, "sync_after_caxa_write") as q_sync,
+                patch.object(
+                    win.upload_page.side_design_tree, "sync_after_caxa_write"
+                ) as u_sync,
+            ):
+                win.upload_page._emit_caxa_write_completed(
+                    codes=["01.10.01.001"], reason="test"
+                )
+                _pump_events(self.app)
+                q_sync.assert_called_once()
+                u_sync.assert_called_once()
+        finally:
+            win.close()
+            win.deleteLater()
+
+    def test_upload_page_coalesces_selection_and_current_item_changed(self):
+        page = QtUploadPage()
+        page.items = [
+            {
+                "code": "01.10.01.001",
+                "name": "件甲",
+                "kind": "component",
+                "status": ui_logic.ITEM_PENDING,
+            }
+        ]
+        try:
+            page.refresh_tree()
+            page.set_design_tree_visible(True, sync_selection=False)
+            item = _find_upload_tree_item(page.tree, "01.10.01.001")
+            self.assertIsNotNone(item)
+            with patch.object(
+                page.side_design_tree, "locate_upload_target"
+            ) as locate_mock:
+                page.tree.setCurrentItem(item)
+                _pump_events(self.app)
+            self.assertEqual(locate_mock.call_count, 1)
+        finally:
+            page.shutdown()
+            page.deleteLater()
 
 
 @unittest.skipUnless(HAS_PYSIDE6, "PySide6 is required for Qt6 linkage tests")

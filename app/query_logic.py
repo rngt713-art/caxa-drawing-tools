@@ -7,6 +7,13 @@ import re
 import unicodedata
 from collections.abc import Iterable
 
+from part_context import (
+    ReferenceState,
+    normalize_query_input,
+    parse_optional_bool,
+    parse_reference_state,
+)
+
 
 DOCUMENT_TABS = (
     ("drawing", "图纸"),
@@ -46,7 +53,6 @@ WORKFLOW_COLUMNS = (
     "template",
 )
 
-_QUERY_CODE_RE = re.compile(r"^([0-9A-Za-z][0-9A-Za-z._-]*)")
 _DRAWING_EXTENSION_RE = re.compile(
     r"\.(?:pdf|exb|dwg|dxf|docx?|xlsx?)$",
     re.IGNORECASE,
@@ -55,41 +61,6 @@ _DRAWING_EXTENSION_RE = re.compile(
 
 def _text(value) -> str:
     return str(value or "").strip()
-
-
-def normalize_query_input(value) -> dict:
-    """Extract the drawing code from a displayed filename or free-form query."""
-    raw = _text(value)
-    normalized = unicodedata.normalize("NFKC", raw).strip()
-    without_extension = _DRAWING_EXTENSION_RE.sub("", normalized).strip()
-    match = _QUERY_CODE_RE.match(without_extension)
-    code = match.group(1).strip("._-").upper() if match else ""
-    if code and any(character.isdigit() for character in code):
-        next_char = (
-            without_extension[match.end()]
-            if match is not None and match.end() < len(without_extension)
-            else ""
-        )
-        if next_char and not next_char.isspace() and next_char not in "()[]{}（）【】/,;:|":
-            return {
-                "raw": raw,
-                "code": "",
-                "name_query": without_extension.casefold(),
-                "has_display_name": False,
-            }
-        remainder = without_extension[match.end():].strip(" ._-")
-        return {
-            "raw": raw,
-            "code": code,
-            "name_query": "",
-            "has_display_name": bool(remainder),
-        }
-    return {
-        "raw": raw,
-        "code": "",
-        "name_query": normalized.casefold(),
-        "has_display_name": False,
-    }
 
 
 def _int_id(value) -> int:
@@ -145,8 +116,11 @@ def normalize_navigation(payload: dict) -> dict:
     own_parents = []
     for raw in _dict_rows(payload.get("own_parents")):
         row = dict(raw)
-        if bool(row.get("reference")):
+        ref_state = parse_reference_state(row.get("reference"))
+        if ref_state != ReferenceState.OWNER:
             continue
+        row["reference"] = False
+        row["reference_state"] = ref_state.value
         row["parent_id"] = _int_id(
             row.get("parent_id") or row.get("sub_id") or row.get("object_id")
         )
@@ -159,6 +133,7 @@ def normalize_navigation(payload: dict) -> dict:
     children = []
     for raw in _dict_rows(payload.get("children")):
         row = dict(raw)
+        ref_state = parse_reference_state(row.get("reference"))
         row["child_id"] = _int_id(
             row.get("child_id") or row.get("sub_id") or row.get("object_id")
         )
@@ -168,7 +143,8 @@ def normalize_navigation(payload: dict) -> dict:
         row["child_name"] = _text(
             row.get("child_name") or row.get("sub_name")
         )
-        row["reference"] = bool(row.get("reference"))
+        row["reference_state"] = ref_state.value
+        row["reference"] = parse_optional_bool(ref_state)
         children.append(row)
 
     products = []
@@ -226,7 +202,9 @@ def build_owner_chain_to_roots(
         rows = parent_rows_provider(chain[-1][0]) or []
         own_rows = []
         for raw in rows:
-            if not isinstance(raw, dict) or bool(raw.get("reference")):
+            if not isinstance(raw, dict):
+                continue
+            if parse_reference_state(raw.get("reference")) != ReferenceState.OWNER:
                 continue
             parent_id = _int_id(raw.get("parent_id") or raw.get("object_id"))
             if parent_id <= 0 or parent_id in seen:
@@ -306,7 +284,20 @@ def build_navigation_rows(navigation: dict) -> list[dict]:
             ("part",),
         )
         for child_index, child in enumerate(navigation["children"]):
-            relation = "借用" if child["reference"] else "归属"
+            ref_state = parse_reference_state(
+                child.get("reference_state")
+                if child.get("reference_state") is not None
+                else child.get("reference")
+            )
+            if ref_state == ReferenceState.BORROW:
+                relation = "借用"
+                child_kind = "child_borrow"
+            elif ref_state == ReferenceState.OWNER:
+                relation = "归属"
+                child_kind = "child_own"
+            else:
+                relation = "未知"
+                child_kind = "child_unknown"
             add_row(
                 "child:%s:%s:%s" % (suffix, child["child_id"], child_index),
                 search_iid,
@@ -315,13 +306,9 @@ def build_navigation_rows(navigation: dict) -> list[dict]:
                     child["child_name"],
                     "[%s]" % relation,
                 ),
-                "child_borrow" if child["reference"] else "child_own",
+                child_kind,
                 child,
-                (
-                    "child_borrow"
-                    if child["reference"]
-                    else "child_own"
-                ),
+                (child_kind,),
             )
 
     product_contexts = navigation["products"]
@@ -466,11 +453,22 @@ def normalize_documents(payload: dict) -> list[dict]:
             or document.get("annotation")
         )
         document["file_size"] = _int_id(document.get("file_size"))
-        document["reference"] = bool(
-            document.get("reference")
-            or document.get("is_borrowed")
-            or document.get("borrowed")
+        has_ref_key = any(
+            k in document for k in ("reference", "is_borrowed", "borrowed")
         )
+        if has_ref_key:
+            raw_ref = None
+            for k in ("reference", "is_borrowed", "borrowed"):
+                if k in document:
+                    raw_ref = document.get(k)
+                    if raw_ref is not None:
+                        break
+            ref_state = parse_reference_state(raw_ref)
+            document["reference_state"] = ref_state.value
+            document["reference"] = parse_optional_bool(ref_state)
+        else:
+            document["reference_state"] = ReferenceState.OWNER.value
+            document["reference"] = False
         document["link_object_id"] = _int_id(
             document.get("link_object_id")
             or document.get("relation_id")

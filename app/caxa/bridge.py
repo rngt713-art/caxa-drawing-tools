@@ -46,6 +46,7 @@ READ_COMMANDS = frozenset(
         "find_product_folder",
         "find_product_in_folder",
         "list_products",
+        "part_basic_by_id",
         "part_drawings",
         "part_children",
         "part_children_page",
@@ -141,9 +142,15 @@ class CaxaBridge:
         self._logged_in = False
         self._user = ""
         self._generation = 0
+        self._session_generation = 0
         self._aborted = False
         self._stderr_lines = collections.deque(maxlen=300)
         self._stderr_lock = threading.Lock()
+
+    @property
+    def session_generation(self) -> int:
+        with self._state_lock:
+            return int(self._session_generation)
 
     # ---------- process management (call with the lock held) ----------
     def _is_cancelled(self, expected_gen: int | None = None) -> bool:
@@ -406,6 +413,7 @@ class CaxaBridge:
                 self._drop_process()
                 raise CaxaError("CAXA 调用已取消", stage="login", cancelled=True)
             self._logged_in = True
+            self._session_generation += 1
         return resp
 
     def ensure_plm_com_registration(self, *, timeout: float = 120.0) -> dict:

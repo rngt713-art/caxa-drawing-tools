@@ -220,6 +220,8 @@ Qt6 预览版在 T7 基础上追加以下检查：
 | **U18** | fresh 命中、stale 展示后刷新失败、账号切换 | stale 可展示但明确标记；刷新失败保留旧快照；账号切换后旧结果不能写入 |
 | **U19** | 上传锚点仅由 stale 缓存构成或 scope 不匹配 | 必须当前会话重新验证 Part/Folder/owner 证据；失败时阻止生成可执行锚点 |
 | **U20** | helper 内部 ProductFolder 索引局部失败或会话重建 | 索引返回 build time/errors/session generation；无法证明目标未受影响时返回 INCOMPLETE |
+| **U21** | 重构后运行 Tk 查询页（`app/query_view.py`）与 `FixtureBridge` 离线夹具 | Tk 公共调用保留同名与相同语义并跑通 Tk 验收；`FixtureBridge` 同步支持新命令/envelope/三态 `reference` 且离线回归全绿 |
+| **U22** | 只读查询触发 `"行为传播执行被终止"` | helper 关闭并重建进程后仅单次只读重试，`session_generation` 递增并失效旧会话索引；写命令不重试 |
 
 ---
 

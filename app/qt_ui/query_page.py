@@ -6,7 +6,7 @@ import os
 import threading
 from typing import Any
 
-from PySide6.QtCore import QItemSelectionModel, Qt, QTimer  # noqa: E402
+from PySide6.QtCore import QItemSelectionModel, QMetaMethod, Qt, QTimer, Signal  # noqa: E402
 from PySide6.QtGui import QBrush, QColor, QFont, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -14,7 +14,6 @@ from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
     QDialog,
-    QFileDialog,
     QFrame,
     QGridLayout,
     QHBoxLayout,
@@ -40,14 +39,32 @@ from PySide6.QtWidgets import (
 import clipboard_files
 import config
 import design_tree
+from design_tree_loader import DesignTreeLoader
+from design_tree_locator import DesignTreeLocator
 import drawing_bundle
+from part_context import (
+    CancellationToken,
+    DesignPath,
+    LocateResult,
+    OwnerChainEvidence,
+    PartContext,
+    PartContextResolver,
+    PathIntent,
+    PathState,
+    ReadState,
+    ReferenceState,
+    RequestPriority,
+    UpgradeDocumentRequest,
+    canonical_account_key,
+    parse_optional_bool,
+    parse_reference_state,
+)
 import query_logic
-import upload_ui_logic as ui_logic
 from qt_ui import PALETTE
+from qt_ui.design_tree_presenter import expand_target_chain_preserving_others
 from qt_ui.query_dialogs import (
     PartSearchChoiceDialog,
     QtExportDrawingsDialog,
-    QtUpgradeDrawingDialog,
     _SortableTableItem,
 )
 from qt_ui.query_preview import QtPdfPreviewWidget
@@ -59,7 +76,6 @@ from query_service import (
     fixture_root,
     fixture_settings,
 )
-from upload_core import upload_bundle
 
 
 def _repolish(widget: QWidget) -> None:
@@ -75,57 +91,10 @@ def _set_object_name(widget: QWidget, name: str) -> None:
         _repolish(widget)
 
 
-def resolve_cached_product_folder(
-    service,
-    cache: design_tree.DesignTreeCache,
-    product: dict[str, Any],
-    products_by_path: dict[str, list[dict[str, Any]]] | None = None,
-) -> tuple[str, list[dict[str, Any]]]:
-    """Resolve a product to a folder node that is rooted in the real design tree."""
-    product_id = int(product.get("product_id") or 0)
-    candidates = query_logic.normalize_folder_paths(product)
-    cache_by_path = products_by_path if products_by_path is not None else {}
-
-    def products_for(path: str) -> list[dict[str, Any]]:
-        if path not in cache_by_path:
-            cache_by_path[path] = service.products_in_folder(path)
-        return cache_by_path[path]
-
-    for path in candidates:
-        if not cache.folder_path_exists(path):
-            continue
-        products = products_for(path)
-        if any(
-            int(item.get("object_id") or 0) == product_id
-            for item in products
-        ):
-            return path, products
-
-    # CAXA navigation may expose a folder's short display name only.  The
-    # folder query returns the canonical full path, which must be used for the
-    # cache key or the product node becomes detached from the root.
-    for path in candidates:
-        try:
-            products = products_for(path)
-        except Exception:
-            continue
-        match = next(
-            (
-                item for item in products
-                if int(item.get("object_id") or 0) == product_id
-            ),
-            None,
-        )
-        if match is None:
-            continue
-        for canonical in query_logic.normalize_folder_paths(match):
-            if cache.folder_path_exists(canonical):
-                return canonical, products
-    return "", []
-
-
 class QtQueryPage(QWidget):
     """Read-only CAXA drawing, assembly, version, workflow, and PDF query page."""
+
+    upgradeDrawingRequested = Signal(object)
 
     def __init__(
         self,
@@ -141,6 +110,10 @@ class QtQueryPage(QWidget):
         self._upload_page = upload_page
         self._service_factory = service_factory
         self._service: CaxaQueryService | None = None
+        self._resolver: PartContextResolver | None = None
+        self._loader: DesignTreeLoader | None = None
+        self._locator: DesignTreeLocator | None = None
+        self._pipeline_account_key: str = ""
 
         self._query_request = 0
         self._nav_request = 0
@@ -149,9 +122,15 @@ class QtQueryPage(QWidget):
         self._doc_generation = 0
         self._saved_reuse_connection_signature = None
 
+        self._search_token: CancellationToken | None = None
+        self._nav_token: CancellationToken | None = None
+        self._size_token: CancellationToken | None = None
+        self._design_load_token: CancellationToken | None = None
+        self._locate_token: CancellationToken | None = None
+
         self._navigation: dict[str, Any] | None = None
         self._root_navigation: dict[str, Any] | None = None
-        self._nav_cache: dict[tuple[str, Any], tuple[dict, list[dict]]] = {}
+        self._resolved_contexts: dict[tuple[str, int, int], PartContext] = {}
         self._nav_nodes: dict[str, QTreeWidgetItem] = {}
 
         self._documents: list[dict[str, Any]] = []
@@ -942,13 +921,117 @@ class QtQueryPage(QWidget):
 
     @staticmethod
     def _design_account_key(settings: dict[str, Any]) -> str:
-        return "|".join(
-            (
-                str(settings.get("server_ip") or "").strip(),
-                str(settings.get("server_port") or ""),
-                str(settings.get("user") or "").strip().casefold(),
-            )
+        return canonical_account_key(settings)
+
+    def current_query_settings(self) -> dict[str, Any] | None:
+        """Return currently configured query connection settings, or None if invalid."""
+        try:
+            return self._settings()
+        except QueryServiceError:
+            return None
+
+    def _ensure_pipeline(
+        self, settings: dict[str, Any]
+    ) -> tuple[
+        CaxaQueryService,
+        design_tree.DesignTreeCache,
+        PartContextResolver,
+        DesignTreeLoader,
+        DesignTreeLocator,
+    ]:
+        self._ensure_design_cache(settings)
+        cache = self._design_cache
+        assert cache is not None
+        service = self._service_instance()
+        acct = canonical_account_key(settings)
+        if (
+            self._resolver is None
+            or self._loader is None
+            or self._locator is None
+            or self._resolver.port is not service
+            or self._loader.store is not cache
+            or self._pipeline_account_key != acct
+        ):
+            self._resolver = PartContextResolver(service)
+            self._loader = DesignTreeLoader(service, cache)
+            self._locator = DesignTreeLocator(self._resolver, self._loader, cache)
+            self._pipeline_account_key = acct
+        return (service, cache, self._resolver, self._loader, self._locator)
+
+    @staticmethod
+    def _context_to_navigation(ctx: PartContext) -> dict[str, Any]:
+        """Build the UI navigation view-model from PartContext."""
+        basic = ctx.basic.value
+        part_dict: dict[str, Any] = (
+            basic.to_legacy_dict()
+            if basic is not None
+            else {
+                "object_id": ctx.ref.part_id,
+                "class_id": 1019,
+                "identity": ctx.ref.identity,
+                "name": ctx.ref.name,
+                "MaterialNo": "",
+                "description": "",
+                "creator": "",
+                "creationdate": "",
+                "lastmodifier": "",
+                "lastmodifydate": "",
+            }
         )
+        oc: OwnerChainEvidence | None = (
+            ctx.owner_chain.value
+            if ctx.owner_chain.value is not None
+            else None
+        )
+        raw_products = tuple(ctx.products.value or ())
+        if not raw_products and oc is not None:
+            raw_products = tuple(oc.products or ())
+        products = [p.to_legacy_dict() for p in raw_products]
+
+        own_parents: list[dict[str, Any]] = []
+        if oc is not None and oc.edges:
+            last_edge = oc.edges[-1]
+            own_parents.append(
+                {
+                    "parent_id": last_edge.parent_id,
+                    "parent_identity": last_edge.parent_identity,
+                    "parent_name": last_edge.parent_name,
+                    "reference": False,
+                    "reference_state": ReferenceState.OWNER.value,
+                    "link_id": last_edge.link_id,
+                    "link_class_id": last_edge.link_class_id,
+                }
+            )
+
+        children: list[dict[str, Any]] = []
+        for edge in ctx.children.value or ():
+            children.append(
+                {
+                    "child_id": edge.child_id,
+                    "child_identity": edge.child_identity,
+                    "child_name": edge.child_name,
+                    "reference": parse_optional_bool(edge.reference_state),
+                    "reference_state": edge.reference_state.value,
+                    "link_id": edge.link_id,
+                    "link_class_id": edge.link_class_id,
+                    "serial_no": edge.serial_no,
+                }
+            )
+
+        warnings: list[str] = []
+        for sec in (ctx.basic, ctx.products, ctx.owner_chain, ctx.children):
+            for w in sec.warnings:
+                if w and w not in warnings:
+                    warnings.append(w)
+
+        return {
+            "part": part_dict,
+            "own_parents": own_parents,
+            "children": children,
+            "products": products,
+            "warnings": warnings,
+            "children_summary": dict(ctx.children_summary.value or {}),
+        }
 
     def _update_design_busy_ui(self) -> None:
         busy_any = (
@@ -969,6 +1052,10 @@ class QtQueryPage(QWidget):
             return
         self._design_request += 1
         self._design_sync_request += 1
+        if self._design_load_token is not None:
+            self._design_load_token.cancel()
+        if self._locate_token is not None:
+            self._locate_token.cancel()
         self._design_loading = False
         self._design_locating = False
         self._design_syncing = False
@@ -978,6 +1065,9 @@ class QtQueryPage(QWidget):
             path,
             account_key=self._design_account_key(settings),
         )
+        self._resolver = None
+        self._loader = None
+        self._locator = None
         self._render_design_tree()
         if self._design_cache.count() == 0 or self._design_cache.is_stale():
             self._sync_design_tree(settings, force=False)
@@ -1418,15 +1508,12 @@ class QtQueryPage(QWidget):
         node_id = str(row.get("node_id") or "")
         kind = str(row.get("kind") or "")
         children_state = str(row.get("children_state") or "unknown")
-        if kind in ("product", "part"):
-            if children_state == "partial" and not allow_partial:
+        if kind in ("product", "part") and children_state != "complete" and not allow_partial:
+            children = cache.children(node_id)
+            if not children:
                 return False
-            if children_state != "complete" and not allow_partial:
-                children = cache.children(node_id)
-                if not children:
-                    return False
-                self._mount_design_children(item, children)
-                return True
+            self._mount_design_children(item, children)
+            return True
         with cache.batch():
             children = cache.children(node_id)
         if kind in ("product", "part") and children_state == "complete":
@@ -1435,18 +1522,6 @@ class QtQueryPage(QWidget):
         if not children:
             return False
         self._mount_design_children(item, children)
-        if kind == "part" and children_state == "partial":
-            self._design_load_more_item(
-                item,
-                node_id=node_id,
-                part_id=int(row.get("object_id") or 0),
-                next_offset=len(children),
-                total_count=int(row.get("children_total") or 0),
-                row=row,
-            )
-            filter_text = self.design_filter_edit.text().strip()
-            if filter_text:
-                self._apply_design_filter(filter_text)
         return True
 
     def _on_design_tree_expanded(self, item: QTreeWidgetItem) -> None:
@@ -1468,6 +1543,8 @@ class QtQueryPage(QWidget):
                 self._load_design_network_children(item)
             return
         if self._load_design_cached_children(item):
+            if str(row.get("freshness") or "") == "stale":
+                self._load_design_network_children(item)
             return
         if kind not in ("product", "part"):
             return
@@ -1484,35 +1561,11 @@ class QtQueryPage(QWidget):
         if item is None:
             return
         row = item.data(0, Qt.ItemDataRole.UserRole)
-        if not isinstance(row, dict) or not row.get("load_more"):
-            return
-        if self._design_loading:
-            return
-        parent = item.parent()
-        if parent is None:
-            return
-        parent_row = row.get("row") or parent.data(0, Qt.ItemDataRole.UserRole)
-        if not isinstance(parent_row, dict):
-            return
-        try:
-            settings = self._settings()
-        except QueryServiceError as exc:
-            self.design_status_label.setText(str(exc))
-            return
-        self._design_request += 1
-        request_id = self._design_request
-        self._design_loading = True
-        self._update_design_busy_ui()
-        self._remove_load_more_items(parent)
-        self._load_design_part_children_pages(
-            parent,
-            parent_row,
-            settings,
-            request_id,
-            str(row.get("node_id") or ""),
-            int(row.get("part_id") or 0),
-            start_offset=int(row.get("next_offset") or 0),
-        )
+        if isinstance(row, dict) and row.get("load_more"):
+            parent = item.parent()
+            if parent is not None and not self._design_loading:
+                self._remove_load_more_items(parent)
+                self._load_design_network_children(parent)
 
     def _on_design_tree_selected(self) -> None:
         item = self.design_tree.currentItem()
@@ -1531,6 +1584,10 @@ class QtQueryPage(QWidget):
             self._nav_request += 1
             self._lower_request += 1
             self._preview_request = self._lower_request
+            if self._nav_token is not None:
+                self._nav_token.cancel()
+            if self._size_token is not None:
+                self._size_token.cancel()
             self._set_lower_busy(False)
             self._navigation = None
             self._documents = []
@@ -1549,6 +1606,10 @@ class QtQueryPage(QWidget):
             self._nav_request += 1
             self._lower_request += 1
             self._preview_request = self._lower_request
+            if self._nav_token is not None:
+                self._nav_token.cancel()
+            if self._size_token is not None:
+                self._size_token.cancel()
             self._set_lower_busy(False)
             self._navigation = None
             self._documents = []
@@ -1572,8 +1633,11 @@ class QtQueryPage(QWidget):
         if kind == "part":
             part_id = int(row.get("object_id") or 0)
             identity = str(row.get("identity") or "").strip()
-            if part_id > 0 and identity:
-                self._activate_part_identity(part_id, identity)
+            known_name = str(row.get("name") or "").strip()
+            if part_id > 0:
+                self._activate_part_identity(
+                    part_id, identity, known_name=known_name
+                )
 
     def _apply_design_filter(self, text: str = "") -> None:
         query = str(text or self.design_filter_edit.text() or "").strip().casefold()
@@ -1840,22 +1904,35 @@ class QtQueryPage(QWidget):
         if cache is not None:
             with cache.batch():
                 matches = cache.find_parts_by_identity(norm_code)
+                owner_matches: list[tuple[dict[str, Any], int]] = []
                 for candidate in matches:
                     ancestors = cache.ancestor_path(candidate["node_id"])
-                    if ancestors and ancestors[0].get("node_id") == design_tree.ROOT_NODE_ID:
-                        target_nid = candidate["node_id"]
-                        prev_item = self.design_tree.currentItem()
-                        prev_nid = (
-                            str((prev_item.data(0, Qt.ItemDataRole.UserRole) or {}).get("node_id") or "")
-                            if prev_item is not None
-                            else ""
+                    if not ancestors or ancestors[0].get("node_id") != design_tree.ROOT_NODE_ID:
+                        continue
+                    has_borrow = any(
+                        parse_reference_state(a.get("reference_state")) == ReferenceState.BORROW
+                        for a in ancestors
+                        if a.get("kind") == "part"
+                    )
+                    if not has_borrow:
+                        owner_matches.append((candidate, int(candidate.get("object_id") or 0)))
+                if len(owner_matches) == 1:
+                    candidate, part_id = owner_matches[0]
+                    target_nid = candidate["node_id"]
+                    prev_item = self.design_tree.currentItem()
+                    prev_nid = (
+                        str((prev_item.data(0, Qt.ItemDataRole.UserRole) or {}).get("node_id") or "")
+                        if prev_item is not None
+                        else ""
+                    )
+                    self._expand_design_node(target_nid)
+                    if prev_nid == target_nid and part_id > 0:
+                        self._activate_part_identity(
+                            part_id,
+                            norm_code,
+                            known_name=str(candidate.get("name") or ""),
                         )
-                        self._expand_design_node(target_nid)
-                        if prev_nid == target_nid:
-                            part_id = int(candidate.get("object_id") or 0)
-                            if part_id > 0:
-                                self._activate_part_identity(part_id, norm_code)
-                        return
+                    return
         self._pending_auto_locate_code = norm_code
         self._start_search(norm_code, push_history=True)
 
@@ -1925,20 +2002,37 @@ class QtQueryPage(QWidget):
             service = self._connected_service(settings)
             navigation = None
             part_id = int(info.get("part_id") or 0)
-            if part_code:
-                try:
-                    navigation = service.navigate(part_code)
-                except Exception:
-                    if not part_id:
-                        raise
-                located_id = int(((navigation or {}).get("part") or {}).get("object_id") or 0)
-                if part_id and located_id != part_id:
-                    navigation = None
-                part_id = part_id or located_id
+            if part_id > 0 and hasattr(service, "part_basic_by_id"):
+                _svc, _cache, resolver, _loader, _locator = self._ensure_pipeline(settings)
+                ctx = resolver.resolve(
+                    part_id,
+                    expected_identity=part_code,
+                    sections=("basic", "documents", "products", "children"),
+                )
+                if ctx.basic.state == ReadState.LOADED:
+                    navigation = self._context_to_navigation(ctx)
+                    documents = list(ctx.documents.value or ())
+                    if ctx.documents.state not in (ReadState.LOADED, ReadState.EMPTY):
+                        documents = service.documents(part_id)
+                else:
+                    raise QueryServiceError(
+                        "; ".join(ctx.basic.errors) or ("未能定位宿主零件：%s" % (part_code or part_id))
+                    )
+            else:
+                if part_code:
+                    try:
+                        navigation = service.navigate(part_code)
+                    except Exception:
+                        if not part_id:
+                            raise
+                    located_id = int(((navigation or {}).get("part") or {}).get("object_id") or 0)
+                    if part_id and located_id != part_id:
+                        navigation = None
+                    part_id = part_id or located_id
+                if not part_id:
+                    raise QueryServiceError("未能定位本次上传的宿主零件：%s" % (part_code or "-"))
+                documents = service.documents(part_id)
 
-            if not part_id:
-                raise QueryServiceError("未能定位本次上传的宿主零件：%s" % (part_code or "-"))
-            documents = service.documents(part_id)
             doc = self._match_uploaded_document(documents, info)
             if doc is None:
                 raise QueryServiceError(
@@ -2034,8 +2128,6 @@ class QtQueryPage(QWidget):
         documents = list(payload.get("documents") or [])
         doc = dict(payload.get("document") or {})
         if isinstance(navigation, dict) and navigation.get("part"):
-            self._nav_cache.clear()
-            self._cache_part_result(navigation, documents)
             self._root_navigation = navigation
             self._navigation = navigation
             self._documents = documents
@@ -2137,16 +2229,24 @@ class QtQueryPage(QWidget):
             except Exception:
                 affected_ids = []
         code_set = {c.casefold() for c in all_codes}
-        for key in list(self._nav_cache.keys()):
-            if key[0] == "code" and str(key[1] or "").casefold() in code_set:
-                self._nav_cache.pop(key, None)
+        for key in list(self._resolved_contexts.keys()):
+            ctx = self._resolved_contexts[key]
+            if ctx.ref.identity.casefold() in code_set:
+                self._resolved_contexts.pop(key, None)
+                if self._resolver is not None:
+                    self._resolver.invalidate(part_id=ctx.ref.part_id)
         if self._navigation is not None:
             nav_part = self._navigation.get("part") or {}
             nav_code = str(nav_part.get("identity") or "").strip()
             nav_id = int(nav_part.get("object_id") or 0)
+            nav_name = str(nav_part.get("name") or "").strip()
             if nav_code and nav_code.casefold() in code_set and nav_id > 0:
-                self._nav_cache.pop(("id", nav_id), None)
-                self._activate_part_identity(nav_id, nav_code)
+                if self._resolver is not None:
+                    self._resolver.invalidate(part_id=nav_id)
+                for key in list(self._resolved_contexts.keys()):
+                    if key[2] == nav_id:
+                        self._resolved_contexts.pop(key, None)
+                self._activate_part_identity(nav_id, nav_code, known_name=nav_name)
         busy_any = (
             self._design_syncing
             or self._design_loading
@@ -2214,188 +2314,6 @@ class QtQueryPage(QWidget):
         if identity:
             self._open_export_dialog(identity, name)
 
-    def _upgrade_selected_drawing(
-        self,
-        *,
-        target_code: str,
-        target_name: str = "",
-        target_kind: str = "",
-        target_machine: str = "",
-        target_filename: str = "",
-        series_product_name: str = "",
-        series_product_folder: str = "",
-        current_document: dict[str, Any] | None = None,
-        target_part_id: int | None = None,
-    ) -> None:
-        if self._upload_page is None:
-            return
-        if self._upload_page.is_busy() or self._single_upgrade_busy:
-            QMessageBox.warning(
-                self, "正在处理", "上传页当前有任务在执行，请等待完成后再发起升版。"
-            )
-            return
-        try:
-            settings, wf_options = self._upload_page.current_upgrade_config()
-        except ui_logic.SettingsError as exc:
-            QMessageBox.warning(
-                self,
-                "上传页配置不完整",
-                "%s\n请先在上传页填写完整的 CAXA 服务器与账号配置。" % exc,
-            )
-            return
-        try:
-            query_settings = self._settings()
-        except QueryServiceError:
-            query_settings = None
-        if query_settings and (
-            query_settings["server_ip"].casefold() != settings["ip"].casefold()
-            or int(query_settings["server_port"]) != int(settings["port"])
-        ):
-            QMessageBox.warning(
-                self,
-                "CAXA 服务器或端口不同",
-                "请让查询页和上传页连接同一 CAXA 服务器及端口，再为所选文档升版。",
-            )
-            return
-        local_pdf, _ = QFileDialog.getOpenFileName(
-            self,
-            "选择用于升版 %s 的本地 PDF 图纸" % target_code,
-            "",
-            "PDF (*.pdf)",
-        )
-        if not local_pdf:
-            return
-        dlg = QtUpgradeDrawingDialog(
-            self,
-            target_code=target_code,
-            target_name=target_name,
-            target_kind=target_kind,
-            target_machine=target_machine,
-            target_filename=target_filename,
-            series_product_name=series_product_name,
-            series_product_folder=series_product_folder,
-            local_pdf_path=local_pdf,
-            upload_settings=settings,
-            service_provider=self._service_instance,
-            query_settings=query_settings,
-            current_document=current_document,
-            target_part_id=target_part_id,
-        )
-        if dlg.exec() != QDialog.DialogCode.Accepted:
-            return
-        item = dlg.upgrade_manifest_item()
-        if not item:
-            return
-        manifest = {
-            "schema": "caxa-drawing-upload-bundle",
-            "schema_version": 1,
-            "batch_id": "UPG-%s" % target_code,
-            "items": [item],
-            "assemblies": [],
-            "manual_borrows": [],
-            "relations": [],
-            "warnings": [],
-        }
-        snapshot = ui_logic.snapshot_manifest(manifest)
-        snapshot["force_new_task"] = True
-        self._launch_single_upgrade(snapshot, settings, wf_options, item)
-
-    def _launch_single_upgrade(
-        self,
-        snapshot: dict[str, Any],
-        settings: dict[str, Any],
-        wf_options: dict[str, Any],
-        item: dict[str, Any],
-    ) -> None:
-        code = str(item.get("code") or "")
-        self._single_upgrade_busy = True
-        if self._upload_page is not None:
-            self._upload_page.set_busy(True)
-            self._upload_page.log(
-                "从图纸查询发起单图升版：%s（%s）"
-                % (code, item.get("target") or item.get("source") or "")
-            )
-        self.status_label.setText("正在升版 %s…" % code)
-
-        def _worker():
-            log_fn = (
-                self._upload_page.log
-                if self._upload_page is not None
-                else print
-            )
-            return upload_bundle(
-                snapshot,
-                ui_logic.account_from(settings),
-                on_duplicate="append_iteration",
-                borrow_missing=True,
-                start_workflow=bool(settings.get("start_workflow")),
-                workflow_only=False,
-                workflow_template_id=int(wf_options.get("template_id", 1)),
-                workflow_template_instance_id=int(
-                    wf_options.get("template_instance_id", 31)
-                ),
-                workflow_process_def_id=str(
-                    wf_options.get("process_def_id", "2")
-                ),
-                workflow_activity_def_id=str(
-                    wf_options.get("activity_def_id", "4")
-                ),
-                performer_name=(
-                    str(settings.get("performer") or "")
-                    or str(wf_options.get("default_performer") or "")
-                ),
-                log=log_fn,
-                force_new_task=True,
-                auto_confirm="yes",
-            )
-
-        def _done(result: dict[str, Any]) -> None:
-            if self._closed:
-                return
-            self._single_upgrade_busy = False
-            if self._upload_page is not None:
-                self._upload_page.set_busy(False)
-            summary = ui_logic.summary_message(result)
-            if result.get("ok"):
-                self.status_label.setText("升版完成：%s" % code)
-                QMessageBox.information(self, "升版完成", summary)
-            else:
-                self.status_label.setText("升版未全部成功：%s" % code)
-                QMessageBox.warning(self, "升版结果（需人工确认）", summary)
-            self.sync_after_caxa_write(
-                {
-                    "codes": [code],
-                    "folder_paths": (
-                        [str(item.get("series_product_folder") or "")]
-                        if item.get("series_product_folder")
-                        else []
-                    ),
-                    "reason": "single_upgrade",
-                }
-            )
-
-        def _error(exc: Exception) -> None:
-            if self._closed:
-                return
-            self._single_upgrade_busy = False
-            if self._upload_page is not None:
-                self._upload_page.set_busy(False)
-                self._upload_page.log(
-                    "单图升版失败 %s：%s: %s" % (code, type(exc).__name__, exc)
-                )
-            self.status_label.setText("升版失败：%s" % exc)
-            QMessageBox.critical(
-                self, "升版失败", "%s: %s" % (type(exc).__name__, exc)
-            )
-
-        run_in_daemon(
-            _worker,
-            on_result=_done,
-            on_error=_error,
-            parent=self,
-            name="caxa-qt-single-upgrade",
-        )
-
     def _load_design_network_children(
         self,
         item: QTreeWidgetItem,
@@ -2411,6 +2329,10 @@ class QtQueryPage(QWidget):
         part_id = int(row.get("object_id") or 0)
         self._design_request += 1
         request_id = self._design_request
+        if self._design_load_token is not None:
+            self._design_load_token.cancel()
+        token = CancellationToken()
+        self._design_load_token = token
         self._design_loading = True
         self._update_design_busy_ui()
         self.design_status_label.setText(
@@ -2419,53 +2341,60 @@ class QtQueryPage(QWidget):
         )
         try:
             settings = self._settings()
+            service, cache, _resolver, loader, _locator = self._ensure_pipeline(settings)
         except QueryServiceError as exc:
             self._design_loading = False
             self._update_design_busy_ui()
             self.design_status_label.setText(str(exc))
             return
-        if kind == "part":
-            self._load_design_part_children_sql(
-                item,
-                row,
-                settings,
-                request_id,
-                node_id,
-                part_id,
-            )
-            return
 
         def _worker():
-            service = self._service_instance()
             service.connect(settings)
             if kind == "folder":
                 data = row.get("data") or {}
-                children = service.products_in_folder(
-                    str(data.get("path") or row.get("name") or "")
+                folder_path = str(
+                    row.get("display_path") or data.get("path") or row.get("name") or ""
                 )
-                with cache.batch():
-                    cache.replace_folder_products(node_id, children)
-                    updated_row = cache.node(node_id)
-                    cached_children = cache.children(node_id)
-                return (len(children), cached_children, updated_row)
-            if kind == "product":
-                children = service.product_root_parts(part_id)
-                with cache.batch():
-                    cache.replace_product_roots([node_id], children)
-                    updated_row = cache.node(node_id)
-                    cached_children = cache.children(node_id)
-                return (len(children), cached_children, updated_row)
-            children = service.part_children(part_id)
+                res = loader.load_folder_products(
+                    node_id,
+                    folder_path,
+                    token=token,
+                    priority=RequestPriority.INTERACTIVE,
+                )
+            elif kind == "product":
+                res = loader.load_product_roots(
+                    node_id,
+                    part_id,
+                    token=token,
+                    priority=RequestPriority.INTERACTIVE,
+                )
+            else:
+                res = loader.load_part_children(
+                    node_id,
+                    part_id,
+                    page_limit=200,
+                    token=token,
+                    priority=RequestPriority.INTERACTIVE,
+                )
+
+            if res.state == ReadState.CANCELLED:
+                raise QueryCancelledError("查询已取消")
+            if res.state == ReadState.ERROR or (kind in ("folder", "product") and not res.complete):
+                msg = "；".join(res.errors) or "读取设计树子项失败"
+                raise QueryServiceError(msg)
+            if kind == "part" and not res.complete:
+                msg = "；".join(res.errors or res.warnings) or "子项分页读取未完成"
+                raise QueryServiceError(msg)
+
             with cache.batch():
-                cache.replace_part_children(node_id, children, complete=True)
                 updated_row = cache.node(node_id)
                 cached_children = cache.children(node_id)
-            return (len(children), cached_children, updated_row)
+            return (len(res.value or ()), cached_children, updated_row, res.source)
 
         def _done(payload):
             if self._closed or request_id != self._design_request:
                 return
-            fetched_count, cached_children, updated_row = payload
+            fetched_count, cached_children, updated_row, source = payload
             current = self._design_nodes.get(node_id)
             if current is not None:
                 if updated_row is not None:
@@ -2474,23 +2403,31 @@ class QtQueryPage(QWidget):
                 current.setExpanded(True)
             self._design_loading = False
             self._update_design_busy_ui()
-            self.design_status_label.setText(
-                "已缓存 %s 的 %d 个%s。"
-                % (
-                    row.get("identity") or row.get("name") or "",
-                    fetched_count,
-                    "产品" if kind == "folder" else "直接子项",
+            via_sql = "通过 CAXA 只读数据库" if "readonly" in str(source) else ""
+            if kind == "folder":
+                self.design_status_label.setText(
+                    "已缓存 %s 的 %d 个产品。"
+                    % (row.get("identity") or row.get("name") or "", fetched_count)
                 )
-            )
+            else:
+                self.design_status_label.setText(
+                    "已%s加载 %s 的 %d 个直接子项。"
+                    % (via_sql, row.get("identity") or row.get("name") or "", fetched_count)
+                )
 
         def _error(exc):
             if self._closed or request_id != self._design_request:
                 return
             self._design_loading = False
             self._update_design_busy_ui()
-            self.design_status_label.setText(
-                "读取设计树子项失败：%s" % exc
-            )
+            if cache is not None:
+                with cache.batch():
+                    existing = cache.children(node_id)
+                current = self._design_nodes.get(node_id)
+                if current is not None and existing:
+                    self._mount_design_children(current, existing)
+                    current.setExpanded(True)
+            self.design_status_label.setText("读取设计树子项失败：%s" % exc)
 
         run_in_daemon(
             _worker,
@@ -2499,278 +2436,6 @@ class QtQueryPage(QWidget):
             parent=self,
             name="caxa-qt-design-tree-children",
         )
-
-    def _load_design_part_children_sql(
-        self,
-        item: QTreeWidgetItem,
-        row: dict[str, Any],
-        settings: dict[str, Any],
-        request_id: int,
-        node_id: str,
-        part_id: int,
-    ) -> None:
-        cache = self._design_cache
-        if cache is None:
-            self._design_loading = False
-            self._update_design_busy_ui()
-            return
-
-        def worker():
-            service = self._service_instance()
-            service.connect(settings)
-            children = service.part_children_sql(part_id)
-            with cache.batch():
-                cache.replace_part_children(
-                    node_id,
-                    children,
-                    complete=True,
-                    total_count=len(children),
-                )
-                updated_row = cache.node(node_id)
-                cached_children = cache.children(node_id)
-            return (len(children), cached_children, updated_row)
-
-        def done(payload):
-            if self._closed or request_id != self._design_request:
-                return
-            fetched_count, cached_children, updated_row = payload
-            current = self._design_nodes.get(node_id)
-            if current is not None:
-                if updated_row is not None:
-                    current.setData(0, Qt.ItemDataRole.UserRole, updated_row)
-                self._mount_design_children(current, cached_children)
-                current.setExpanded(True)
-            self._design_loading = False
-            self._update_design_busy_ui()
-            self.design_status_label.setText(
-                "已通过 CAXA 只读数据库加载 %s 的 %d 个直接子项。"
-                % (
-                    row.get("identity") or row.get("name") or "",
-                    fetched_count,
-                )
-            )
-
-        def error(exc):
-            if self._closed or request_id != self._design_request:
-                return
-            if isinstance(exc, (QueryCancelledError, QueryServiceError)) or getattr(
-                exc, "cancelled", False
-            ):
-                self._design_loading = False
-                self._update_design_busy_ui()
-                self.design_status_label.setText(str(exc))
-                return
-            self.design_status_label.setText(
-                "只读数据库查询不可用，回退到 EAP 分页读取…"
-            )
-            self._load_design_part_children_pages(
-                item,
-                row,
-                settings,
-                request_id,
-                node_id,
-                part_id,
-                start_offset=0,
-            )
-
-        run_in_daemon(
-            worker,
-            on_result=done,
-            on_error=error,
-            parent=self,
-            name="caxa-qt-design-tree-part-sql",
-        )
-
-    def _load_design_part_children_pages(
-        self,
-        item: QTreeWidgetItem,
-        row: dict[str, Any],
-        settings: dict[str, Any],
-        request_id: int,
-        node_id: str,
-        part_id: int,
-        *,
-        start_offset: int = 0,
-    ) -> None:
-        cache = self._design_cache
-        if cache is None:
-            self._design_loading = False
-            self._update_design_busy_ui()
-            return
-        page_size = 40
-        pages_per_batch = 2
-
-        def load_page(start: int, remaining_budget: int) -> None:
-            if self._closed or request_id != self._design_request:
-                return
-
-            def worker():
-                service = self._service_instance()
-                service.connect(settings)
-                page = service.part_children_page(
-                    part_id,
-                    start=start,
-                    limit=page_size,
-                )
-                children = page.get("children") or []
-                is_more = bool(page.get("has_more"))
-                total = int(page.get("total_count") or 0)
-                next_offset = int(
-                    page.get("next_offset") or (start + len(children))
-                )
-                can_continue = (
-                    is_more and len(children) > 0 and next_offset > start
-                )
-                with cache.batch():
-                    if start == 0:
-                        cache.replace_part_children(
-                            node_id,
-                            children,
-                            complete=not can_continue,
-                            total_count=total or len(children),
-                        )
-                    else:
-                        cache.append_part_children(
-                            node_id,
-                            children,
-                            complete=not can_continue,
-                            total_count=total or next_offset,
-                        )
-                    updated_row = cache.node(node_id)
-                    all_cached = cache.children(node_id)
-                return {
-                    "children": children,
-                    "all_cached": all_cached,
-                    "updated_row": updated_row,
-                    "total": total,
-                    "next_offset": next_offset,
-                    "can_continue": can_continue,
-                }
-
-            def done(result: dict[str, Any]):
-                if self._closed or request_id != self._design_request:
-                    return
-                current = self._design_nodes.get(node_id)
-                if current is None:
-                    self._design_loading = False
-                    self._update_design_busy_ui()
-                    return
-                updated_row = result["updated_row"]
-                if updated_row is not None:
-                    current.setData(0, Qt.ItemDataRole.UserRole, updated_row)
-                self._remove_load_more_items(current)
-                all_cached = result["all_cached"]
-                if start == 0:
-                    self._mount_design_children(current, all_cached)
-                else:
-                    self.design_tree.setUpdatesEnabled(False)
-                    try:
-                        for cached_row in all_cached:
-                            cid = str(cached_row.get("node_id") or "")
-                            if cid and cid in self._design_nodes:
-                                continue
-                            self._design_item_for_row(cached_row, current)
-                        self._sort_tree_children_recursive(
-                            current, self._design_sort_mode()
-                        )
-                    finally:
-                        self.design_tree.setUpdatesEnabled(True)
-                    filter_text = self.design_filter_edit.text().strip()
-                    if filter_text:
-                        self._apply_design_filter(filter_text)
-                current.setExpanded(True)
-                total = int(result["total"] or 0)
-                next_offset = int(result["next_offset"] or 0)
-                can_continue = bool(result["can_continue"])
-                if can_continue and remaining_budget > 1:
-                    self.design_status_label.setText(
-                        "正在加载 %s：%d / %d 个直接子项…"
-                        % (
-                            row.get("identity") or row.get("name") or "",
-                            next_offset,
-                            total,
-                        )
-                    )
-                    QTimer.singleShot(
-                        0,
-                        lambda off=next_offset, rem=remaining_budget - 1: load_page(
-                            off, rem
-                        ),
-                    )
-                    return
-                if can_continue:
-                    self._design_load_more_item(
-                        current,
-                        node_id=node_id,
-                        part_id=part_id,
-                        next_offset=next_offset,
-                        total_count=total,
-                        row=updated_row or row,
-                    )
-                    self._design_loading = False
-                    self._update_design_busy_ui()
-                    self.design_status_label.setText(
-                        "已加载 %s 的前 %d / %d 个直接子项；可点击“加载更多子项…”继续。"
-                        % (
-                            row.get("identity") or row.get("name") or "",
-                            next_offset,
-                            total,
-                        )
-                    )
-                    return
-                self._design_loading = False
-                self._update_design_busy_ui()
-                self.design_status_label.setText(
-                    "已加载 %s 的 %d 个直接子项。"
-                    % (
-                        row.get("identity") or row.get("name") or "",
-                        len(all_cached),
-                    )
-                )
-
-            def error(exc):
-                if self._closed or request_id != self._design_request:
-                    return
-                if start > 0:
-                    current = self._design_nodes.get(node_id)
-                    if current is not None:
-                        current_row = current.data(0, Qt.ItemDataRole.UserRole)
-                        effective_row = (
-                            current_row
-                            if isinstance(current_row, dict)
-                            else row
-                        )
-                        total_count = int(
-                            effective_row.get("children_total") or 0
-                        )
-                        self._remove_load_more_items(current)
-                        self._design_load_more_item(
-                            current,
-                            node_id=node_id,
-                            part_id=part_id,
-                            next_offset=start,
-                            total_count=total_count,
-                            row=effective_row,
-                        )
-                        filter_text = self.design_filter_edit.text().strip()
-                        if filter_text:
-                            self._apply_design_filter(filter_text)
-                self._design_loading = False
-                self._update_design_busy_ui()
-                self.design_status_label.setText(
-                    "读取设计树子项失败；已保留前 %d 项：%s"
-                    % (start, exc)
-                )
-
-            run_in_daemon(
-                worker,
-                on_result=done,
-                on_error=error,
-                parent=self,
-                name="caxa-qt-design-tree-part-page",
-            )
-
-        load_page(start_offset, pages_per_batch)
 
     def _sync_design_tree(
         self,
@@ -2782,14 +2447,11 @@ class QtQueryPage(QWidget):
             return
         try:
             settings = settings or self._settings()
+            service, cache, _resolver, loader, _locator = self._ensure_pipeline(settings)
         except QueryServiceError as exc:
             self.design_status_label.setText(str(exc))
             return
-        self._ensure_design_cache(settings)
-        cache = self._design_cache
         cache_path = self._design_cache_path
-        if cache is None:
-            return
         if not force and not cache.is_stale():
             return
         self._design_sync_request += 1
@@ -2801,17 +2463,16 @@ class QtQueryPage(QWidget):
         )
 
         def _worker():
-            service = self._service_instance()
             service.connect(settings)
-            folders = service.product_folders()
-            with cache.batch():
-                cache.replace_skeleton(
-                    folders,
-                    [],
-                    error="",
-                    preserve_products=True,
-                )
-            return folders, ""
+            res = loader.load_folders(
+                force_refresh=force,
+                priority=RequestPriority.BACKGROUND if not force else RequestPriority.INTERACTIVE,
+            )
+            if res.state == ReadState.CANCELLED:
+                raise QueryCancelledError("查询已取消")
+            if res.state == ReadState.ERROR or not res.complete:
+                raise QueryServiceError("；".join(res.errors) or "ProductFolder 树读取不完整")
+            return list(res.value or ()), "；".join(res.errors)
 
         def _done(result):
             if (
@@ -2868,294 +2529,78 @@ class QtQueryPage(QWidget):
             return
         try:
             settings = self._settings()
+            service, cache, _resolver, _loader, locator = self._ensure_pipeline(settings)
         except QueryServiceError as exc:
             self.status_label.setText(str(exc))
             return
-        self._ensure_design_cache(settings)
-        cache = self._design_cache
         cache_path = self._design_cache_path
-        if cache is None:
-            return
         kind = str(row.get("kind") or "")
         data = row.get("data") or {}
-        target_kind = kind
+        intent = PathIntent.OWNER
         target_id = 0
         identity = ""
+        product_id = 0
         folder_path = ""
-        preferred_parent_id = 0
-        node_id = ""
+        hints: dict[str, Any] = {}
         if kind == "folder":
+            intent = PathIntent.FOLDER
             folder_path = str(data.get("path") or row.get("name") or "")
-            node_id = design_tree.folder_node_id(folder_path)
-            if cache.meta("folder_products_loaded:" + node_id):
-                self._expand_design_node(node_id)
-                return
         elif kind == "product":
-            target_id = int(data.get("product_id") or row.get("object_id") or 0)
+            intent = PathIntent.PRODUCT
+            product_id = int(data.get("product_id") or row.get("object_id") or 0)
             paths = query_logic.normalize_folder_paths(data)
-            folder_path = str(paths[0]) if paths else ""
-            rooted_folder = next(
-                (
-                    path for path in paths
-                    if cache.folder_path_exists(path)
-                ),
-                "",
-            )
-            if rooted_folder:
-                folder_path = rooted_folder
-            node_id = design_tree.product_node_id(target_id, folder_path)
-            ancestors = cache.ancestor_path(node_id)
-            if (
-                target_id > 0
-                and ancestors
-                and ancestors[0].get("node_id") == design_tree.ROOT_NODE_ID
-                and ancestors[-1].get("node_id") == node_id
-            ):
-                self._expand_design_node(node_id)
-                return
+            hints["folder_paths"] = paths
+            hints["product_identity"] = str(data.get("product_identity") or "")
+            hints["product_name"] = str(data.get("product_name") or "")
+            if len(paths) == 1:
+                folder_path = paths[0]
+        elif kind == "part":
+            target_id = int(data.get("object_id") or row.get("object_id") or 0)
+            identity = str(data.get("identity") or row.get("identity") or "").strip()
+        elif kind == "parent":
+            target_id = int(data.get("parent_id") or 0)
+            identity = str(data.get("parent_identity") or "").strip()
         else:
-            if kind == "part":
-                target_id = int(data.get("object_id") or row.get("object_id") or 0)
-                identity = str(
-                    data.get("identity") or row.get("identity") or ""
-                ).strip()
-            elif kind == "parent":
-                target_id = int(data.get("parent_id") or 0)
-                identity = str(data.get("parent_identity") or "").strip()
-            else:
-                target_id = int(data.get("child_id") or 0)
-                identity = str(data.get("child_identity") or "").strip()
-                if self._navigation is not None:
-                    preferred_parent_id = int(
-                        self._navigation["part"].get("object_id") or 0
-                    )
-            if target_id > 0:
-                with cache.batch():
-                    cached_nodes = cache.find_part_nodes(target_id)
-                    chosen_id = ""
-                    for candidate in cached_nodes:
-                        ancestors = cache.ancestor_path(candidate["node_id"])
-                        if (
-                            not ancestors
-                            or ancestors[0].get("node_id")
-                            != design_tree.ROOT_NODE_ID
-                        ):
-                            continue
-                        if preferred_parent_id > 0 and len(ancestors) >= 2:
-                            if (
-                                int(ancestors[-2].get("object_id") or 0)
-                                == preferred_parent_id
-                            ):
-                                chosen_id = candidate["node_id"]
-                                break
-                        if not chosen_id:
-                            chosen_id = candidate["node_id"]
-                if chosen_id:
-                    self._expand_design_node(chosen_id)
-                    return
+            target_id = int(data.get("child_id") or 0)
+            identity = str(data.get("child_identity") or "").strip()
+            nav_part = (self._navigation or {}).get("part") or {}
+            parent_id = int(nav_part.get("object_id") or 0)
+            parent_identity = str(nav_part.get("identity") or "").strip()
+            if kind == "child_borrow" or parse_reference_state(data.get("reference_state") if data.get("reference_state") is not None else data.get("reference")) == ReferenceState.BORROW:
+                intent = PathIntent.BORROW_DISPLAY
+                hints["parent_id"] = parent_id
+                hints["parent_identity"] = parent_identity
+                if int(data.get("link_id") or 0) > 0:
+                    hints["link_id"] = int(data["link_id"])
 
         self._design_request += 1
         request_id = self._design_request
+        if self._locate_token is not None:
+            self._locate_token.cancel()
+        token = CancellationToken()
+        self._locate_token = token
         self._design_locating = True
         self._update_design_busy_ui()
         self.left_tabs.setCurrentIndex(0)
         self.design_status_label.setText(
             "正在定位设计树位置：%s…" % (identity or row.get("text") or "")
         )
-        navigation = self._navigation
 
-        def _worker():
-            service = self._service_instance()
+        def _worker() -> LocateResult:
             service.connect(settings)
-            folder_products_cache: dict[str, list[dict[str, Any]]] = {}
-
-            def part_children_fast(current_id):
-                try:
-                    return service.part_children_sql(current_id)
-                except QueryCancelledError:
-                    raise
-                except Exception:
-                    return service.part_children(current_id)
-
-            def product_root_parts_fast(product_id):
-                try:
-                    return service.product_root_parts_sql(product_id)
-                except QueryCancelledError:
-                    raise
-                except Exception:
-                    return service.product_root_parts(product_id)
-
-            if cache.count() <= 1:
-                folders = service.product_folders()
-                cache.replace_skeleton(folders, [], preserve_products=True)
-
-            if target_kind == "folder":
-                products = service.products_in_folder(folder_path)
-                f_node = design_tree.folder_node_id(folder_path)
-                cache.replace_folder_products(f_node, products)
-                return f_node
-
-            product_contexts = list(
-                (navigation or {}).get("products") or []
-            )
-            if not product_contexts and identity:
-                nav = service.navigate(identity)
-                product_contexts = list(nav.get("products") or [])
-
-            if target_kind == "product":
-                for product in product_contexts:
-                    product_id = int(product.get("product_id") or 0)
-                    if target_id > 0 and product_id != target_id:
-                        continue
-                    path, products = resolve_cached_product_folder(
-                        service, cache, product, folder_products_cache
-                    )
-                    if path:
-                        cache.replace_folder_products(
-                            design_tree.folder_node_id(path),
-                            products,
-                        )
-                        return design_tree.product_node_id(target_id, path)
-                if folder_path:
-                    matching_context = next(
-                        (
-                            item for item in product_contexts
-                            if int(item.get("product_id") or 0) == target_id
-                        ),
-                        None,
-                    )
-                    fallback = (
-                        dict(matching_context)
-                        if matching_context is not None
-                        else {
-                            "product_id": target_id,
-                            "folder_paths": [folder_path],
-                        }
-                    )
-                    path, products = resolve_cached_product_folder(
-                        service, cache, fallback, folder_products_cache
-                    )
-                    if path:
-                        cache.replace_folder_products(
-                            design_tree.folder_node_id(path),
-                            products,
-                        )
-                        return design_tree.product_node_id(target_id, path)
-                raise QueryServiceError("无法确定产品所在目录")
-
-            if target_id <= 0:
-                raise QueryServiceError("无法确定要定位的零件")
-
-            identity_by_id = {target_id: identity}
-            preferred_identity = ""
-            if preferred_parent_id > 0 and navigation is not None:
-                preferred_identity = str(
-                    (navigation.get("part") or {}).get("identity") or ""
-                ).strip()
-                if preferred_identity:
-                    identity_by_id[preferred_parent_id] = preferred_identity
-
-            def parent_rows(part_id: int) -> list[dict[str, Any]]:
-                try:
-                    rows = service.part_parents_sql(part_id)
-                except QueryCancelledError:
-                    raise
-                except Exception:
-                    identity_for_part = identity_by_id.get(part_id, "")
-                    if not identity_for_part:
-                        return []
-                    nav = service.navigate(identity_for_part)
-                    rows = list(nav.get("own_parents") or [])
-                for row in rows:
-                    if not isinstance(row, dict):
-                        continue
-                    parent_id = int(row.get("parent_id") or 0)
-                    parent_identity = str(
-                        row.get("parent_identity") or ""
-                    ).strip()
-                    if parent_id > 0 and parent_identity:
-                        identity_by_id[parent_id] = parent_identity
-                return rows
-
-            for product in product_contexts:
-                product_id = int(product.get("product_id") or 0)
-                if product_id <= 0:
-                    continue
-                path, products = resolve_cached_product_folder(
-                    service, cache, product, folder_products_cache
-                )
-                if not path:
-                    continue
-                folder_node = design_tree.folder_node_id(path) if path else ""
-                if path:
-                    cache.replace_folder_products(
-                        folder_node,
-                        products,
-                    )
-                product_node = design_tree.product_node_id(product_id, path)
-                roots = product_root_parts_fast(product_id)
-                cache.replace_product_roots([product_node], roots)
-                root_ids = {
-                    int(r.get("object_id") or r.get("part_id") or 0)
-                    for r in roots
-                }
-                chain_base_id = (
-                    preferred_parent_id if preferred_parent_id > 0 else target_id
-                )
-                chain_base_identity = identity_by_id.get(chain_base_id, identity)
-                chain = query_logic.build_owner_chain_to_roots(
-                    chain_base_id,
-                    chain_base_identity,
-                    root_ids,
-                    parent_rows,
-                )
-                if (
-                    preferred_parent_id > 0
-                    and chain
-                    and target_id not in {value[0] for value in chain}
-                ):
-                    chain.append((target_id, identity))
-                if not chain or chain[0][0] not in root_ids:
-                    continue
-
-                parent_node = product_node
-                found = ""
-                for idx, (cur_id, _cur_identity) in enumerate(chain):
-                    current_node = design_tree.part_node_id(
-                        parent_node,
-                        cur_id,
-                    )
-                    if cur_id == target_id:
-                        found = current_node
-                        break
-                    children = part_children_fast(cur_id)
-                    cache.replace_part_children(
-                        current_node,
-                        children,
-                        complete=True,
-                        total_count=len(children),
-                    )
-                    next_id = chain[idx + 1][0]
-                    child_ids = {
-                        int(
-                            c.get("child_id")
-                            or c.get("sub_id")
-                            or c.get("object_id")
-                            or 0
-                        )
-                        for c in children
-                    }
-                    if next_id not in child_ids:
-                        parent_node = ""
-                        break
-                    parent_node = current_node
-                if found:
-                    return found
-            raise QueryServiceError(
-                "目标零件没有出现在查询所得产品设计树中"
+            return locator.locate(
+                intent=intent,
+                part_id=target_id,
+                expected_identity=identity,
+                product_id=product_id,
+                folder_path=folder_path,
+                hints=hints,
+                prefer_cache=True,
+                token=token,
+                priority=RequestPriority.INTERACTIVE,
             )
 
-        def _done(resolved_node_id):
+        def _done(loc: LocateResult):
             if (
                 self._closed
                 or request_id != self._design_request
@@ -3164,9 +2609,23 @@ class QtQueryPage(QWidget):
                 return
             self._design_locating = False
             self._update_design_busy_ui()
-            if not resolved_node_id:
+            if loc.state == PathState.CANCELLED:
                 return
-            self._expand_design_node(resolved_node_id)
+            if loc.state == PathState.RESOLVED and loc.node_id:
+                self._render_design_tree(preserve_expanded=True)
+                self._expand_design_node(loc.node_id)
+                return
+            if loc.state == PathState.AMBIGUOUS and loc.candidates:
+                desc = "、".join(
+                    dp.folder_path or str(dp.product_id) for dp in loc.candidates[:5]
+                )
+                self.design_status_label.setText(
+                    "存在多个候选路径（%s），请指定明确目录或产品上下文。" % desc
+                )
+                return
+            msg = "；".join(loc.errors or loc.warnings) or "未在设计树定位到目标对象"
+            self.design_status_label.setText("定位设计树失败：%s" % msg)
+            self.status_label.setText("定位设计树失败：%s" % msg)
 
         def _error(exc):
             if self._closed or request_id != self._design_request:
@@ -3207,62 +2666,43 @@ class QtQueryPage(QWidget):
         self.left_tabs.setCurrentIndex(0)
         if self.design_filter_edit.text().strip():
             self.design_filter_edit.clear()
-        self.design_tree.blockSignals(True)
-        try:
-            with cache.batch():
-                parent_item = None
-                for row in path:
-                    current_id = str(row.get("node_id") or "")
-                    item = self._design_nodes.get(current_id)
-                    if item is None and parent_item is not None:
-                        self._load_design_cached_children(
-                            parent_item, allow_partial=True
-                        )
-                        item = self._design_nodes.get(current_id)
-                    if item is None and parent_item is None:
-                        roots = self.design_tree.findItems(
-                            self._design_item_label(row),
-                            Qt.MatchFlag.MatchExactly
-                            | Qt.MatchFlag.MatchRecursive,
-                            0,
-                        )
-                        item = roots[0] if roots else None
-                    if item is None:
-                        self._render_design_tree()
-                        item = self._design_nodes.get(current_id)
-                    if item is None:
-                        self.design_status_label.setText(
-                            "定位到设计树时缺少上级节点：%s"
-                            % (
-                                row.get("identity")
-                                or row.get("name")
-                                or current_id
-                            )
-                        )
-                        return
-                    if self._has_real_design_children(item):
-                        has_cached = True
-                    else:
-                        has_cached = self._load_design_cached_children(
-                            item, allow_partial=True
-                        )
-                    if current_id != node_id or has_cached:
-                        item.setExpanded(True)
-                    parent_item = item
-                target = self._design_nodes.get(node_id)
-                if target is None:
-                    self._render_design_tree()
-                    target = self._design_nodes.get(node_id)
-        finally:
-            self.design_tree.blockSignals(False)
+
+        def _top_fallback(r: dict[str, Any]) -> QTreeWidgetItem | None:
+            roots = self.design_tree.findItems(
+                self._design_item_label(r),
+                Qt.MatchFlag.MatchExactly | Qt.MatchFlag.MatchRecursive,
+                0,
+            )
+            return roots[0] if roots else None
+
+        with cache.batch():
+            target, missing = expand_target_chain_preserving_others(
+                tree=self.design_tree,
+                ancestor_rows=path,
+                target_node_id=node_id,
+                nodes_map=self._design_nodes,
+                has_real_children=self._has_real_design_children,
+                load_cached_children=lambda ti: self._load_design_cached_children(
+                    ti, allow_partial=True
+                ),
+                render_tree=lambda: self._render_design_tree(preserve_expanded=True),
+                item_for_row=self._design_item_for_row,
+                find_top_level_fallback=_top_fallback,
+            )
+        if missing is not None:
+            self.design_status_label.setText(
+                "定位到设计树时缺少上级节点：%s"
+                % (
+                    missing.get("identity")
+                    or missing.get("name")
+                    or missing.get("node_id")
+                    or ""
+                )
+            )
+            return
         if target is None:
             self.design_status_label.setText("设计树缓存中未找到目标节点。")
             return
-        self.design_tree.setCurrentItem(target)
-        self.design_tree.scrollToItem(
-            target,
-            QAbstractItemView.ScrollHint.PositionAtCenter,
-        )
         self.design_status_label.setText(
             "已定位到设计树：%s"
             % (
@@ -3550,6 +2990,15 @@ class QtQueryPage(QWidget):
 
     def shutdown(self) -> None:
         self._closed = True
+        for tok in (
+            self._search_token,
+            self._nav_token,
+            self._size_token,
+            self._design_load_token,
+            self._locate_token,
+        ):
+            if tok is not None:
+                tok.cancel()
         try:
             self.preview_widget.clear_preview()
         except Exception:
@@ -3661,6 +3110,15 @@ class QtQueryPage(QWidget):
         self._lower_request += 1
         self._design_request += 1
         self._preview_request = self._lower_request
+        for tok in (
+            self._search_token,
+            self._nav_token,
+            self._size_token,
+            self._design_load_token,
+            self._locate_token,
+        ):
+            if tok is not None:
+                tok.cancel()
         self._design_loading = False
         self._design_locating = False
         self._update_design_busy_ui()
@@ -3691,6 +3149,7 @@ class QtQueryPage(QWidget):
             return False
         try:
             settings = self._settings()
+            service, _cache, resolver, _loader, _locator = self._ensure_pipeline(settings)
         except QueryServiceError as exc:
             QMessageBox.warning(self, "图纸查询", str(exc))
             return False
@@ -3699,6 +3158,14 @@ class QtQueryPage(QWidget):
         self._nav_request += 1
         self._lower_request += 1
         self._preview_request = self._lower_request
+        if self._search_token is not None:
+            self._search_token.cancel()
+        if self._nav_token is not None:
+            self._nav_token.cancel()
+        if self._size_token is not None:
+            self._size_token.cancel()
+        search_token = CancellationToken()
+        self._search_token = search_token
         request_id = self._query_request
 
         self._set_query_busy(True)
@@ -3713,31 +3180,53 @@ class QtQueryPage(QWidget):
         self._show_placeholder("正在匹配图号或文件名…")
 
         def _worker():
-            service = self._service_instance()
             service.connect(settings)
-            result = service.search_parts(query_text)
-            matches = result["matches"]
-            identities = {row["identity"] for row in matches}
-            if not matches:
+            sres = resolver.search(
+                query_text,
+                token=search_token,
+                priority=RequestPriority.INTERACTIVE,
+            )
+            if sres.state == ReadState.CANCELLED:
+                raise QueryCancelledError("查询已取消")
+            if sres.state == ReadState.ERROR:
+                raise QueryServiceError(
+                    "；".join(sres.errors) or "零件搜索失败"
+                )
+            if not sres.candidates:
                 raise QueryServiceError("未找到匹配的零件")
-            parsed = result["query"]
-            if parsed.get("has_display_name") and parsed.get("code"):
-                exact_matches = [
-                    row for row in matches if row["identity"] == parsed["code"]
-                ]
-                if len(exact_matches) == 1:
-                    matches = exact_matches
-            if len(identities) == 1 and len(matches) > 1:
+            if sres.parsed_code and len(sres.exact_identity_matches()) > 1:
+                raise QueryServiceError(
+                    "图号 %s 对应多个 Part，请先人工清理重复零件"
+                    % sres.parsed_code
+                )
+            identities = {c.identity for c in sres.candidates}
+            if len(identities) == 1 and len(sres.candidates) > 1:
                 raise QueryServiceError(
                     "图号 %s 对应多个 Part，请先人工清理重复零件"
                     % next(iter(identities))
                 )
-            if len(matches) > 1:
-                return ("choices", matches)
-            identity = matches[0]["identity"]
-            navigation = service.navigate(identity)
-            documents = service.documents(navigation["part"]["object_id"])
-            return ("done", identity, navigation, documents)
+            cand = sres.unique_candidate
+            if cand is None:
+                return ("choices", [c.to_legacy_dict() for c in sres.candidates], sres)
+            ctx = resolver.resolve(
+                cand.part_id,
+                expected_identity=cand.identity,
+                hints={"name": cand.name},
+                sections=("basic", "documents", "products", "owner_chain", "children"),
+                token=search_token,
+                priority=RequestPriority.INTERACTIVE,
+            )
+            if ctx.basic.state == ReadState.CANCELLED:
+                raise QueryCancelledError("查询已取消")
+            if ctx.basic.state != ReadState.LOADED:
+                raise QueryServiceError(
+                    "；".join(ctx.basic.errors) or "读取零件信息失败"
+                )
+            if ctx.documents.state == ReadState.ERROR and not ctx.documents.value:
+                raise QueryServiceError(
+                    "；".join(ctx.documents.errors) or "读取零件文档失败"
+                )
+            return ("done", cand.identity, ctx, list(ctx.documents.value or ()))
 
         run_in_daemon(
             _worker,
@@ -3765,6 +3254,7 @@ class QtQueryPage(QWidget):
         kind = outcome[0]
         if kind == "choices":
             matches = outcome[1]
+            sres = outcome[2]
             self._set_query_busy(False)
             dlg = PartSearchChoiceDialog(self, query_text, matches)
             if (
@@ -3777,21 +3267,52 @@ class QtQueryPage(QWidget):
                 self._show_placeholder("已取消零件选择。")
                 return
             selected = dlg.selected_identity
+            same_code = [
+                c for c in sres.candidates if c.identity == selected
+            ]
+            if len(same_code) != 1:
+                self.status_label.setText(
+                    "图号 %s 对应多个 Part，请先人工清理重复零件" % selected
+                )
+                self._show_placeholder("发现重复图号，已阻止自动选定。")
+                return
+            cand = same_code[0]
             try:
                 settings = self._settings()
+                service, _cache, resolver, _loader, _locator = self._ensure_pipeline(settings)
             except QueryServiceError as exc:
                 self._set_query_busy(False)
                 QMessageBox.warning(self, "图纸查询", str(exc))
                 return
+            if self._search_token is not None:
+                self._search_token.cancel()
+            search_token = CancellationToken()
+            self._search_token = search_token
             self._set_query_busy(True)
             self.status_label.setText("正在加载 %s…" % selected)
             self._show_placeholder("正在加载所选零件的装配关系和文档…")
 
             def _load_selected():
-                service = self._connected_service(settings)
-                navigation = service.navigate(selected)
-                documents = service.documents(navigation["part"]["object_id"])
-                return (selected, navigation, documents)
+                service.connect(settings)
+                ctx = resolver.resolve(
+                    cand.part_id,
+                    expected_identity=cand.identity,
+                    hints={"name": cand.name},
+                    sections=("basic", "documents", "products", "owner_chain", "children"),
+                    token=search_token,
+                    priority=RequestPriority.INTERACTIVE,
+                )
+                if ctx.basic.state == ReadState.CANCELLED:
+                    raise QueryCancelledError("查询已取消")
+                if ctx.basic.state != ReadState.LOADED:
+                    raise QueryServiceError(
+                        "；".join(ctx.basic.errors) or "读取零件信息失败"
+                    )
+                if ctx.documents.state == ReadState.ERROR and not ctx.documents.value:
+                    raise QueryServiceError(
+                        "；".join(ctx.documents.errors) or "读取零件文档失败"
+                    )
+                return (selected, ctx, list(ctx.documents.value or ()))
 
             run_in_daemon(
                 _load_selected,
@@ -3806,11 +3327,11 @@ class QtQueryPage(QWidget):
             )
             return
 
-        _tag, identity, navigation, documents = outcome
+        _tag, identity, ctx, documents = outcome
         self._on_search_done(
             request_id,
             identity,
-            navigation,
+            ctx,
             documents,
             push_history,
             pending_history_index,
@@ -3842,15 +3363,20 @@ class QtQueryPage(QWidget):
         self,
         request_id: int,
         identity: str,
-        navigation: dict[str, Any],
+        ctx_or_nav: PartContext | dict[str, Any],
         documents: list[dict[str, Any]],
         push_history: bool,
         pending_history_index: int | None = None,
     ) -> None:
         if self._closed or request_id != self._query_request:
             return
-        self._nav_cache.clear()
-        self._cache_part_result(navigation, documents)
+        if isinstance(ctx_or_nav, PartContext):
+            navigation = self._context_to_navigation(ctx_or_nav)
+            acct = ctx_or_nav.ref.account_key or self._pipeline_account_key
+            sess_gen = int(ctx_or_nav.session_generation or 0)
+            self._resolved_contexts[(acct, sess_gen, ctx_or_nav.ref.part_id)] = ctx_or_nav
+        else:
+            navigation = ctx_or_nav
         self._root_navigation = navigation
         self._navigation = navigation
         self._documents = documents
@@ -3912,29 +3438,25 @@ class QtQueryPage(QWidget):
                 self._locate_nav_in_design_tree()
 
     # ------------------------------------------------------------------
-    # Navigation Tree & Caching
+    # Navigation Tree & Staged PartContext Activation
     # ------------------------------------------------------------------
 
-    def _cache_part_result(
-        self, navigation: dict[str, Any], documents: list[dict[str, Any]]
-    ) -> None:
-        part = navigation.get("part") or {}
-        part_id = int(part.get("object_id") or 0)
-        identity = str(part.get("identity") or "").strip().casefold()
-        entry = (navigation, documents)
-        if part_id > 0:
-            self._nav_cache[("id", part_id)] = entry
-        if identity:
-            self._nav_cache[("code", identity)] = entry
-
-    def _lookup_cached_part(
+    def _lookup_resolved_context(
         self, part_id: int, identity: str
-    ) -> tuple[dict[str, Any], list[dict[str, Any]]] | None:
-        if part_id > 0 and ("id", part_id) in self._nav_cache:
-            return self._nav_cache[("id", part_id)]
-        code_key = str(identity or "").strip().casefold()
-        if code_key and ("code", code_key) in self._nav_cache:
-            return self._nav_cache[("code", code_key)]
+    ) -> PartContext | None:
+        if self._service is None:
+            return None
+        acct = self._pipeline_account_key
+        sess_gen = int(getattr(self._service, "session_generation", 0) or 0)
+        if part_id > 0:
+            ctx = self._resolved_contexts.get((acct, sess_gen, part_id))
+            if ctx is not None:
+                if (
+                    not identity
+                    or not ctx.ref.identity
+                    or ctx.ref.identity.casefold() == identity.strip().casefold()
+                ):
+                    return ctx
         return None
 
     def _fill_navigation(self, navigation: dict[str, Any]) -> None:
@@ -4069,34 +3591,48 @@ class QtQueryPage(QWidget):
 
         part_id = 0
         identity = ""
+        known_name = ""
         if kind == "part":
             part_id = int(data.get("object_id") or 0)
             identity = str(data.get("identity") or "").strip()
+            known_name = str(data.get("name") or "").strip()
         elif kind == "parent":
             part_id = int(data.get("parent_id") or 0)
             identity = str(data.get("parent_identity") or "").strip()
+            known_name = str(data.get("parent_name") or "").strip()
         elif kind in ("child_own", "child_borrow"):
             part_id = int(data.get("child_id") or 0)
             identity = str(data.get("child_identity") or "").strip()
-        if identity:
-            self._activate_part_identity(part_id, identity)
+            known_name = str(data.get("child_name") or "").strip()
+        if part_id > 0 or identity:
+            self._activate_part_identity(part_id, identity, known_name=known_name)
 
-    def _activate_part_identity(self, part_id: int, identity: str) -> None:
+    def _activate_part_identity(
+        self, part_id: int, identity: str, *, known_name: str = ""
+    ) -> None:
         identity = str(identity or "").strip()
-        if not identity:
+        pid = int(part_id or 0)
+        if pid <= 0 and not identity:
             return
         self._nav_request += 1
         self._lower_request += 1
         self._preview_request = self._lower_request
+        if self._nav_token is not None:
+            self._nav_token.cancel()
+        if self._size_token is not None:
+            self._size_token.cancel()
+        nav_token = CancellationToken()
+        self._nav_token = nav_token
         self._current_document = None
 
-        cached = self._lookup_cached_part(part_id, identity)
-        if cached is not None:
-            cached_nav, cached_docs = cached
+        cached_ctx = self._lookup_resolved_context(pid, identity)
+        if cached_ctx is not None:
+            cached_nav = self._context_to_navigation(cached_ctx)
+            cached_docs = list(cached_ctx.documents.value or ())
             already_same = (
                 self._navigation is not None
-                and int(self._navigation["part"].get("object_id") or 0)
-                == int(cached_nav["part"].get("object_id") or 0)
+                and int((self._navigation.get("part") or {}).get("object_id") or 0)
+                == cached_ctx.ref.part_id
             )
             self._navigation = cached_nav
             if not already_same:
@@ -4118,33 +3654,129 @@ class QtQueryPage(QWidget):
                 self._start_document_sizes_if_needed(cached_docs)
             return
 
+        # Staged UI update: immediately show tree node identity/name/Object ID
+        seed_nav = {
+            "part": {
+                "object_id": pid,
+                "identity": identity,
+                "name": known_name,
+                "MaterialNo": "读取中…",
+                "description": "",
+                "creator": "",
+                "creationdate": "",
+                "lastmodifier": "",
+                "lastmodifydate": "",
+            },
+            "own_parents": [],
+            "children": [],
+            "products": [],
+            "warnings": [],
+        }
+        self._navigation = seed_nav
+        self._documents = []
+        self._fill_documents([])
+        self._show_part_properties(seed_nav)
+        self._update_doc_action_buttons()
+
         try:
             settings = self._settings()
+            service, _cache, resolver, _loader, _locator = self._ensure_pipeline(settings)
         except QueryServiceError as exc:
             self._set_lower_busy(False)
             self._update_doc_action_buttons()
             self.status_label.setText(str(exc))
-            self._show_placeholder(str(exc))
             return
 
         request_id = self._nav_request
         self._set_lower_busy(True)
-        self._update_doc_action_buttons()
-        self.status_label.setText("正在读取 %s 的零件属性与文档…" % identity)
-        self._show_placeholder("正在读取所选零件属性与文档…")
+        self.status_label.setText(
+            "正在分阶段读取 %s 的基本属性与文档…" % (identity or pid)
+        )
 
-        def _worker():
-            service = self._connected_service(settings)
-            nav = service.navigate(identity)
-            docs = service.documents(nav["part"]["object_id"])
-            return (nav, docs)
+        def _worker(progress_cb):
+            service.connect(settings)
+            target_id = pid
+            expected_ident = identity
+            if target_id <= 0:
+                sres = resolver.search(
+                    identity,
+                    token=nav_token,
+                    priority=RequestPriority.INTERACTIVE,
+                )
+                if sres.state == ReadState.CANCELLED:
+                    raise QueryCancelledError("查询已取消")
+                cand = sres.unique_candidate
+                if cand is None:
+                    raise QueryServiceError("未能唯一解析零件图号：%s" % identity)
+                target_id = cand.part_id
+                expected_ident = cand.identity
+
+            ctx = resolver.resolve(
+                target_id,
+                expected_identity=expected_ident,
+                hints={"name": known_name} if known_name else None,
+                sections=("basic", "documents"),
+                token=nav_token,
+                priority=RequestPriority.INTERACTIVE,
+            )
+            if ctx.basic.state == ReadState.CANCELLED:
+                raise QueryCancelledError("查询已取消")
+            if ctx.basic.state == ReadState.ERROR and not ctx.basic.is_usable():
+                raise QueryServiceError(
+                    "；".join(ctx.basic.errors) or "读取零件基础属性失败"
+                )
+            progress_cb(("stage1", ctx))
+
+            full_ctx = resolver.resolve(
+                target_id,
+                expected_identity=ctx.ref.identity or expected_ident,
+                hints={"name": ctx.ref.name or known_name},
+                sections=("basic", "products", "owner_chain", "children", "documents"),
+                token=nav_token,
+                priority=RequestPriority.INTERACTIVE,
+            )
+            if (
+                full_ctx.products.state == ReadState.CANCELLED
+                or full_ctx.owner_chain.state == ReadState.CANCELLED
+            ):
+                raise QueryCancelledError("查询已取消")
+            return full_ctx
+
+        def _on_stage(payload: Any) -> None:
+            if (
+                self._closed
+                or request_id != self._nav_request
+                or not isinstance(payload, tuple)
+                or len(payload) != 2
+                or payload[0] != "stage1"
+            ):
+                return
+            ctx: PartContext = payload[1]
+            nav_stage = self._context_to_navigation(ctx)
+            docs = list(ctx.documents.value or ())
+            self._navigation = nav_stage
+            self._documents = docs
+            self._fill_documents(docs)
+            self._show_part_properties(nav_stage)
+            self._update_doc_action_buttons()
+            self._start_document_sizes_if_needed(docs)
+            self.status_label.setText(
+                "已加载 %s %s 基础属性与 %d 个文档，正在补充产品与子项…"
+                % (
+                    nav_stage["part"].get("identity") or identity,
+                    nav_stage["part"].get("name") or "",
+                    len(docs),
+                )
+            )
 
         run_in_daemon(
             _worker,
-            on_result=lambda res, rid=request_id, ident=identity: self._on_nav_part_done(
-                rid, ident, res[0], res[1]
+            on_progress=_on_stage,
+            pass_progress=True,
+            on_result=lambda res, rid=request_id, ident=(identity or str(pid)): self._on_nav_part_done(
+                rid, ident, res
             ),
-            on_error=lambda exc, rid=request_id, ident=identity: self._on_nav_part_error(
+            on_error=lambda exc, rid=request_id, ident=(identity or str(pid)): self._on_nav_part_error(
                 rid, ident, exc
             ),
             parent=self,
@@ -4155,16 +3787,24 @@ class QtQueryPage(QWidget):
         self,
         request_id: int,
         identity: str,
-        navigation: dict[str, Any],
-        documents: list[dict[str, Any]],
+        ctx_or_nav: PartContext | dict[str, Any],
+        documents: list[dict[str, Any]] | None = None,
     ) -> None:
         if self._closed or request_id != self._nav_request:
             return
         self._set_lower_busy(False)
-        self._cache_part_result(navigation, documents)
+        if isinstance(ctx_or_nav, PartContext):
+            navigation = self._context_to_navigation(ctx_or_nav)
+            docs = list(ctx_or_nav.documents.value or ())
+            acct = ctx_or_nav.ref.account_key or self._pipeline_account_key
+            sess_gen = int(ctx_or_nav.session_generation or 0)
+            self._resolved_contexts[(acct, sess_gen, ctx_or_nav.ref.part_id)] = ctx_or_nav
+        else:
+            navigation = ctx_or_nav
+            docs = list(documents or [])
         self._navigation = navigation
-        self._documents = documents
-        self._fill_documents(documents)
+        self._documents = docs
+        self._fill_documents(docs)
         self._show_part_properties(navigation)
         self._update_doc_action_buttons()
         self.status_label.setText(
@@ -4172,11 +3812,11 @@ class QtQueryPage(QWidget):
             % (
                 navigation["part"].get("identity") or identity,
                 navigation["part"].get("name") or "",
-                len(documents),
+                len(docs),
                 len(navigation.get("children") or []),
             )
         )
-        self._start_document_sizes_if_needed(documents)
+        self._start_document_sizes_if_needed(docs)
 
     def _on_nav_part_error(
         self, request_id: int, identity: str, exc: Exception
@@ -4444,29 +4084,53 @@ class QtQueryPage(QWidget):
             settings = self._settings()
         except QueryServiceError:
             return
+        if self._size_token is not None:
+            self._size_token.cancel()
+        size_token = CancellationToken()
+        self._size_token = size_token
         doc_gen = self._doc_generation
         snapshot = list(documents)
 
         def _worker(progress_cb):
             service = self._connected_service(settings)
             for doc in snapshot:
-                if self._closed or doc_gen != self._doc_generation:
+                if (
+                    self._closed
+                    or doc_gen != self._doc_generation
+                    or size_token.is_cancelled
+                ):
                     return
                 if doc.get("file_size"):
                     continue
-                try:
-                    path = service.download_version(doc)
-                    size = os.path.getsize(path)
-                except Exception:
-                    continue
-                progress_cb(
-                    (
-                        doc_gen,
-                        int(doc.get("class_id") or 0),
-                        int(doc.get("object_id") or 0),
-                        int(size),
+                size = 0
+                if hasattr(service, "document_sizes_read"):
+                    res = service.document_sizes_read(
+                        [doc],
+                        token=size_token,
+                        priority=RequestPriority.BACKGROUND,
                     )
-                )
+                    if res.state == ReadState.CANCELLED:
+                        return
+                    key = (
+                        int(doc.get("class_id") or 1002),
+                        int(doc.get("object_id") or 0),
+                    )
+                    size = int((res.value or {}).get(key) or 0)
+                else:
+                    try:
+                        path = service.download_version(doc)
+                        size = os.path.getsize(path)
+                    except Exception:
+                        continue
+                if size > 0 and not size_token.is_cancelled:
+                    progress_cb(
+                        (
+                            doc_gen,
+                            int(doc.get("class_id") or 0),
+                            int(doc.get("object_id") or 0),
+                            int(size),
+                        )
+                    )
 
         run_in_daemon(
             _worker,
@@ -4697,26 +4361,54 @@ class QtQueryPage(QWidget):
                 target_code = part_code
                 target_kind, target_machine = drawing_bundle.infer_kind(part_code)
             products = nav.get("products") or []
-            p0 = products[0] if products else {}
-            paths = p0.get("folder_paths") or []
+            p_ctx = products[0] if len(products) == 1 else {}
+            paths = p_ctx.get("folder_paths") or []
+            folder_str = str(paths[0]).strip() if len(paths) == 1 else ""
             doc_filename = str(
                 doc.get("file_name") or doc.get("name") or ""
             ).strip()
-            self._upgrade_selected_drawing(
-                target_code=target_code,
-                target_name=str(part.get("name") or "").strip(),
-                target_kind=target_kind,
-                target_machine=target_machine or "",
-                target_filename=(
+            req = UpgradeDocumentRequest(
+                part_id=int(part.get("object_id") or 0),
+                part_code=part_code,
+                part_name=str(part.get("name") or "").strip(),
+                document=dict(doc),
+                series_product_name=str(p_ctx.get("product_name") or "").strip(),
+                series_product_folder=folder_str,
+                source="query_page",
+            )
+            # Attach auxiliary inferred target metadata for upload coordinator
+            req_payload = {
+                "request": req,
+                "target_code": target_code,
+                "target_name": str(part.get("name") or "").strip(),
+                "target_kind": target_kind,
+                "target_machine": target_machine or "",
+                "target_filename": (
                     doc_filename
                     if doc_filename.lower().endswith(".pdf")
                     else ""
                 ),
-                series_product_name=str(p0.get("product_name") or "").strip(),
-                series_product_folder=str(paths[0] if paths else "").strip(),
-                current_document=doc,
-                target_part_id=int(part.get("object_id") or 0) or None,
+                "series_product_name": req.series_product_name,
+                "series_product_folder": req.series_product_folder,
+                "current_document": dict(doc),
+                "target_part_id": req.part_id or None,
+            }
+            handler = getattr(
+                self._upload_page, "handle_upgrade_drawing_request", None
             )
+            self.upgradeDrawingRequested.emit(req)
+            if (
+                not self.isSignalConnected(
+                    QMetaMethod.fromSignal(self.upgradeDrawingRequested)
+                )
+                and callable(handler)
+            ):
+                handler(
+                    req_payload,
+                    parent_widget=self,
+                    service_provider=self._service_instance,
+                    query_settings=self.current_query_settings(),
+                )
             return
         self._current_document = doc
         self._update_doc_action_buttons()

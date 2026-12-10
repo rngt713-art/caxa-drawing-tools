@@ -331,6 +331,134 @@ class FixtureBridgeTests(unittest.TestCase):
                 self.assertFalse(tasks[task_id]["created_drawing"])
                 self.assertFalse(tasks[task_id]["retry_allowed"])
 
+    def test_phase_a_read_commands_envelopes_and_nullable_reference(self):
+        with _support.temp_dir("fixture_phase_a_") as root:
+            snap = Path(self.make_snapshot(root))
+            # Add extra part, product, unknown reference link, and multi-product root link
+            with (snap / "products.jsonl").open("a", encoding="utf-8") as fh:
+                fh.write(
+                    json.dumps(
+                        {
+                            "object_id": 11,
+                            "identity": "03.TEST",
+                            "name": "测试产品B",
+                            "folder_paths": ["通用件"],
+                        },
+                        ensure_ascii=False,
+                    )
+                    + "\n"
+                )
+            with (snap / "product-part-links.jsonl").open("a", encoding="utf-8") as fh:
+                fh.write(
+                    json.dumps(
+                        {
+                            "link_id": 12,
+                            "link_class_id": 1036,
+                            "product_id": 11,
+                            "part_id": 100,
+                            "reference": False,
+                        }
+                    )
+                    + "\n"
+                )
+            with (snap / "parts.jsonl").open("a", encoding="utf-8") as fh:
+                fh.write(
+                    json.dumps(
+                        {
+                            "object_id": 102,
+                            "identity": "SYN.01.P02",
+                            "name": "合成子件2",
+                            "class_id": 1019,
+                            "MaterialNo": "MAT-102",
+                            "description": "描述102",
+                        },
+                        ensure_ascii=False,
+                    )
+                    + "\n"
+                )
+            with (snap / "part-part-links.jsonl").open("a", encoding="utf-8") as fh:
+                fh.write(
+                    json.dumps(
+                        {
+                            "link_id": 9,
+                            "link_class_id": 1037,
+                            "parent_id": 100,
+                            "child_id": 102,
+                            "reference": "maybe",
+                            "serial_no": 2,
+                        }
+                    )
+                    + "\n"
+                )
+
+            bridge = FixtureBridge(snap)
+            self.assertEqual(bridge.session_generation, 0)
+            login_resp = bridge.login()
+            self.assertEqual(bridge.session_generation, 1)
+            self.assertEqual(login_resp["session_generation"], 1)
+
+            basic = bridge.call({"cmd": "part_basic_by_id", "part_id": 102})
+            self.assertEqual(basic["part"]["identity"], "SYN.01.P02")
+            self.assertEqual(basic["part"]["MaterialNo"], "MAT-102")
+            self.assertTrue(basic["complete"])
+            self.assertEqual(basic["protocol_version"], 2)
+
+            parents = bridge.call({"cmd": "part_parents_sql", "part_id": 102})
+            self.assertTrue(parents["complete"])
+            self.assertEqual(parents["parents"][0]["parent_id"], 100)
+            self.assertEqual(parents["parents"][0]["link_class_id"], 1037)
+            self.assertIsNone(parents["parents"][0]["reference"])
+            self.assertTrue(parents["warnings"])
+
+            roots_sql = bridge.call({"cmd": "product_root_parts_sql", "product_id": 11})
+            self.assertTrue(roots_sql["complete"])
+            self.assertEqual(roots_sql["items"][0]["link_id"], 12)
+            self.assertEqual(roots_sql["items"][0]["link_class_id"], 1036)
+            self.assertIs(roots_sql["items"][0]["reference"], False)
+
+            roots_eap = bridge.call({"cmd": "product_root_parts", "product_id": 11})
+            self.assertEqual(roots_eap["items"][0]["root_parts"][0]["link_id"], 12)
+            self.assertEqual(roots_eap["items"][0]["root_parts"][0]["link_class_id"], 1036)
+
+            qprod = bridge.call({"cmd": "query_product", "keyword": "测试产品B"})
+            self.assertEqual([item["object_id"] for item in qprod["items"]], [11])
+
+            search_trunc = bridge.call(
+                {"cmd": "search_parts_sql", "keyword": "SYN.01", "limit": 1}
+            )
+            self.assertEqual(len(search_trunc["items"]), 1)
+            self.assertTrue(search_trunc["truncated"])
+            self.assertTrue(search_trunc["has_more"])
+            self.assertTrue(search_trunc["complete"])
+
+            search_full = bridge.call(
+                {"cmd": "search_parts_sql", "keyword": "SYN.01", "limit": 10}
+            )
+            self.assertEqual(len(search_full["items"]), 3)
+            self.assertFalse(search_full["truncated"])
+            self.assertFalse(search_full["has_more"])
+
+            f1 = bridge.call({"cmd": "product_folder_index"})
+            self.assertEqual(f1["session_generation"], 1)
+            self.assertGreater(f1["built_at"], 0)
+            self.assertTrue(f1["complete"])
+            f2 = bridge.call({"cmd": "product_folder_index"})
+            self.assertEqual(f1["built_at"], f2["built_at"])
+            f3 = bridge.call({"cmd": "product_folder_index", "force_refresh": True})
+            self.assertGreaterEqual(f3["built_at"], f2["built_at"])
+
+            fp = bridge.call({"cmd": "product_folder_paths", "product_id": 11})
+            self.assertEqual(fp["paths"], ["通用件"])
+            self.assertEqual(fp["session_generation"], 1)
+            self.assertGreater(fp["built_at"], 0)
+
+            rel_prods = bridge.call(
+                {"cmd": "related_objects", "class_id": 1019, "object_id": 100, "role_name": "TopAssemblyInProd"}
+            )
+            self.assertEqual({item["object_id"] for item in rel_prods["items"]}, {10, 11})
+            found_prods = bridge.call({"cmd": "find_products_by_part", "part_id": 100})
+            self.assertEqual({item["object_id"] for item in found_prods["items"]}, {10, 11})
+
 
 if __name__ == "__main__":
     unittest.main()

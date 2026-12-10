@@ -30,9 +30,19 @@ if HAS_PYSIDE6:
     from PySide6.QtCore import Qt
     from PySide6.QtWidgets import QApplication
 
+    from design_tree_loader import DesignTreeLoader
+    from design_tree_locator import DesignTreeLocator
+    from part_context import (
+        PartContextResolver,
+        PathIntent,
+        PathState,
+        ProductRef,
+        ReadResult,
+        ReadState,
+    )
     import qt_main
     from qt_ui.query_dialogs import QtExportDrawingsDialog, QtUpgradeDrawingDialog
-    from qt_ui.query_page import QtQueryPage, resolve_cached_product_folder
+    from qt_ui.query_page import QtQueryPage
     from qt_ui.theme import (
         _colorref,
         _ensure_checkbox_assets,
@@ -214,36 +224,66 @@ class DesignTreeCacheLookupAndPrecheckTests(unittest.TestCase):
                 ],
                 [],
             )
-            product = {
-                "product_id": 1403,
-                "folder_paths": ["W30", "W6系列/W30"],
-            }
-            expected_products = [
-                {
-                    "object_id": 1403,
-                    "name": "W30",
-                    "folder_path": "W6系列/W30",
-                    "folder_paths": ["W6系列/W30"],
-                }
-            ]
 
-            class Service:
+            class Port:
+                account_key = "offline"
+                session_generation = 1
+
                 def __init__(self):
                     self.calls = []
 
-                def products_in_folder(self, path):
+                def product_folders_read(self, **_kw):
+                    return ReadResult(
+                        value=(
+                            {"path": "W6系列", "name": "W6系列"},
+                            {"path": "W6系列/W30", "name": "W30"},
+                        ),
+                        state=ReadState.LOADED,
+                        source="eap",
+                        complete=True,
+                    )
+
+                def product_folder_paths_read(self, product_id, **_kw):
+                    return ReadResult(
+                        value=("W30", "W6系列/W30"),
+                        state=ReadState.LOADED,
+                        source="eap",
+                        complete=True,
+                    )
+
+                def products_in_folder_read(self, path, **_kw):
                     self.calls.append(path)
                     if path == "W6系列/W30":
-                        return expected_products
+                        return ReadResult(
+                            value=(
+                                ProductRef(
+                                    product_id=1403,
+                                    identity="",
+                                    name="W30",
+                                    folder_paths=("W6系列/W30",),
+                                ),
+                            ),
+                            state=ReadState.LOADED,
+                            source="eap",
+                            complete=True,
+                        )
                     raise AssertionError("short folder path must not be queried")
 
-            service = Service()
-            path, products = resolve_cached_product_folder(
-                service, cache, product
+            port = Port()
+            locator = DesignTreeLocator(
+                PartContextResolver(port),
+                DesignTreeLoader(port, cache),
+                cache,
             )
-            self.assertEqual(path, "W6系列/W30")
-            self.assertEqual(products, expected_products)
-            self.assertEqual(service.calls, ["W6系列/W30"])
+            res = locator.locate(
+                intent=PathIntent.PRODUCT,
+                product_id=1403,
+                hints={"folder_paths": ["W30", "W6系列/W30"]},
+                prefer_cache=False,
+            )
+            self.assertEqual(res.state, PathState.RESOLVED)
+            self.assertEqual(res.design_path.folder_path, "W6系列/W30")
+            self.assertEqual(port.calls, ["W6系列/W30"])
             self.assertTrue(cache.folder_path_exists("W6系列/W30"))
             self.assertFalse(cache.folder_path_exists("W30"))
 
@@ -590,7 +630,7 @@ class QtThemeAndLinkageTests(unittest.TestCase):
                     part_300 = design_tree.part_node_id(pnode, 300)
                     cache.replace_part_children(
                         part_300,
-                        [{"child_id": 401, "identity": "01.HX21.E20H-01", "name": "部件A", "reference": True}],
+                        [{"child_id": 401, "identity": "01.HX21.E20H-01", "name": "部件A", "reference": False}],
                         complete=True,
                     )
                     cache.set_meta("last_sync", str(int(time.time())))

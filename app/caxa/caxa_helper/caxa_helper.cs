@@ -63,10 +63,15 @@ class CaxaHelper
 
     static JavaScriptSerializer _json = new JavaScriptSerializer { MaxJsonLength = int.MaxValue };
     static EAPService _svc;
+    static int _helperSessionGeneration = 0;
     static Dictionary<int, List<string>> _productFolderPathIndex;
     static List<object> _productFolderPathErrors;
+    static double _productFolderPathBuiltAt = 0;
+    static int _productFolderPathSessionGeneration = 0;
     static List<object> _productFolderIndexRows;
     static List<object> _productFolderIndexErrors;
+    static double _productFolderIndexBuiltAt = 0;
+    static int _productFolderIndexSessionGeneration = 0;
     static readonly Dictionary<int, PartChildrenCursor> _partChildrenCursors =
         new Dictionary<int, PartChildrenCursor>();
     static Interop.EAPLib.ICxDalDatabase _designTreeDatabase;
@@ -79,6 +84,7 @@ class CaxaHelper
         public System.Collections.IEnumerator Enumerator;
         public object Pending;
         public List<Dictionary<string, object>> Rows;
+        public List<string> Warnings;
         public int NextOffset;
         public int TotalCount;
         public string ParentIdentity;
@@ -150,34 +156,71 @@ class CaxaHelper
         _designTreeDatabaseConfig = null;
     }
 
-    static bool ParseReferenceFlag(object raw)
+    static double UnixNowSeconds()
     {
+        return (DateTime.UtcNow - new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc)).TotalSeconds;
+    }
+
+    static bool TryParseReferenceFlag(object raw, out bool value)
+    {
+        value = false;
         if (raw == null || raw == DBNull.Value) return false;
-        if (raw is bool) return (bool)raw;
-        if (raw is sbyte || raw is byte || raw is short || raw is ushort ||
-            raw is int || raw is uint || raw is long || raw is ulong ||
-            raw is float || raw is double || raw is decimal)
+        if (raw is bool)
         {
-            try { return Convert.ToDouble(raw) != 0.0; }
-            catch { return false; }
+            value = (bool)raw;
+            return true;
         }
-        string text = Convert.ToString(raw);
-        if (string.IsNullOrEmpty(text)) return false;
+        if (raw is sbyte || raw is byte || raw is short || raw is ushort ||
+            raw is int || raw is uint || raw is long)
+        {
+            long num = Convert.ToInt64(raw);
+            if (num == 0L) { value = false; return true; }
+            if (num == 1L) { value = true; return true; }
+            return false;
+        }
+        if (raw is ulong)
+        {
+            ulong num = (ulong)raw;
+            if (num == 0UL) { value = false; return true; }
+            if (num == 1UL) { value = true; return true; }
+            return false;
+        }
+        if (raw is decimal)
+        {
+            decimal num = (decimal)raw;
+            if (num == 0m) { value = false; return true; }
+            if (num == 1m) { value = true; return true; }
+            return false;
+        }
+        if (raw is float || raw is double)
+        {
+            double num = Convert.ToDouble(raw);
+            if (double.IsNaN(num) || double.IsInfinity(num)) return false;
+            if (num == 0.0) { value = false; return true; }
+            if (num == 1.0) { value = true; return true; }
+            return false;
+        }
+        string text = raw as string;
+        if (text == null) return false;
         text = text.Trim();
+        if (text.Length == 0) return false;
         if (text == "1" || text == "是" ||
             string.Equals(text, "true", StringComparison.OrdinalIgnoreCase) ||
             string.Equals(text, "yes", StringComparison.OrdinalIgnoreCase) ||
             string.Equals(text, "y", StringComparison.OrdinalIgnoreCase))
+        {
+            value = true;
             return true;
+        }
         if (text == "0" || text == "否" ||
             string.Equals(text, "false", StringComparison.OrdinalIgnoreCase) ||
             string.Equals(text, "no", StringComparison.OrdinalIgnoreCase) ||
             string.Equals(text, "n", StringComparison.OrdinalIgnoreCase))
-            return false;
-        int num;
-        if (int.TryParse(text, out num)) return num != 0;
-        bool parsed;
-        return bool.TryParse(text, out parsed) && parsed;
+        {
+            value = false;
+            return true;
+        }
+        return false;
     }
 
     static string SanitizeSqlKeyword(string raw)
@@ -795,10 +838,15 @@ class CaxaHelper
             failed["logged_in"] = false;
             return failed;
         }
+        _helperSessionGeneration++;
         _productFolderPathIndex = null;
         _productFolderPathErrors = null;
+        _productFolderPathBuiltAt = 0;
+        _productFolderPathSessionGeneration = 0;
         _productFolderIndexRows = null;
         _productFolderIndexErrors = null;
+        _productFolderIndexBuiltAt = 0;
+        _productFolderIndexSessionGeneration = 0;
         try
         {
             var engine = CAXA.A5.EAP.CommonLibrary.EAPLibEngine.Instance;
@@ -813,7 +861,8 @@ class CaxaHelper
             { "user", user },
             { "logged_in", true },
             { "server_ip", ip },
-            { "server_port", port }
+            { "server_port", port },
+            { "session_generation", _helperSessionGeneration }
         });
         loggedIn["plm_com"] = new Dictionary<string, object>
         {
@@ -827,8 +876,12 @@ class CaxaHelper
         if (_svc != null && _svc.HasLogin) _svc.Logout();
         _productFolderPathIndex = null;
         _productFolderPathErrors = null;
+        _productFolderPathBuiltAt = 0;
+        _productFolderPathSessionGeneration = 0;
         _productFolderIndexRows = null;
         _productFolderIndexErrors = null;
+        _productFolderIndexBuiltAt = 0;
+        _productFolderIndexSessionGeneration = 0;
         ClearPartChildrenCursors();
         CloseDesignTreeDatabase();
         return Ok();
@@ -1006,6 +1059,7 @@ class CaxaHelper
         if (a.ContainsKey("product_id"))
             ids.Add(Convert.ToInt32(a["product_id"]));
         var items = new List<object>();
+        var warnings = new List<string>();
         foreach (int productId in ids.Distinct())
         {
             IEAPProductEntity product = _svc.GetProduct(productId);
@@ -1026,6 +1080,11 @@ class CaxaHelper
                 { "root_parts", new List<object>() }
             };
             AddProductRootParts(product, row, errors);
+            if (row.ContainsKey("root_parts_warnings"))
+            {
+                var rw = row["root_parts_warnings"] as List<string>;
+                if (rw != null) warnings.AddRange(rw);
+            }
             items.Add(new Dictionary<string, object>
             {
                 { "product_id", productId },
@@ -1033,23 +1092,37 @@ class CaxaHelper
                 { "root_parts_error", errors.Count > 0 ? errors[0] : null }
             });
         }
-        return Ok(new Dictionary<string, object> { { "items", items } });
+        return Ok(new Dictionary<string, object>
+        {
+            { "items", items },
+            { "warnings", warnings }
+        });
     }
 
     static Dictionary<string, object> CmdProductFolderPaths(Dictionary<string, object> a)
     {
         if (_svc == null || !_svc.HasLogin) return Err("not logged in");
         int productId = Convert.ToInt32(a["product_id"]);
-        EnsureProductFolderPaths();
+        bool forceRefresh = a.ContainsKey("force_refresh") && a["force_refresh"] != null &&
+            Convert.ToBoolean(a["force_refresh"]);
+        var timer = Stopwatch.StartNew();
+        List<object> errors;
+        double builtAt;
+        var index = EnsureProductFolderPaths(forceRefresh, out errors, out builtAt);
+        timer.Stop();
         List<string> paths;
-        if (!_productFolderPathIndex.TryGetValue(productId, out paths))
+        if (!index.TryGetValue(productId, out paths))
             paths = new List<string>();
         return Ok(new Dictionary<string, object>
         {
             { "product_id", productId },
             { "paths", paths.Cast<object>().ToList() },
-            { "complete", _productFolderPathErrors.Count == 0 },
-            { "errors", _productFolderPathErrors }
+            { "complete", errors.Count == 0 },
+            { "errors", errors },
+            { "built_at", builtAt },
+            { "elapsed_ms", timer.ElapsedMilliseconds },
+            { "session_generation", _helperSessionGeneration },
+            { "protocol_version", 2 }
         });
     }
 
@@ -1065,18 +1138,75 @@ class CaxaHelper
         });
     }
 
+    static Dictionary<string, object> CmdProductFolderIndex(Dictionary<string, object> a)
+    {
+        if (_svc == null || !_svc.HasLogin) return Err("not logged in");
+        bool forceRefresh = a != null && a.ContainsKey("force_refresh") &&
+            a["force_refresh"] != null && Convert.ToBoolean(a["force_refresh"]);
+        var timer = Stopwatch.StartNew();
+        List<object> errors;
+        double builtAt;
+        var rows = EnsureSeriesFolderIndex(forceRefresh, out errors, out builtAt);
+        timer.Stop();
+        return Ok(new Dictionary<string, object>
+        {
+            { "items", rows },
+            { "complete", errors.Count == 0 },
+            { "errors", errors },
+            { "built_at", builtAt },
+            { "elapsed_ms", timer.ElapsedMilliseconds },
+            { "session_generation", _helperSessionGeneration },
+            { "protocol_version", 2 }
+        });
+    }
+
     static void EnsureProductFolderPaths()
     {
-        if (_productFolderPathIndex != null) return;
-        _productFolderPathIndex = new Dictionary<int, List<string>>();
-        _productFolderPathErrors = new List<object>();
-        foreach (var root in _svc.GetAllRootProductFolders() ??
-                 new IEAPProductFolderEntity[0])
+        List<object> errors;
+        double builtAt;
+        EnsureProductFolderPaths(false, out errors, out builtAt);
+    }
+
+    static Dictionary<int, List<string>> EnsureProductFolderPaths(
+        bool forceRefresh,
+        out List<object> errors,
+        out double builtAt)
+    {
+        if (!forceRefresh &&
+            _productFolderPathIndex != null &&
+            _productFolderPathSessionGeneration == _helperSessionGeneration &&
+            _productFolderPathErrors != null &&
+            _productFolderPathErrors.Count == 0)
         {
-            IndexProductFolderPaths(
-                root, "", _productFolderPathIndex,
-                _productFolderPathErrors);
+            errors = _productFolderPathErrors;
+            builtAt = _productFolderPathBuiltAt;
+            return _productFolderPathIndex;
         }
+        var index = new Dictionary<int, List<string>>();
+        errors = new List<object>();
+        try
+        {
+            foreach (var root in _svc.GetAllRootProductFolders() ??
+                     new IEAPProductFolderEntity[0])
+            {
+                IndexProductFolderPaths(root, "", index, errors);
+            }
+        }
+        catch (Exception ex)
+        {
+            errors.Add(new Dictionary<string, object>
+            {
+                { "folder_path", "" },
+                { "area", "roots" },
+                { "detail", ex.Message }
+            });
+        }
+        builtAt = UnixNowSeconds();
+        _productFolderPathErrors = errors;
+        _productFolderPathBuiltAt = builtAt;
+        _productFolderPathSessionGeneration = _helperSessionGeneration;
+        _productFolderPathIndex = errors.Count == 0 ? index : null;
+        return index;
     }
 
     static void IndexProductFolderPaths(
@@ -1137,7 +1267,9 @@ class CaxaHelper
 
     static void EnsureSeriesFolderIndex()
     {
-        if (_productFolderIndexRows != null) return;
+        if (_productFolderIndexRows != null &&
+            (_productFolderIndexErrors == null || _productFolderIndexErrors.Count == 0))
+            return;
         _productFolderIndexRows = new List<object>();
         _productFolderIndexErrors = new List<object>();
         foreach (var root in _svc.GetAllRootProductFolders() ??
@@ -1147,6 +1279,49 @@ class CaxaHelper
                 root, "", new List<string>(), _productFolderIndexRows,
                 _productFolderIndexErrors);
         }
+    }
+
+    static List<object> EnsureSeriesFolderIndex(
+        bool forceRefresh,
+        out List<object> errors,
+        out double builtAt)
+    {
+        if (!forceRefresh &&
+            _productFolderIndexRows != null &&
+            _productFolderIndexSessionGeneration == _helperSessionGeneration &&
+            _productFolderIndexErrors != null &&
+            _productFolderIndexErrors.Count == 0)
+        {
+            errors = _productFolderIndexErrors;
+            builtAt = _productFolderIndexBuiltAt;
+            return _productFolderIndexRows;
+        }
+        var rows = new List<object>();
+        errors = new List<object>();
+        try
+        {
+            foreach (var root in _svc.GetAllRootProductFolders() ??
+                     new IEAPProductFolderEntity[0])
+            {
+                IndexSeriesFolder(
+                    root, "", new List<string>(), rows, errors);
+            }
+        }
+        catch (Exception ex)
+        {
+            errors.Add(new Dictionary<string, object>
+            {
+                { "folder_path", "" },
+                { "area", "roots" },
+                { "detail", ex.Message }
+            });
+        }
+        builtAt = UnixNowSeconds();
+        _productFolderIndexErrors = errors;
+        _productFolderIndexBuiltAt = builtAt;
+        _productFolderIndexSessionGeneration = _helperSessionGeneration;
+        _productFolderIndexRows = errors.Count == 0 ? rows : null;
+        return rows;
     }
 
     static void IndexSeriesFolder(
@@ -1195,7 +1370,18 @@ class CaxaHelper
         List<object> errors)
     {
         var rootParts = new List<object>();
+        var warnings = new List<string>();
         string folderPath = Convert.ToString(row["folder_path"]);
+        System.Reflection.PropertyInfo objIdProp = typeof(IEAPPrd2PartEntity).GetProperty("ObjectID");
+        System.Reflection.PropertyInfo clsIdProp = typeof(IEAPPrd2PartEntity).GetProperty("ClassID");
+        if (objIdProp == null || clsIdProp == null)
+        {
+            foreach (var iface in typeof(IEAPPrd2PartEntity).GetInterfaces())
+            {
+                if (objIdProp == null) objIdProp = iface.GetProperty("ObjectID");
+                if (clsIdProp == null) clsIdProp = iface.GetProperty("ClassID");
+            }
+        }
         try
         {
             foreach (var link in product.RelatedRootParts(
@@ -1203,12 +1389,39 @@ class CaxaHelper
                      new IEAPPrd2PartEntity[0])
             {
                 if (link == null || link.RefPart == null) continue;
+                int linkId = 0;
+                int linkClassId = 1036;
+                if (objIdProp != null)
+                {
+                    try { linkId = Convert.ToInt32(objIdProp.GetValue(link, null)); }
+                    catch { }
+                }
+                if (clsIdProp != null)
+                {
+                    try
+                    {
+                        int parsedCls = Convert.ToInt32(clsIdProp.GetValue(link, null));
+                        if (parsedCls > 0) linkClassId = parsedCls;
+                    }
+                    catch { }
+                }
+                object referenceVal = null;
+                try
+                {
+                    referenceVal = link.Reference;
+                }
+                catch (Exception ex)
+                {
+                    warnings.Add("产品根零件关系(link_id=" + linkId + ") reference 读取失败: " + ex.Message);
+                }
                 rootParts.Add(new Dictionary<string, object>
                 {
                     { "object_id", link.RefPart.ObjectID },
                     { "identity", link.RefPart.IdentityNo },
                     { "name", link.RefPart.Name },
-                    { "reference", link.Reference }
+                    { "reference", referenceVal },
+                    { "link_id", linkId },
+                    { "link_class_id", linkClassId }
                 });
             }
         }
@@ -1223,6 +1436,8 @@ class CaxaHelper
             });
         }
         row["root_parts"] = rootParts;
+        if (warnings.Count > 0)
+            row["root_parts_warnings"] = warnings;
     }
 
     static void CollectProductsWithPath(
@@ -2118,6 +2333,106 @@ class CaxaHelper
         return Ok(new Dictionary<string, object> { { "found", found }, { "products_scanned", productsScanned } });
     }
 
+    static Dictionary<string, object> CmdPartBasicById(Dictionary<string, object> a)
+    {
+        if (_svc == null || !_svc.HasLogin) return Err("not logged in");
+        if (a == null || !a.ContainsKey("part_id") || a["part_id"] == null)
+            return Err("part_id is required");
+        int partId;
+        try { partId = Convert.ToInt32(a["part_id"]); }
+        catch (Exception ex) { return Err("invalid part_id: " + ex.Message); }
+        if (partId <= 0) return Err("part_id must be positive");
+
+        var timer = Stopwatch.StartNew();
+        var warnings = new List<string>();
+        var errors = new List<string>();
+        IEAPPartEntity part = _svc.GetPart(partId);
+        if (part == null)
+        {
+            timer.Stop();
+            return Err("part not found: " + partId);
+        }
+
+        string refreshErr = null;
+        try
+        {
+            part.Refresh();
+        }
+        catch (Exception exRefresh)
+        {
+            refreshErr = exRefresh.Message;
+            try
+            {
+                part.Retrieve();
+                warnings.Add("part.Refresh() 失败，已回退 Retrieve(): " + refreshErr);
+            }
+            catch (Exception exRetrieve)
+            {
+                timer.Stop();
+                return Err("part refresh/retrieve failed: " + exRetrieve.Message);
+            }
+        }
+
+        int objectId = partId;
+        int classId = 1019;
+        string identity = "";
+        string name = "";
+        try { objectId = part.ObjectID; }
+        catch (Exception ex) { warnings.Add("读取 ObjectID 失败: " + ex.Message); }
+        try
+        {
+            int rawClassId = part.ClassID;
+            if (rawClassId > 0) classId = rawClassId;
+        }
+        catch (Exception ex) { warnings.Add("读取 ClassID 失败: " + ex.Message); }
+        try { identity = part.IdentityNo ?? ""; }
+        catch (Exception ex) { warnings.Add("读取 IdentityNo 失败: " + ex.Message); }
+        try { name = part.Name ?? ""; }
+        catch (Exception ex) { warnings.Add("读取 Name 失败: " + ex.Message); }
+
+        var partDict = new Dictionary<string, object>
+        {
+            { "object_id", objectId },
+            { "class_id", classId },
+            { "identity", identity },
+            { "name", name }
+        };
+        foreach (string propName in new[]
+        {
+            "MaterialNo", "description", "creator", "creationdate",
+            "lastmodifier", "lastmodifydate"
+        })
+        {
+            try
+            {
+                partDict[propName] = part.GetValueAsString(propName) ?? "";
+            }
+            catch (Exception ex)
+            {
+                partDict[propName] = "";
+                warnings.Add("读取字段 " + propName + " 失败: " + ex.Message);
+            }
+        }
+        timer.Stop();
+        return Ok(new Dictionary<string, object>
+        {
+            { "part_id", objectId },
+            { "part", partDict },
+            { "object_id", objectId },
+            { "class_id", classId },
+            { "identity", identity },
+            { "name", name },
+            { "source", "caxa_eap" },
+            { "complete", errors.Count == 0 },
+            { "warnings", warnings },
+            { "errors", errors },
+            { "elapsed_ms", timer.ElapsedMilliseconds },
+            { "observed_at", UnixNowSeconds() },
+            { "protocol_version", 2 },
+            { "session_generation", _helperSessionGeneration }
+        });
+    }
+
     static Dictionary<string, object> CmdPartInfo(Dictionary<string, object> a)
     {
         if (_svc == null || !_svc.HasLogin) return Err("not logged in");
@@ -2369,9 +2684,10 @@ class CaxaHelper
                 ? result.GetAllObjectBases() as System.Collections.IEnumerable
                 : null;
             var rows = new List<object>();
+            var warnings = new List<string>();
             foreach (object raw in values ?? new object[0])
             {
-                var row = BuildPartChildRow(partId, raw);
+                var row = BuildPartChildRow(partId, raw, warnings);
                 if (row != null) rows.Add(row);
             }
             return Ok(new Dictionary<string, object>
@@ -2379,7 +2695,11 @@ class CaxaHelper
                 { "part_id", partId },
                 { "identity", parent.IdentityNo ?? "" },
                 { "children", rows },
-                { "count", rows.Count }
+                { "count", rows.Count },
+                { "warnings", warnings },
+                { "complete", true },
+                { "protocol_version", 2 },
+                { "session_generation", _helperSessionGeneration }
             });
         }
         catch (Exception ex)
@@ -2477,6 +2797,7 @@ class CaxaHelper
                 database.execute_sql();
             }
             var rows = new List<Dictionary<string, object>>();
+            var warnings = new List<string>();
             bool hasMore = false;
             while (!database.is_eof())
             {
@@ -2485,30 +2806,53 @@ class CaxaHelper
                     hasMore = true;
                     break;
                 }
-                bool reference = false;
-                try { reference = ParseReferenceFlag(database.get_field("reference")); }
-                catch { }
+                int childId = Convert.ToInt32(database.get_field("CHILD_ID"));
+                int linkId = Convert.ToInt32(database.get_field("LINK_ID"));
+                object referenceVal = null;
+                try
+                {
+                    object rawRef = database.get_field("reference");
+                    bool parsedRef;
+                    if (TryParseReferenceFlag(rawRef, out parsedRef))
+                    {
+                        referenceVal = parsedRef;
+                    }
+                    else
+                    {
+                        warnings.Add(
+                            "子项关系(link_id=" + linkId + ", child_id=" + childId +
+                            ") reference 字段无法解析: " +
+                            (rawRef == null || rawRef == DBNull.Value ? "null" : Convert.ToString(rawRef)));
+                    }
+                }
+                catch (Exception ex)
+                {
+                    warnings.Add("读取子项关系(link_id=" + linkId + ") reference 失败: " + ex.Message);
+                }
                 bool hasChildren = false;
-                try { hasChildren = ParseReferenceFlag(database.get_field("HAS_CHILDREN")); }
+                try
+                {
+                    bool parsedHasChildren;
+                    if (TryParseReferenceFlag(database.get_field("HAS_CHILDREN"), out parsedHasChildren))
+                        hasChildren = parsedHasChildren;
+                }
                 catch { hasChildren = true; }
                 int serialNo = -1;
                 try { serialNo = Convert.ToInt32(database.get_field("SERIAL_NO")); }
                 catch { }
                 rows.Add(new Dictionary<string, object>
                 {
-                    { "child_id",
-                        Convert.ToInt32(database.get_field("CHILD_ID")) },
+                    { "child_id", childId },
                     { "child_identity",
                         Convert.ToString(
                             database.get_field("CHILD_IDENTITY")) ?? "" },
                     { "child_name",
                         Convert.ToString(database.get_field("CHILD_NAME")) ?? "" },
-                    { "reference", reference },
+                    { "reference", referenceVal },
                     { "quantity",
                         Convert.ToString(
                             database.get_field("AssemblyQuantity")) ?? "" },
-                    { "link_id",
-                        Convert.ToInt32(database.get_field("LINK_ID")) },
+                    { "link_id", linkId },
                     { "link_class_id", 1037 },
                     { "serial_no", serialNo },
                     { "has_children", hasChildren }
@@ -2522,7 +2866,13 @@ class CaxaHelper
                 { "children", rows.Cast<object>().ToList() },
                 { "count", rows.Count },
                 { "source", "caxa_dal_readonly" },
-                { "elapsed_ms", timer.ElapsedMilliseconds }
+                { "complete", true },
+                { "warnings", warnings },
+                { "errors", new List<object>() },
+                { "elapsed_ms", timer.ElapsedMilliseconds },
+                { "observed_at", UnixNowSeconds() },
+                { "protocol_version", 2 },
+                { "session_generation", _helperSessionGeneration }
             };
             if (limit > 0)
             {
@@ -2554,7 +2904,7 @@ class CaxaHelper
         var session = engine != null ? engine.CurSession : null;
         if (session == null) return Err("session unavailable");
         string sql =
-            "SELECT a.OBJ_ID AS LINK_ID,ISNULL(a.SerialNO,-1) AS SERIAL_NO," +
+            "SELECT a.OBJ_ID AS LINK_ID,a.CLASS_ID AS LINK_CLASS_ID,ISNULL(a.SerialNO,-1) AS SERIAL_NO," +
             "a.reference," +
             "b.OBJ_ID AS PARENT_ID,b.IdentityNo AS PARENT_IDENTITY," +
             "b.name AS PARENT_NAME " +
@@ -2582,27 +2932,58 @@ class CaxaHelper
                 database.execute_sql();
             }
             var rows = new List<Dictionary<string, object>>();
+            var warnings = new List<string>();
             while (!database.is_eof())
             {
-                bool reference = false;
-                try { reference = ParseReferenceFlag(database.get_field("reference")); }
-                catch { }
+                int parentId = Convert.ToInt32(database.get_field("PARENT_ID"));
+                int linkId = Convert.ToInt32(database.get_field("LINK_ID"));
+                int linkClassId = 1037;
+                try
+                {
+                    object rawClassId = database.get_field("LINK_CLASS_ID");
+                    if (rawClassId != null && rawClassId != DBNull.Value)
+                    {
+                        int parsedClassId = Convert.ToInt32(rawClassId);
+                        if (parsedClassId > 0) linkClassId = parsedClassId;
+                    }
+                }
+                catch { linkClassId = 1037; }
+                object referenceVal = null;
+                try
+                {
+                    object rawRef = database.get_field("reference");
+                    bool parsedRef;
+                    if (TryParseReferenceFlag(rawRef, out parsedRef))
+                    {
+                        referenceVal = parsedRef;
+                    }
+                    else
+                    {
+                        warnings.Add(
+                            "父级关系(link_id=" + linkId + ", parent_id=" + parentId +
+                            ") reference 字段无法解析: " +
+                            (rawRef == null || rawRef == DBNull.Value ? "null" : Convert.ToString(rawRef)));
+                    }
+                }
+                catch (Exception ex)
+                {
+                    warnings.Add("读取父级关系(link_id=" + linkId + ") reference 失败: " + ex.Message);
+                }
                 int serialNo = -1;
                 try { serialNo = Convert.ToInt32(database.get_field("SERIAL_NO")); }
                 catch { }
                 rows.Add(new Dictionary<string, object>
                 {
-                    { "parent_id",
-                        Convert.ToInt32(database.get_field("PARENT_ID")) },
+                    { "parent_id", parentId },
                     { "parent_identity",
                         Convert.ToString(
                             database.get_field("PARENT_IDENTITY")) ?? "" },
                     { "parent_name",
                         Convert.ToString(
                             database.get_field("PARENT_NAME")) ?? "" },
-                    { "reference", reference },
-                    { "link_id",
-                        Convert.ToInt32(database.get_field("LINK_ID")) },
+                    { "reference", referenceVal },
+                    { "link_id", linkId },
+                    { "link_class_id", linkClassId },
                     { "serial_no", serialNo }
                 });
                 database.move_next();
@@ -2614,7 +2995,13 @@ class CaxaHelper
                 { "parents", rows.Cast<object>().ToList() },
                 { "count", rows.Count },
                 { "source", "caxa_dal_readonly" },
-                { "elapsed_ms", timer.ElapsedMilliseconds }
+                { "complete", true },
+                { "warnings", warnings },
+                { "errors", new List<object>() },
+                { "elapsed_ms", timer.ElapsedMilliseconds },
+                { "observed_at", UnixNowSeconds() },
+                { "protocol_version", 2 },
+                { "session_generation", _helperSessionGeneration }
             });
         }
         catch (Exception ex)
@@ -2635,7 +3022,8 @@ class CaxaHelper
         var session = engine != null ? engine.CurSession : null;
         if (session == null) return Err("session unavailable");
         string sql =
-            "SELECT b.OBJ_ID AS object_id,b.IdentityNo AS [identity]," +
+            "SELECT c.OBJ_ID AS link_id,c.CLASS_ID AS link_class_id,c.reference AS reference," +
+            "b.OBJ_ID AS object_id,b.IdentityNo AS [identity]," +
             "b.name AS [name] " +
             "FROM T_ProductPartLink c WITH (NOLOCK) " +
             "INNER JOIN T_Part b WITH (NOLOCK) " +
@@ -2661,8 +3049,48 @@ class CaxaHelper
                 database.execute_sql();
             }
             var rows = new List<Dictionary<string, object>>();
+            var warnings = new List<string>();
             while (!database.is_eof())
             {
+                int linkId = 0;
+                int linkClassId = 1036;
+                try
+                {
+                    object rawLinkId = database.get_field("link_id");
+                    if (rawLinkId != null && rawLinkId != DBNull.Value)
+                        linkId = Convert.ToInt32(rawLinkId);
+                }
+                catch (Exception ex) { warnings.Add("读取根零件 link_id 失败: " + ex.Message); }
+                try
+                {
+                    object rawLinkClassId = database.get_field("link_class_id");
+                    if (rawLinkClassId != null && rawLinkClassId != DBNull.Value)
+                    {
+                        int parsedClassId = Convert.ToInt32(rawLinkClassId);
+                        if (parsedClassId > 0) linkClassId = parsedClassId;
+                    }
+                }
+                catch { linkClassId = 1036; }
+                object referenceVal = null;
+                try
+                {
+                    object rawRef = database.get_field("reference");
+                    bool parsedRef;
+                    if (TryParseReferenceFlag(rawRef, out parsedRef))
+                    {
+                        referenceVal = parsedRef;
+                    }
+                    else
+                    {
+                        warnings.Add(
+                            "根零件关系(link_id=" + linkId + ") reference 字段无法解析: " +
+                            (rawRef == null || rawRef == DBNull.Value ? "null" : Convert.ToString(rawRef)));
+                    }
+                }
+                catch (Exception ex)
+                {
+                    warnings.Add("读取根零件关系(link_id=" + linkId + ") reference 失败: " + ex.Message);
+                }
                 rows.Add(new Dictionary<string, object>
                 {
                     { "object_id",
@@ -2670,7 +3098,10 @@ class CaxaHelper
                     { "identity",
                         Convert.ToString(database.get_field("identity")) ?? "" },
                     { "name",
-                        Convert.ToString(database.get_field("name")) ?? "" }
+                        Convert.ToString(database.get_field("name")) ?? "" },
+                    { "link_id", linkId },
+                    { "link_class_id", linkClassId },
+                    { "reference", referenceVal }
                 });
                 database.move_next();
             }
@@ -2681,7 +3112,13 @@ class CaxaHelper
                 { "items", rows.Cast<object>().ToList() },
                 { "count", rows.Count },
                 { "source", "caxa_dal_readonly" },
-                { "elapsed_ms", timer.ElapsedMilliseconds }
+                { "complete", true },
+                { "warnings", warnings },
+                { "errors", new List<object>() },
+                { "elapsed_ms", timer.ElapsedMilliseconds },
+                { "observed_at", UnixNowSeconds() },
+                { "protocol_version", 2 },
+                { "session_generation", _helperSessionGeneration }
             });
         }
         catch (Exception ex)
@@ -2692,7 +3129,7 @@ class CaxaHelper
         }
     }
 
-    static Dictionary<string, object> BuildPartChildRow(int partId, object raw)
+    static Dictionary<string, object> BuildPartChildRow(int partId, object raw, List<string> warnings = null)
     {
         var link = raw as
             CAXA.A5.EAP.CommonLibrary.Session.ObjectStore.ICaxLinkObject;
@@ -2708,16 +3145,28 @@ class CaxaHelper
             return null;
         }
         var child = link.RoleBObject;
-        bool reference = false;
+        object referenceVal = null;
         string quantityText = "";
         try
         {
             string referenceText = link.GetValueAsString("reference");
             if (string.IsNullOrEmpty(referenceText))
                 referenceText = link.GetValueAsString("Reference");
-            reference = ParseReferenceFlag(referenceText);
+            bool parsedRef;
+            if (TryParseReferenceFlag(referenceText, out parsedRef))
+            {
+                referenceVal = parsedRef;
+            }
+            else if (warnings != null)
+            {
+                warnings.Add("子项关系(link_id=" + link.ObjectId + ") reference 字段无法解析: " + (referenceText ?? "null"));
+            }
         }
-        catch { }
+        catch (Exception ex)
+        {
+            if (warnings != null)
+                warnings.Add("读取子项关系(link_id=" + link.ObjectId + ") reference 失败: " + ex.Message);
+        }
         try { quantityText = link.GetValueAsString("AssemblyQuantity"); }
         catch { }
         return new Dictionary<string, object>
@@ -2725,7 +3174,7 @@ class CaxaHelper
             { "child_id", child.ObjectId },
             { "child_identity", child.GetValueAsString("IdentityNo") ?? "" },
             { "child_name", child.GetValueAsString("name") ?? "" },
-            { "reference", reference },
+            { "reference", referenceVal },
             { "quantity", quantityText },
             { "link_id", link.ObjectId },
             { "link_class_id", 1037 }
@@ -2798,12 +3247,13 @@ class CaxaHelper
                 if (values == null)
                     return Err("part children result unavailable");
                 var filteredRows = new List<Dictionary<string, object>>();
+                var cursorWarnings = new List<string>();
                 var enumerator = values.GetEnumerator();
                 try
                 {
                     while (enumerator.MoveNext())
                     {
-                        var row = BuildPartChildRow(partId, enumerator.Current);
+                        var row = BuildPartChildRow(partId, enumerator.Current, cursorWarnings);
                         if (row != null) filteredRows.Add(row);
                     }
                 }
@@ -2822,6 +3272,7 @@ class CaxaHelper
                 cursor = new PartChildrenCursor
                 {
                     Rows = filteredRows,
+                    Warnings = cursorWarnings,
                     NextOffset = 0,
                     TotalCount = filteredRows.Count,
                     ParentIdentity = parentIdentity,
@@ -2844,6 +3295,7 @@ class CaxaHelper
             cursor.NextOffset = finalOffset;
             int totalCount = cursor.TotalCount;
             bool hasMore = finalOffset < totalCount;
+            var pageWarnings = cursor.Warnings != null ? new List<string>(cursor.Warnings) : new List<string>();
             if (!hasMore)
                 RemovePartChildrenCursor(partId);
             totalTimer.Stop();
@@ -2858,7 +3310,11 @@ class CaxaHelper
                 { "total_count", totalCount },
                 { "cursor_reused", reused },
                 { "query_ms", queryMilliseconds },
-                { "elapsed_ms", totalTimer.ElapsedMilliseconds }
+                { "elapsed_ms", totalTimer.ElapsedMilliseconds },
+                { "warnings", pageWarnings },
+                { "complete", true },
+                { "protocol_version", 2 },
+                { "session_generation", _helperSessionGeneration }
             });
         }
         catch (Exception ex)
@@ -3008,8 +3464,10 @@ class CaxaHelper
         var session = engine != null ? engine.CurSession : null;
         if (session == null) return Err("session unavailable");
 
+        var timer = Stopwatch.StartNew();
         try
         {
+            int fetchLimit = limit + 1;
             var items = new List<object>();
             var seenIds = new HashSet<int>();
             Action<string> runQuery = (querySql) =>
@@ -3027,7 +3485,7 @@ class CaxaHelper
                     database.initialize_sql(querySql);
                     database.execute_sql();
                 }
-                while (!database.is_eof() && items.Count < limit)
+                while (!database.is_eof() && items.Count < fetchLimit)
                 {
                     int oid = Convert.ToInt32(database.get_field("object_id"));
                     if (oid > 0 && seenIds.Add(oid))
@@ -3050,29 +3508,28 @@ class CaxaHelper
             {
                 string likeLiteral = EscapeLikeLiteral(keyword).Replace("'", "''");
                 string prefixSql =
-                    "SELECT TOP " + limit + " OBJ_ID AS object_id," +
+                    "SELECT TOP (" + fetchLimit + ") OBJ_ID AS object_id," +
                     "IdentityNo AS [identity],[name] AS [name] " +
                     "FROM T_Part WITH (NOLOCK) WHERE Recycle_ID=0 " +
                     "AND IdentityNo LIKE N'" + likeLiteral + "%' ESCAPE '\\' " +
                     "ORDER BY CASE WHEN IdentityNo=N'" + literal + "' THEN 0 ELSE 1 END," +
                     "LEN(IdentityNo),IdentityNo,[name],OBJ_ID";
                 runQuery(prefixSql);
-                if (items.Count < limit)
+                if (items.Count < fetchLimit)
                 {
-                    int remaining = limit - items.Count;
                     string containsSql =
-                        "SELECT TOP " + limit + " OBJ_ID AS object_id," +
+                        "SELECT TOP (" + fetchLimit + ") OBJ_ID AS object_id," +
                         "IdentityNo AS [identity],[name] AS [name] " +
                         "FROM T_Part WITH (NOLOCK) WHERE Recycle_ID=0 " +
                         "AND CHARINDEX(N'" + literal + "',IdentityNo)>0 " +
                         "ORDER BY LEN(IdentityNo),IdentityNo,[name],OBJ_ID";
-                    if (remaining > 0) runQuery(containsSql);
+                    runQuery(containsSql);
                 }
             }
             else
             {
                 string sql =
-                    "SELECT TOP " + limit + " OBJ_ID AS object_id," +
+                    "SELECT TOP (" + fetchLimit + ") OBJ_ID AS object_id," +
                     "IdentityNo AS [identity],[name] AS [name] " +
                     "FROM T_Part WITH (NOLOCK) WHERE Recycle_ID=0 " +
                     "AND (CHARINDEX(N'" + literal + "',IdentityNo)>0 " +
@@ -3089,16 +3546,28 @@ class CaxaHelper
                 runQuery(sql);
             }
 
+            bool hasMore = items.Count > limit;
+            if (hasMore)
+                items = items.GetRange(0, limit);
+            timer.Stop();
             return Ok(new Dictionary<string, object>
             {
                 { "keyword", keyword },
                 { "items", items },
                 { "count", items.Count },
-                { "source", "caxa_dal_readonly" }
+                { "truncated", hasMore },
+                { "has_more", hasMore },
+                { "complete", true },
+                { "elapsed_ms", timer.ElapsedMilliseconds },
+                { "source", "caxa_dal_readonly" },
+                { "observed_at", UnixNowSeconds() },
+                { "protocol_version", 2 },
+                { "session_generation", _helperSessionGeneration }
             });
         }
         catch (Exception ex)
         {
+            timer.Stop();
             CloseDesignTreeDatabase();
             return Err("read-only part search failed: " + ex.Message);
         }
@@ -4771,22 +5240,33 @@ class CaxaHelper
                         part.IdentityNo,
                         StringComparison.OrdinalIgnoreCase) == false)
                     continue;
-                bool reference = false;
+                object referenceVal = null;
                 try
                 {
                     string referenceText = link.GetValueAsString("reference");
                     if (string.IsNullOrEmpty(referenceText))
                         referenceText = link.GetValueAsString("Reference");
-                    if (!string.IsNullOrEmpty(referenceText))
-                        bool.TryParse(referenceText, out reference);
+                    bool parsedRef;
+                    if (TryParseReferenceFlag(referenceText, out parsedRef))
+                    {
+                        referenceVal = parsedRef;
+                    }
+                    else if (warnings != null)
+                    {
+                        warnings.Add("父级关系(link_id=" + link.ObjectId + ") reference 字段无法解析: " + (referenceText ?? "null"));
+                    }
                 }
-                catch { }
+                catch (Exception ex)
+                {
+                    if (warnings != null)
+                        warnings.Add("读取父级关系(link_id=" + link.ObjectId + ") reference 失败: " + ex.Message);
+                }
                 rows.Add(new Dictionary<string, object>
                 {
                     { "parent_id", parent.ObjectId },
                     { "parent_identity", parent.GetValueAsString("IdentityNo") ?? "" },
                     { "parent_name", parent.GetValueAsString("name") ?? "" },
-                    { "reference", reference },
+                    { "reference", referenceVal },
                     { "link_id", link.ObjectId },
                     { "link_class_id", 1037 }
                 });
@@ -4986,12 +5466,30 @@ class CaxaHelper
                     childIdentity = child.IdentityNo ?? "";
                     childName = child.Name ?? "";
                 }
+                object referenceVal = null;
+                try
+                {
+                    bool parsedRef;
+                    if (TryParseReferenceFlag(link.Reference, out parsedRef))
+                    {
+                        referenceVal = parsedRef;
+                    }
+                    else if (warnings != null)
+                    {
+                        warnings.Add("子项关系(link_id=" + link.ObjectID + ") reference 字段无法解析");
+                    }
+                }
+                catch (Exception ex)
+                {
+                    if (warnings != null)
+                        warnings.Add("读取子项关系(link_id=" + link.ObjectID + ") reference 失败: " + ex.Message);
+                }
                 children.Add(new Dictionary<string, object>
                 {
                     { "child_id", childId > 0 ? (object)childId : null },
                     { "child_identity", childIdentity ?? "" },
                     { "child_name", childName ?? "" },
-                    { "reference", link.Reference },
+                    { "reference", referenceVal },
                     { "quantity", link.AssemblyQuantity },
                     { "serial", link.SerialNo }
                 });
@@ -5045,7 +5543,7 @@ class CaxaHelper
             var nextParents = new List<IEAPPartEntity>();
             foreach (var relationParent in QueryParentPartRows(current, warnings))
             {
-                if (Convert.ToBoolean(relationParent["reference"])) continue;
+                if (!(relationParent["reference"] is bool) || (bool)relationParent["reference"]) continue;
                 int parentId = Convert.ToInt32(relationParent["parent_id"]);
                 IEAPPartEntity parent = _svc.GetPart(parentId);
                 if (parent != null) nextParents.Add(parent);
@@ -5240,7 +5738,7 @@ class CaxaHelper
         var seenParents = new HashSet<int>();
         foreach (var relationParent in QueryParentPartRows(part, warnings))
         {
-            if (Convert.ToBoolean(relationParent["reference"])) continue;
+            if (!(relationParent["reference"] is bool) || (bool)relationParent["reference"]) continue;
             int parentId = Convert.ToInt32(relationParent["parent_id"]);
             if (parentId <= 0 || !seenParents.Add(parentId)) continue;
             parents.Add(relationParent);
@@ -5352,7 +5850,9 @@ class CaxaHelper
         var engine = CAXA.A5.EAP.CommonLibrary.EAPLibEngine.Instance;
         var session = engine != null ? engine.CurSession : null;
         if (session == null) return Err("session unavailable");
+        var timer = Stopwatch.StartNew();
         var documents = new List<object>();
+        var warnings = new List<string>();
         var errors = new List<object>();
         try
         {
@@ -5393,22 +5893,35 @@ class CaxaHelper
                     { "file_size_source", fileSize > 0 ? "caxa_temp_metadata" : "" },
                     { "temp_file_path", tempPath }
                 };
+                object docReference = null;
                 try
                 {
                     IEAPPart2DrawingEntity partLink =
                         comp.Link as IEAPPart2DrawingEntity;
-                    row["reference"] =
-                        partLink != null && partLink.Reference;
                     if (partLink != null)
                     {
+                        bool parsedRef;
+                        if (TryParseReferenceFlag(partLink.Reference, out parsedRef))
+                        {
+                            docReference = parsedRef;
+                        }
+                        else
+                        {
+                            warnings.Add("文档(" + drawing.ObjectID + ") reference 字段无法解析");
+                        }
                         row["link_object_id"] = partLink.ObjectID;
                         row["link_class_id"] = partLink.ClassID;
                     }
+                    else
+                    {
+                        warnings.Add("文档(" + drawing.ObjectID + ") 缺少关联 link 对象，无法确认 reference");
+                    }
                 }
-                catch
+                catch (Exception ex)
                 {
-                    row["reference"] = false;
+                    warnings.Add("读取文档(" + drawing.ObjectID + ") reference 失败: " + ex.Message);
                 }
+                row["reference"] = docReference;
                 documents.Add(row);
             }
         }
@@ -5416,12 +5929,20 @@ class CaxaHelper
         {
             errors.Add(ex.Message);
         }
+        timer.Stop();
         return Ok(new Dictionary<string, object>
         {
             { "part_id", partId },
             { "count", documents.Count },
             { "documents", documents },
-            { "errors", errors }
+            { "warnings", warnings },
+            { "errors", errors },
+            { "complete", errors.Count == 0 },
+            { "elapsed_ms", timer.ElapsedMilliseconds },
+            { "source", "caxa_eap" },
+            { "observed_at", UnixNowSeconds() },
+            { "protocol_version", 2 },
+            { "session_generation", _helperSessionGeneration }
         });
     }
 
@@ -6787,7 +7308,7 @@ class CaxaHelper
                                 case "find_products_by_part":
                                     resp = CmdFindProductsByPart(req); break;
                                 case "product_folder_index":
-                                    resp = CmdProductFolderIndex(); break;
+                                    resp = CmdProductFolderIndex(req); break;
                                 case "product_folder_paths":
                                     resp = CmdProductFolderPaths(req); break;
                                 case "query_objects": resp = CmdQueryObjects(req); break;
@@ -6808,6 +7329,8 @@ class CaxaHelper
                                 case "class_info": resp = CmdClassInfo(req); break;
                                 case "class_attributes":
                                     resp = CmdClassAttributes(req); break;
+                                case "part_basic_by_id":
+                                    resp = CmdPartBasicById(req); break;
                                 case "part_info": resp = CmdPartInfo(req); break;
                                 case "part_children": resp = CmdPartChildren(req); break;
                                 case "part_children_sql":

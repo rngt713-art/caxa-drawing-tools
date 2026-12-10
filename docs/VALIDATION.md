@@ -921,6 +921,49 @@
 - `AGENTS.md`、根 README、文档索引、实施文档和 HANDOFF 已同步核心约束入口与
   终止条件。本轮仅修改文档，不改变运行代码。
 
+### 2.43 2026-12-10 PartContext 施工约束补充与基线文档校准
+
+- 按用户确认的 5 项施工决策，同步校准 [`CORE_CONSTRAINTS.md`](CORE_CONSTRAINTS.md)、
+  [`IMPLEMENTATION.md`](IMPLEMENTATION.md)、
+  [`BUSINESS_REQUIREMENTS.md`](BUSINESS_REQUIREMENTS.md)、
+  [`CAXA_INTERNALS.md`](CAXA_INTERNALS.md) 与
+  [`BUILD_AND_TEST.md`](BUILD_AND_TEST.md)：
+  1. **Tk 兼容与分支隔离**：`app/query_view.py` 依赖的公共查询方法保留同名且
+     相同业务语义，内部实现允许重写并委托到新公共架构；重构不触及 `main` 分支；
+  2. **离线夹具同步重写**：`FixtureBridge` 专为无 CAXA 机器开发验证准备，随新
+     `PartReadPort` / helper 协议一并重写，并补充 `U21` 验收项；
+  3. **写链路强一致读边界**：`CaxaUploader`、`upload_core.py` 与
+     `recovery_verifier.py` 的写前查重、写后 `refresh=True` 回读及借用端点核验
+     保持权威 EAP 读取，严禁经过设计树缓存或 `WITH (NOLOCK)` 只读 SQL；
+  4. **瞬态重建与 `session_generation` 联动**：记录 `dc4d8af` 现场观察（原 helper
+     会话一旦出现 `行为传播执行被终止` 会持续失败，关闭重启 helper 进程即恢复），
+     要求重构后 `CaxaBridge` 重启 helper 时同步递增 `session_generation`（新增
+     `U22` 验收项），`part_basic_by_id` 纳入 `READ_COMMANDS`；
+  5. **校准基线冲突与笔误**：修正 `IMPLEMENTATION.md` §15.12 末尾与 §15.8 冲突的
+     SQLite schema 禁止表述（明确仅禁止重写 `journal.py` 日志表），并将只读
+     SQL 范围、重复版次已定性结论及查询页受控写入口从过时文档文案中对齐，保持
+     主分支逻辑不受影响。
+- 本轮仅更新文档，不修改实现代码、不构建预览 EXE、未触及 `main` 分支。
+
+### 2.44 2026-12-10 PartContext + DesignPath + DesignTreeStore 统一查询架构重构与离线全量验证
+
+- 按 [`IMPLEMENTATION.md`](IMPLEMENTATION.md) §15 与 [`CORE_CONSTRAINTS.md`](CORE_CONSTRAINTS.md) 完成统一查询/设计树架构重构（分支 `feat/qt6-frontend`，未触及 `main` `0a26bd2`，暂未构建新预览 EXE）：
+  - **新增公共架构与契约模块**：[`app/part_context.py`](../app/part_context.py)（三态 `ReferenceState`、DTO、`CancellationToken`、`PartReadPort`、单飞/爬升定位产品的 `PartContextResolver`）、[`app/design_tree_loader.py`](../app/design_tree_loader.py)、[`app/design_tree_locator.py`](../app/design_tree_locator.py) 与 [`app/qt_ui/design_tree_presenter.py`](../app/qt_ui/design_tree_presenter.py)。
+  - **SQLite 设计树 Schema `v3` 与缓存安全**：[`app/design_tree.py`](../app/design_tree.py) 升级到 Schema `v3`（含 `part_edge_node_id` / `product_root_node_id` 稳定边节点 ID、`node_write_seq`、分层 `children_staging` 换代提交及 `canonical_account_key` 账号规范化）。
+  - **C# Helper 与桥接/服务适配**：[`app/caxa/caxa_helper/caxa_helper.cs`](../app/caxa/caxa_helper/caxa_helper.cs) 重编生成 [`app/caxa/caxa_helper/caxa_helper.exe`](../app/caxa/caxa_helper/caxa_helper.exe) 并更新 `build/caxa_helper.json`（源码 SHA-256：`cc059e4f57bb38a3648ce460681317ce9fb4a6225d65686fe6639ca92cb188a6`；EXE SHA-256：`3b7ece075118dc65481b8d43009b7930991c892da2dee15bb6611e9138b97eb4`）；[`app/caxa/bridge.py`](../app/caxa/bridge.py) 同步维护 `session_generation`；[`app/caxa/fixture_bridge.py`](../app/caxa/fixture_bridge.py)、[`app/query_logic.py`](../app/query_logic.py) 与 [`app/query_service.py`](../app/query_service.py) 实现 `PartReadPort` 并保持 Tk 查询页公共调用签名与语义不变。
+  - **Qt6 UI 与路由解耦**：[`app/qt_ui/query_page.py`](../app/qt_ui/query_page.py)、[`app/qt_ui/upload_design_tree.py`](../app/qt_ui/upload_design_tree.py)、[`app/qt_ui/upload_page.py`](../app/qt_ui/upload_page.py) 与 [`app/qt_main.py`](../app/qt_main.py) 统一收口到公共解析与定位链，选区去抖合并后经信号路由单图升版与写后缓存刷新；`CaxaUploader` / `upload_core.py` / `recovery_verifier.py` 写链路仍保持强制只读 EAP 直读隔离。
+- **全量离线验证（最终代码改动后实测）**：
+  - `python -m compileall -q app`：通过（exit 0）。
+  - `python -m unittest discover -s tests -q`：**`417` 项通过**（`skipped=2`，在可访问 `LOCALAPPDATA` 与 Windows 剪贴板的环境执行；含 `tests/test_helper_part_read_contracts.py`、`tests/test_part_context_refactor.py`、`tests/test_design_tree.py`、`tests/test_theme_and_linkage.py` 9 项、`tests/test_qt_frontend.py` 19 项、`tests/test_qt_linkage_features.py` 16 项、`tests/test_upload_design_tree_regressions.py` 15 项等全套单测）。
+  - 外部验收脚本（通过 `tests/run_external_acceptance.py`）：
+    - `tests/acceptance/independent_acceptance.py`：**`19` 项通过**；
+    - `tests/acceptance/boundary_acceptance.py`：**`9` 项通过**；
+    - `tests/acceptance/ui_acceptance.py`：**`49` 项通过**；
+    - `tests/acceptance/process_only_ui_acceptance.py`：**`2` 项通过**。
+  - Qt6 离屏启动冒烟（`QT_QPA_PLATFORM=offscreen`）：`MainWindow` 成功实例化并加载 `['上传', '图纸查询']` 双页签后正常关闭（`SMOKE_OK`）。
+- **`BUILD_AND_TEST.md` §4.4 `U0–U22` 状态**：
+  - 上述离线与夹具/Qt/C# helper 编译契约覆盖 `U0–U22` 的核心离线场景（单飞取消、严格三态 `reference`、稳定 `link_id` 分页、generation 并发隔离、`AMBIGUOUS` 保护、Tk 兼容与 `FixtureBridge` 离线对齐、`session_generation` 重建等）；真实 CAXA 客户端 SQL/EAP 与 `"行为传播执行被终止"` 现场复现仍待工作机实测。
+
 ## 3. 真机验证状态矩阵
 
 下表区分**历史版本已在工作机/抓包验证过的功能**与**在 `79e5c28` 修改后仍待工作机小批验证的内容**：

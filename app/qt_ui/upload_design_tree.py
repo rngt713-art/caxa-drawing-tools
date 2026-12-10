@@ -9,11 +9,23 @@ from typing import Any
 
 import design_tree
 import drawing_bundle
-import query_logic
-from PySide6.QtCore import Qt, QTimer, Signal
+from design_tree_loader import DesignTreeLoader
+from design_tree_locator import DesignTreeLocator
+from part_context import (
+    CancellationToken,
+    LocateResult,
+    PartContextResolver,
+    PartSearchCandidate,
+    PartSearchResult,
+    PathIntent,
+    PathState,
+    ReadState,
+    RequestPriority,
+    canonical_account_key,
+)
+from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QBrush, QColor, QFont
 from PySide6.QtWidgets import (
-    QAbstractItemView,
     QDialog,
     QFrame,
     QHBoxLayout,
@@ -27,6 +39,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 from qt_ui import PALETTE
+from qt_ui.design_tree_presenter import expand_target_chain_preserving_others
 from qt_ui.query_dialogs import PartSearchChoiceDialog
 from qt_ui.workers import run_in_daemon
 from query_service import CaxaQueryService, QueryCancelledError, QueryServiceError
@@ -466,6 +479,38 @@ def collect_planned_tree_nodes(
     }
 
 
+def _precheck_machine_hint(
+    code: str,
+    item: dict[str, Any] | None,
+    precheck_info: dict[str, Any] | None,
+) -> dict[str, Any]:
+    info = precheck_info if isinstance(precheck_info, dict) else {}
+    norm = drawing_bundle.normalize_code(code)
+    hints: dict[str, Any] = {}
+    if isinstance(item, dict) and str(item.get("name") or "").strip():
+        hints["name"] = str(item.get("name") or "").strip()
+    for row in info.get("machine_products") or ():
+        if (
+            isinstance(row, dict)
+            and drawing_bundle.normalize_code(row.get("code")) == norm
+            and bool(row.get("exists"))
+        ):
+            pid = int(row.get("product_id") or 0)
+            folder = str(row.get("folder") or "").strip()
+            if pid > 0:
+                hints["product_id"] = pid
+            if folder:
+                hints["folder_path"] = folder
+            if str(row.get("identity") or "").strip():
+                hints["product_identity"] = str(row.get("identity") or "").strip()
+            if str(row.get("product_name") or row.get("requested_name") or "").strip():
+                hints["product_name"] = str(
+                    row.get("product_name") or row.get("requested_name") or ""
+                ).strip()
+            break
+    return hints
+
+
 def resolve_upload_tree_target(
     selected_code: str,
     items: list[dict],
@@ -476,7 +521,7 @@ def resolve_upload_tree_target(
     """Classify the selected upload row into existing_original, planned_new, or pending_precheck."""
     code = drawing_bundle.normalize_code(selected_code)
     if not code:
-        return {"mode": "idle", "code": ""}
+        return {"mode": "idle", "code": "", "intent": None, "hints": {}}
 
     by_code: dict[str, dict] = {}
     for item in items or ():
@@ -520,12 +565,18 @@ def resolve_upload_tree_target(
         planned.get("change_types", {}).get(code) or ""
     )
     if has_orig:
+        hints = _precheck_machine_hint(lookup_code, lookup_item, precheck_info)
+        hints["identity"] = lookup_code
+        if part_id > 0:
+            hints["part_id"] = part_id
         return {
             "mode": "existing_original",
             "code": code,
             "locate_kind": "part",
             "locate_code": lookup_code,
             "locate_part_id": part_id,
+            "intent": PathIntent.OWNER,
+            "hints": hints,
             "change_node_id": change_node_id,
             "change_type": change_type,
             "borrow_targets": borrow_targets,
@@ -533,23 +584,50 @@ def resolve_upload_tree_target(
 
     place = planned["placements"].get(code)
     if place is not None:
+        anchor_kind = str(place["anchor_kind"])
+        anchor_code = str(place.get("anchor_code") or "")
+        anchor_part_id = int(place.get("anchor_part_id") or 0)
+        anchor_folder = str(place.get("anchor_folder") or "")
+        if anchor_kind == "folder":
+            intent = PathIntent.FOLDER
+            hints = {"folder_path": anchor_folder}
+        elif anchor_kind == "product":
+            intent = PathIntent.PRODUCT
+            hints = {
+                "product_id": anchor_part_id,
+                "folder_path": anchor_folder,
+                "product_identity": anchor_code,
+                "product_name": str(place.get("product_name") or "").strip(),
+            }
+        else:
+            intent = PathIntent.OWNER
+            hints = {
+                "identity": anchor_code,
+                "part_id": anchor_part_id,
+            }
+            if anchor_folder:
+                hints["folder_path"] = anchor_folder
         return {
             "mode": "planned_new",
             "code": code,
             "planned_node_id": change_node_id or planned_node_id(code),
             "change_node_id": change_node_id,
             "change_type": change_type,
-            "anchor_kind": str(place["anchor_kind"]),
-            "anchor_code": str(place.get("anchor_code") or ""),
-            "anchor_part_id": int(place.get("anchor_part_id") or 0),
-            "anchor_folder": str(place.get("anchor_folder") or ""),
+            "anchor_kind": anchor_kind,
+            "anchor_code": anchor_code,
+            "anchor_part_id": anchor_part_id,
+            "anchor_folder": anchor_folder,
             "parent_key": str(place.get("parent_key") or ""),
+            "intent": intent,
+            "hints": hints,
             "borrow_targets": borrow_targets,
         }
 
     return {
         "mode": "pending_precheck",
         "code": code,
+        "intent": None,
+        "hints": {},
         "borrow_targets": borrow_targets,
     }
 
@@ -578,6 +656,10 @@ class UploadDesignTreePanel(QFrame):
 
         self._cache: design_tree.DesignTreeCache | None = None
         self._cache_path: Path | None = None
+        self._cache_account_key: str = ""
+        self._resolver: PartContextResolver | None = None
+        self._loader: DesignTreeLoader | None = None
+        self._locator: DesignTreeLocator | None = None
         self._nodes: dict[str, QTreeWidgetItem] = {}
         self._planned_items_by_id: dict[str, QTreeWidgetItem] = {}
         self._design_brushes: dict[str, QBrush] = {}
@@ -587,6 +669,9 @@ class UploadDesignTreePanel(QFrame):
         self._sync_request = 0
         self._child_request = 0
         self._locate_request = 0
+        self._active_locate_token: CancellationToken | None = None
+        self._active_child_token: CancellationToken | None = None
+        self._active_sync_token: CancellationToken | None = None
         self._preconnect_key: tuple[str, int, str, str] | None = None
         self._sort_mode = "ascii_asc"
 
@@ -794,16 +879,68 @@ class UploadDesignTreePanel(QFrame):
 
     def _ensure_cache(self, settings: dict[str, Any]) -> None:
         target = design_tree.account_cache_path(settings)
-        if self._cache is not None and self._cache_path == target:
+        account_key = canonical_account_key(settings)
+        if (
+            self._cache is not None
+            and self._cache_path == target
+            and self._cache_account_key == account_key
+        ):
             return
-        account_key = "%s:%s|%s" % (
-            settings.get("server_ip") or "",
-            settings.get("server_port") or "",
-            settings.get("user") or "",
-        )
+        self._cancel_locate_requests()
+        if self._active_child_token is not None:
+            self._active_child_token.cancel()
+            self._active_child_token = None
+        if self._active_sync_token is not None:
+            self._active_sync_token.cancel()
+            self._active_sync_token = None
         self._cache = design_tree.DesignTreeCache(target, account_key=account_key)
         self._cache_path = target
+        self._cache_account_key = account_key
+        self._resolver = None
+        self._loader = None
+        self._locator = None
         self._render_tree(preserve_expanded=False)
+
+    def _ensure_pipeline(
+        self, settings: dict[str, Any]
+    ) -> tuple[PartContextResolver, DesignTreeLoader, DesignTreeLocator]:
+        self._ensure_cache(settings)
+        service = self._service_instance()
+        cache = self._cache
+        if cache is None:
+            raise QueryServiceError("设计树缓存初始化失败")
+        if self._resolver is None or self._resolver.port is not service:
+            self._resolver = PartContextResolver(service)
+        if (
+            self._loader is None
+            or self._loader.port is not service
+            or self._loader.store is not cache
+        ):
+            self._loader = DesignTreeLoader(service, cache)
+        if (
+            self._locator is None
+            or self._locator.resolver is not self._resolver
+            or self._locator.loader is not self._loader
+            or self._locator.store is not cache
+        ):
+            self._locator = DesignTreeLocator(
+                self._resolver, self._loader, cache
+            )
+        return self._resolver, self._loader, self._locator
+
+    def _new_locate_token(self) -> CancellationToken:
+        if self._active_locate_token is not None:
+            self._active_locate_token.cancel()
+        token = CancellationToken()
+        self._active_locate_token = token
+        self._locate_request += 1
+        return token
+
+    def _cancel_locate_requests(self) -> None:
+        if self._active_locate_token is not None:
+            self._active_locate_token.cancel()
+            self._active_locate_token = None
+        self._locate_request += 1
 
     # ------------------------------------------------------------------
     # Styling & Tree Item Construction
@@ -1316,91 +1453,115 @@ class UploadDesignTreePanel(QFrame):
         parent = item.parent()
         if parent is None:
             return
-        parent_row = row.get("row") or parent.data(0, Qt.ItemDataRole.UserRole)
-        if not isinstance(parent_row, dict):
-            return
-        try:
-            settings = self._query_settings()
-        except QueryServiceError as exc:
-            self.status_label.setText(str(exc))
-            return
-        self._child_request += 1
-        req_id = self._child_request
-        self._loading = True
         self._remove_load_more(parent)
-        self._load_part_children_pages(
-            parent,
-            parent_row,
-            settings,
-            req_id,
-            str(row.get("node_id") or ""),
-            int(row.get("part_id") or 0),
-            start_offset=int(row.get("next_offset") or 0),
-        )
+        self._load_network_children(parent)
 
     def _load_network_children(self, item: QTreeWidgetItem) -> None:
         row = item.data(0, Qt.ItemDataRole.UserRole)
         if not isinstance(row, dict) or row.get("cycle") or row.get("planned"):
             return
-        cache = self._cache
-        if cache is None:
-            return
         try:
             settings = self._query_settings()
         except QueryServiceError as exc:
             self.status_label.setText(str(exc))
             return
+        _resolver, loader, _locator = self._ensure_pipeline(settings)
+        cache = self._cache
+        cache_path = self._cache_path
+        if cache is None:
+            return
 
         node_id = str(row.get("node_id") or "")
         kind = str(row.get("kind") or "")
         part_id = int(row.get("object_id") or 0)
+        if self._active_child_token is not None:
+            self._active_child_token.cancel()
+        token = CancellationToken()
+        self._active_child_token = token
         self._child_request += 1
         request_id = self._child_request
         self._loading = True
         self.status_label.setText(
             "正在读取 %s 的子项…" % (row.get("identity") or row.get("name") or node_id)
         )
-        if kind == "part":
-            self._load_part_children_sql(item, row, settings, request_id, node_id, part_id)
-            return
 
         def _worker():
             service = self._service_instance()
             service.connect(settings)
             if kind == "folder":
                 data = row.get("data") or {}
-                children = service.products_in_folder(
-                    str(data.get("path") or row.get("name") or "")
+                folder_path = str(
+                    data.get("path") or row.get("display_path") or row.get("name") or ""
                 )
-                with cache.batch():
-                    cache.replace_folder_products(node_id, children)
-                    updated_row = cache.node(node_id)
-                    cached_children = cache.children(node_id)
-                return len(children), cached_children, updated_row
-            children = service.product_root_parts(part_id)
+                res = loader.load_folder_products(
+                    node_id,
+                    folder_path,
+                    token=token,
+                    priority=RequestPriority.INTERACTIVE,
+                )
+            elif kind == "product":
+                res = loader.load_product_roots(
+                    node_id,
+                    part_id,
+                    token=token,
+                    priority=RequestPriority.INTERACTIVE,
+                )
+            else:
+                res = loader.load_part_children(
+                    node_id,
+                    part_id,
+                    token=token,
+                    priority=RequestPriority.INTERACTIVE,
+                )
             with cache.batch():
-                cache.replace_product_roots([node_id], children)
                 updated_row = cache.node(node_id)
                 cached_children = cache.children(node_id)
-            return len(children), cached_children, updated_row
+            return res, cached_children, updated_row
 
         def _done(payload):
-            if self._closed or request_id != self._child_request:
+            if (
+                self._closed
+                or request_id != self._child_request
+                or cache_path != self._cache_path
+                or token.is_cancelled
+            ):
                 return
-            fetched_count, cached_children, updated_row = payload
+            res, cached_children, updated_row = payload
+            self._loading = False
+            if res.state == ReadState.CANCELLED:
+                self.status_label.setText("读取子项已取消")
+                return
             current = self._nodes.get(node_id)
+            if res.state in (ReadState.ERROR, ReadState.PARTIAL) or not res.complete:
+                err_msg = "；".join([*res.errors, *res.warnings]) or "读取失败"
+                if current is not None and updated_row is not None:
+                    current.setData(0, Qt.ItemDataRole.UserRole, updated_row)
+                    if cached_children and not self._has_real_children(current):
+                        self._mount_children(current, cached_children)
+                self.status_label.setText("读取设计树子项失败：%s" % err_msg)
+                return
             if current is not None:
                 if updated_row is not None:
                     current.setData(0, Qt.ItemDataRole.UserRole, updated_row)
                 self._mount_children(current, cached_children)
                 current.setExpanded(True)
-            self._loading = False
-            self.status_label.setText("已缓存 %d 个子项。" % fetched_count)
+            if kind == "part":
+                self.status_label.setText("已加载 %d 个直接子项。" % len(cached_children))
+            else:
+                self.status_label.setText("已缓存 %d 个子项。" % len(cached_children))
 
         def _error(exc):
-            if self._closed or request_id != self._child_request:
+            if (
+                self._closed
+                or request_id != self._child_request
+                or cache_path != self._cache_path
+                or token.is_cancelled
+            ):
                 return
             self._loading = False
+            if isinstance(exc, QueryCancelledError) or getattr(exc, "cancelled", False):
+                self.status_label.setText("读取子项已取消")
+                return
             self.status_label.setText("读取设计树子项失败：%s" % exc)
 
         run_in_daemon(
@@ -1411,173 +1572,6 @@ class UploadDesignTreePanel(QFrame):
             name="caxa-upload-tree-children",
         )
 
-    def _load_part_children_sql(
-        self,
-        item: QTreeWidgetItem,
-        row: dict[str, Any],
-        settings: dict[str, Any],
-        request_id: int,
-        node_id: str,
-        part_id: int,
-    ) -> None:
-        cache = self._cache
-        if cache is None:
-            self._loading = False
-            return
-
-        def worker():
-            service = self._service_instance()
-            service.connect(settings)
-            children = service.part_children_sql(part_id)
-            with cache.batch():
-                cache.replace_part_children(
-                    node_id, children, complete=True, total_count=len(children)
-                )
-                updated_row = cache.node(node_id)
-                cached_children = cache.children(node_id)
-            return len(children), cached_children, updated_row
-
-        def done(payload):
-            if self._closed or request_id != self._child_request:
-                return
-            fetched_count, cached_children, updated_row = payload
-            current = self._nodes.get(node_id)
-            if current is not None:
-                if updated_row is not None:
-                    current.setData(0, Qt.ItemDataRole.UserRole, updated_row)
-                self._mount_children(current, cached_children)
-                current.setExpanded(True)
-            self._loading = False
-            self.status_label.setText("已加载 %d 个直接子项。" % fetched_count)
-
-        def error(exc):
-            if self._closed or request_id != self._child_request:
-                return
-            if isinstance(exc, (QueryCancelledError, QueryServiceError)) or getattr(
-                exc, "cancelled", False
-            ):
-                self._loading = False
-                self.status_label.setText(str(exc))
-                return
-            self._load_part_children_pages(
-                item, row, settings, request_id, node_id, part_id, start_offset=0
-            )
-
-        run_in_daemon(
-            worker,
-            on_result=done,
-            on_error=error,
-            parent=self,
-            name="caxa-upload-tree-part-sql",
-        )
-
-    def _load_part_children_pages(
-        self,
-        item: QTreeWidgetItem,
-        row: dict[str, Any],
-        settings: dict[str, Any],
-        request_id: int,
-        node_id: str,
-        part_id: int,
-        *,
-        start_offset: int = 0,
-    ) -> None:
-        cache = self._cache
-        if cache is None:
-            self._loading = False
-            return
-        page_size = 40
-        pages_per_batch = 2
-
-        def load_page(start: int, remaining_budget: int) -> None:
-            if self._closed or request_id != self._child_request:
-                return
-
-            def worker():
-                service = self._service_instance()
-                service.connect(settings)
-                page = service.part_children_page(part_id, start=start, limit=page_size)
-                children = page.get("children") or []
-                is_more = bool(page.get("has_more"))
-                total = int(page.get("total_count") or 0)
-                next_offset = int(page.get("next_offset") or (start + len(children)))
-                can_continue = is_more and len(children) > 0 and next_offset > start
-                with cache.batch():
-                    if start == 0:
-                        cache.replace_part_children(
-                            node_id,
-                            children,
-                            complete=not can_continue,
-                            total_count=total or len(children),
-                        )
-                    else:
-                        cache.append_part_children(
-                            node_id,
-                            children,
-                            complete=not can_continue,
-                            total_count=total or next_offset,
-                        )
-                    updated_row = cache.node(node_id)
-                    all_cached = cache.children(node_id)
-                return {
-                    "all_cached": all_cached,
-                    "updated_row": updated_row,
-                    "total": total,
-                    "next_offset": next_offset,
-                    "can_continue": can_continue,
-                }
-
-            def done(result: dict[str, Any]):
-                if self._closed or request_id != self._child_request:
-                    return
-                current = self._nodes.get(node_id)
-                if current is None:
-                    self._loading = False
-                    return
-                updated_row = result["updated_row"]
-                if updated_row is not None:
-                    current.setData(0, Qt.ItemDataRole.UserRole, updated_row)
-                self._remove_load_more(current)
-                all_cached = result["all_cached"]
-                self._mount_children(current, all_cached)
-                current.setExpanded(True)
-                total = int(result["total"] or 0)
-                next_offset = int(result["next_offset"] or 0)
-                can_continue = bool(result["can_continue"])
-                if can_continue and remaining_budget > 1:
-                    QTimer.singleShot(
-                        0,
-                        lambda off=next_offset, rem=remaining_budget - 1: load_page(off, rem),
-                    )
-                    return
-                if can_continue:
-                    self._add_load_more(
-                        current,
-                        node_id=node_id,
-                        part_id=part_id,
-                        next_offset=next_offset,
-                        total_count=total,
-                        row=updated_row or row,
-                    )
-                self._loading = False
-                self.status_label.setText("已加载 %d 个直接子项。" % len(all_cached))
-
-            def error(exc):
-                if self._closed or request_id != self._child_request:
-                    return
-                self._loading = False
-                self.status_label.setText("读取设计树子项失败：%s" % exc)
-
-            run_in_daemon(
-                worker,
-                on_result=done,
-                on_error=error,
-                parent=self,
-                name="caxa-upload-tree-part-page",
-            )
-
-        load_page(start_offset, pages_per_batch)
-
     def refresh_tree(self, *, force: bool = True) -> None:
         if self._syncing:
             return
@@ -1586,13 +1580,17 @@ class UploadDesignTreePanel(QFrame):
         except QueryServiceError as exc:
             self.status_label.setText(str(exc))
             return
-        self._ensure_cache(settings)
+        _resolver, loader, _locator = self._ensure_pipeline(settings)
         cache = self._cache
         cache_path = self._cache_path
         if cache is None:
             return
         if not force and not cache.is_stale():
             return
+        if self._active_sync_token is not None:
+            self._active_sync_token.cancel()
+        token = CancellationToken()
+        self._active_sync_token = token
         self._sync_request += 1
         req_id = self._sync_request
         self._syncing = True
@@ -1602,24 +1600,52 @@ class UploadDesignTreePanel(QFrame):
         def _worker():
             service = self._service_instance()
             service.connect(settings)
-            folders = service.product_folders()
-            with cache.batch():
-                cache.replace_skeleton(folders, [], error="", preserve_products=True)
-            return len(folders)
+            return loader.load_folders(
+                force_refresh=force,
+                token=token,
+                priority=RequestPriority.INTERACTIVE,
+            )
 
-        def _done(folder_count: int):
-            if self._closed or req_id != self._sync_request or cache_path != self._cache_path:
+        def _done(res):
+            if (
+                self._closed
+                or req_id != self._sync_request
+                or cache_path != self._cache_path
+                or token.is_cancelled
+            ):
                 return
             self._syncing = False
             self.refresh_button.setEnabled(True)
+            if res.state == ReadState.CANCELLED:
+                self.status_label.setText("刷新目录已取消")
+                return
+            if res.state == ReadState.ERROR or not res.is_usable():
+                err_msg = "；".join([*res.errors, *res.warnings]) or "未知错误"
+                self.status_label.setText("刷新目录失败，保留本地缓存：%s" % err_msg)
+                return
+            folder_count = len(res.value or ())
             self._render_tree(preserve_expanded=True)
-            self.status_label.setText("目录缓存完成：%d 个目录。" % folder_count)
+            if res.state == ReadState.PARTIAL or not res.complete or res.errors:
+                warn_msg = "；".join([*res.errors, *res.warnings])
+                self.status_label.setText(
+                    "目录缓存部分更新：%d 个目录（%s）" % (folder_count, warn_msg)
+                )
+            else:
+                self.status_label.setText("目录缓存完成：%d 个目录。" % folder_count)
 
         def _error(exc):
-            if self._closed or req_id != self._sync_request or cache_path != self._cache_path:
+            if (
+                self._closed
+                or req_id != self._sync_request
+                or cache_path != self._cache_path
+                or token.is_cancelled
+            ):
                 return
             self._syncing = False
             self.refresh_button.setEnabled(True)
+            if isinstance(exc, QueryCancelledError) or getattr(exc, "cancelled", False):
+                self.status_label.setText("刷新目录已取消")
+                return
             self.status_label.setText("刷新目录失败，保留本地缓存：%s" % exc)
 
         run_in_daemon(
@@ -1628,6 +1654,91 @@ class UploadDesignTreePanel(QFrame):
             on_error=_error,
             parent=self,
             name="caxa-upload-tree-sync",
+        )
+
+    def sync_after_caxa_write(self, payload: dict[str, Any] | None = None) -> None:
+        """Mark affected cached nodes stale after CAXA writes and refresh visible tree."""
+        if self._closed:
+            return
+        info = payload if isinstance(payload, dict) else {}
+        all_codes: list[str] = []
+        for key in ("codes", "parent_codes"):
+            for value in info.get(key) or []:
+                norm = drawing_bundle.normalize_code(value)
+                if norm and norm not in all_codes:
+                    all_codes.append(norm)
+        folder_paths = [
+            str(p or "").strip()
+            for p in (info.get("folder_paths") or [])
+            if str(p or "").strip()
+        ]
+        if self._resolver is not None:
+            self._resolver.invalidate()
+        affected_ids: list[str] = []
+        if self._cache is not None and (all_codes or folder_paths):
+            try:
+                affected_ids = self._cache.mark_stale_for_write(
+                    part_identities=all_codes,
+                    folder_paths=folder_paths,
+                )
+            except Exception:
+                affected_ids = []
+        if affected_ids:
+            self._render_tree(preserve_expanded=True)
+            if not self._syncing and not self._loading:
+                for nid in affected_ids:
+                    tree_item = self._nodes.get(nid)
+                    if tree_item is not None and tree_item.isExpanded():
+                        row = tree_item.data(0, Qt.ItemDataRole.UserRole)
+                        if (
+                            isinstance(row, dict)
+                            and row.get("kind") in ("folder", "product", "part")
+                            and not row.get("cycle")
+                        ):
+                            self._load_network_children(tree_item)
+                            break
+            self.status_label.setText(
+                "已同步 CAXA 变更：%d 处设计树缓存已刷新/待更新。" % len(affected_ids)
+            )
+
+    def verify_upload_anchor(
+        self,
+        *,
+        part_id: int = 0,
+        expected_identity: str = "",
+        product_id: int = 0,
+        folder_path: str = "",
+        hints: dict[str, Any] | None = None,
+        token: CancellationToken | None = None,
+    ) -> LocateResult:
+        """Re-verify an upload anchor against the live CAXA session (never stale cache)."""
+        try:
+            settings = self._query_settings()
+            _resolver, _loader, locator = self._ensure_pipeline(settings)
+            service = self._service_instance()
+            service.connect(settings)
+        except QueryCancelledError:
+            return LocateResult(
+                state=PathState.CANCELLED,
+                intent=PathIntent.UPLOAD_ANCHOR,
+                errors=("请求已取消",),
+            )
+        except QueryServiceError as exc:
+            return LocateResult(
+                state=PathState.INCOMPLETE,
+                intent=PathIntent.UPLOAD_ANCHOR,
+                errors=(str(exc),),
+            )
+        return locator.locate(
+            intent=PathIntent.UPLOAD_ANCHOR,
+            part_id=int(part_id or 0),
+            expected_identity=str(expected_identity or "").strip(),
+            product_id=int(product_id or 0),
+            folder_path=str(folder_path or "").strip(),
+            hints=dict(hints or {}),
+            prefer_cache=False,
+            token=token,
+            priority=RequestPriority.INTERACTIVE,
         )
 
     # ------------------------------------------------------------------
@@ -1652,102 +1763,49 @@ class UploadDesignTreePanel(QFrame):
     ) -> QTreeWidgetItem | None:
         """Expand ONLY the ancestors along ``node_id`` without collapsing other branches."""
         cache = self._cache
-        if cache is None:
+        if cache is None or not node_id:
             return None
         with cache.batch():
             path = cache.ancestor_path(node_id)
         if not path:
             return None
-        self.design_tree.blockSignals(True)
-        try:
-            with cache.batch():
-                parent_item = None
-                for row in path:
-                    cid = str(row.get("node_id") or "")
-                    item = self._nodes.get(cid)
-                    if item is None and parent_item is not None:
-                        if self._has_real_children(parent_item):
-                            # Mount just the missing step without removing expanded siblings.
-                            item = self._item_for_row(row, parent_item)
-                        else:
-                            self._load_cached_children(parent_item, allow_partial=True)
-                            item = self._nodes.get(cid)
-                    if item is None:
-                        self._render_tree(preserve_expanded=True)
-                        item = self._nodes.get(cid)
-                    if item is None:
-                        return None
-                    if not self._has_real_children(item):
-                        self._load_cached_children(item, allow_partial=True)
-                    else:
-                        self._attach_planned_children_to_parent(item)
-                    if cid != node_id or select_planned_id or self._has_real_children(item):
-                        item.setExpanded(True)
-                    parent_item = item
-                target_item = (
-                    self._planned_items_by_id.get(select_planned_id)
-                    if select_planned_id
-                    else self._nodes.get(node_id)
-                )
-                if target_item is None and select_planned_id:
-                    # Expand intermediate planned parents along the tree if nested.
-                    self._apply_planned_overlay()
-                    target_item = self._planned_items_by_id.get(select_planned_id)
-                if target_item is not None:
-                    cur = target_item.parent()
-                    while cur is not None:
-                        cur.setExpanded(True)
-                        cur = cur.parent()
-        finally:
-            self.design_tree.blockSignals(False)
+        if path[0].get("node_id") not in self._nodes:
+            self._render_tree(preserve_expanded=True)
 
-        if target_item is not None:
-            self.design_tree.setCurrentItem(target_item)
-            self.design_tree.scrollToItem(
-                target_item, QAbstractItemView.ScrollHint.PositionAtCenter
+        def _item_for_row_with_overlay(
+            row: dict[str, Any], parent_item: QTreeWidgetItem
+        ) -> QTreeWidgetItem:
+            item = self._item_for_row(row, parent_item)
+            self._attach_planned_children_to_parent(parent_item)
+            return item
+
+        def _resolve_final_target() -> QTreeWidgetItem | None:
+            if not select_planned_id:
+                return self._nodes.get(node_id)
+            target = self._planned_items_by_id.get(select_planned_id)
+            if target is None:
+                self._apply_planned_overlay()
+                target = self._planned_items_by_id.get(select_planned_id)
+            return target
+
+        with cache.batch():
+            target_item, _missing = expand_target_chain_preserving_others(
+                tree=self.design_tree,
+                ancestor_rows=path,
+                target_node_id=node_id,
+                nodes_map=self._nodes,
+                has_real_children=self._has_real_children,
+                load_cached_children=lambda item: self._load_cached_children(
+                    item, allow_partial=True
+                ),
+                render_tree=lambda: self._render_tree(preserve_expanded=True),
+                item_for_row=_item_for_row_with_overlay,
+                on_parent_ready=self._attach_planned_children_to_parent,
+                resolve_final_target=_resolve_final_target,
+                expand_target_if_has_children=True,
+                force_expand_target=bool(select_planned_id),
             )
         return target_item
-
-    def _find_cached_node_id(
-        self,
-        *,
-        kind: str,
-        code: str = "",
-        part_id: int = 0,
-        folder_path: str = "",
-    ) -> str:
-        cache = self._cache
-        if cache is None:
-            return ""
-        with cache.batch():
-            if kind == "folder" and folder_path:
-                nid = design_tree.folder_node_id(folder_path)
-                return nid if cache.node(nid) is not None else ""
-            if kind == "product":
-                if part_id > 0 and folder_path:
-                    nid = design_tree.product_node_id(part_id, folder_path)
-                    return nid if cache.node(nid) is not None else ""
-                if code:
-                    prod = cache.find_cached_product_for_machine(code)
-                    if prod and prod.get("node_id"):
-                        return str(prod["node_id"])
-            if kind == "part":
-                if not (part_id > 0 or code):
-                    return ""
-                candidates = (
-                    cache.find_part_nodes(part_id)
-                    if part_id > 0
-                    else cache.find_parts_by_identity(code)
-                )
-                for candidate in candidates:
-                    ancestors = cache.ancestor_path(candidate["node_id"])
-                    if (
-                        ancestors
-                        and ancestors[0].get("node_id") == design_tree.ROOT_NODE_ID
-                        and not any(ancestor.get("reference") for ancestor in ancestors)
-                    ):
-                        return str(candidate["node_id"])
-        return ""
 
     def _set_borrow_jump_targets(self, parent_codes: list[str]) -> None:
         while self.borrow_links_layout.count() > 0:
@@ -1793,6 +1851,8 @@ class UploadDesignTreePanel(QFrame):
             folder_path="",
             select_planned_id="",
             status_prefix="已跳转到借用目标父级：%s" % norm,
+            intent=PathIntent.OWNER,
+            hints={"identity": norm},
         )
 
     def locate_upload_target(
@@ -1820,14 +1880,14 @@ class UploadDesignTreePanel(QFrame):
         )
         mode = target["mode"]
         if mode == "idle":
-            self._locate_request += 1
+            self._cancel_locate_requests()
             self._set_borrow_jump_targets([])
             self.locate_status_label.setText("点击左侧上传清单对象以同步定位")
             return target
 
         self._set_borrow_jump_targets(target.get("borrow_targets") or [])
         if mode == "pending_precheck":
-            self._locate_request += 1
+            self._cancel_locate_requests()
             self.locate_status_label.setText(
                 "待预检定位：%s 尚未在 CAXA 确定位置，请先点击「规范并预检」"
                 % target["code"]
@@ -1836,17 +1896,20 @@ class UploadDesignTreePanel(QFrame):
 
         if mode == "existing_original":
             change_type = str(target.get("change_type") or "").strip()
+            hints = dict(target.get("hints") or {})
             self._locate_and_select(
                 kind="part",
                 code=target["locate_code"],
                 part_id=int(target.get("locate_part_id") or 0),
-                folder_path="",
+                folder_path=str(hints.get("folder_path") or ""),
                 select_planned_id=str(target.get("change_node_id") or ""),
                 status_prefix=(
                     "%s：%s" % (change_type, target["code"])
                     if change_type
                     else "已定位现网原件：%s" % target["locate_code"]
                 ),
+                intent=target.get("intent") or PathIntent.OWNER,
+                hints=hints,
             )
             return target
 
@@ -1868,16 +1931,161 @@ class UploadDesignTreePanel(QFrame):
                 target["code"],
                 anchor_label,
             ),
+            intent=target.get("intent"),
+            hints=target.get("hints"),
         )
         return target
 
-    def _request_is_current(self, request_id: int, settings: dict[str, Any]) -> bool:
+    def _request_is_current(
+        self,
+        request_id: int,
+        settings: dict[str, Any],
+        *,
+        token: CancellationToken | None = None,
+    ) -> bool:
         if self._closed or request_id != self._locate_request:
+            return False
+        if token is not None and token.is_cancelled:
             return False
         try:
             return self._query_settings() == settings
         except QueryServiceError:
             return False
+
+    @staticmethod
+    def _has_fresh_cached_target(
+        cache: design_tree.DesignTreeCache,
+        *,
+        intent: PathIntent,
+        part_id: int,
+        code: str,
+        product_id: int,
+        folder_path: str,
+    ) -> tuple[bool, int, int, str]:
+        """Return (can_resolve_from_fresh_cache, resolved_part_id, resolved_product_id, resolved_folder)."""
+        if intent == PathIntent.FOLDER:
+            return (
+                bool(folder_path and cache.folder_path_exists(folder_path)),
+                0,
+                0,
+                folder_path,
+            )
+        if intent == PathIntent.PRODUCT:
+            pid = int(product_id or 0)
+            fpath = str(folder_path or "").strip()
+            if (pid <= 0 or not fpath) and code:
+                prod = cache.find_cached_product_for_machine(code)
+                if prod:
+                    pid = pid or int(prod.get("product_id") or 0)
+                    fpath = fpath or str(prod.get("folder_path") or "")
+            if pid > 0 and fpath and cache.folder_path_exists(fpath):
+                pnid = design_tree.product_node_id(pid, fpath)
+                pnode = cache.node(pnid)
+                if pnode is not None and pnode.get("freshness") == "fresh":
+                    return (True, 0, pid, fpath)
+            return (False, 0, pid, fpath)
+
+        target_pid = int(part_id or 0)
+        if target_pid <= 0 and code:
+            rows = cache.find_parts_by_identity(code)
+            fresh_ids: set[int] = set()
+            for r in rows:
+                if r.get("freshness") != "fresh":
+                    continue
+                anc = cache.ancestor_path(str(r.get("node_id") or ""))
+                if (
+                    anc
+                    and anc[0].get("node_id") == design_tree.ROOT_NODE_ID
+                    and not any(a.get("reference") for a in anc)
+                ):
+                    oid = int(r.get("object_id") or 0)
+                    if oid > 0:
+                        fresh_ids.add(oid)
+            if len(fresh_ids) == 1:
+                target_pid = next(iter(fresh_ids))
+        if target_pid > 0:
+            for r in cache.find_part_nodes(target_pid):
+                if r.get("freshness") != "fresh":
+                    continue
+                if code and str(r.get("identity") or "").strip().casefold() != code.strip().casefold():
+                    continue
+                anc = cache.ancestor_path(str(r.get("node_id") or ""))
+                if (
+                    anc
+                    and anc[0].get("node_id") == design_tree.ROOT_NODE_ID
+                    and not any(a.get("reference") for a in anc)
+                ):
+                    return (True, target_pid, product_id, folder_path)
+        return (False, target_pid, product_id, folder_path)
+
+    def _apply_locate_result(
+        self,
+        result: LocateResult,
+        *,
+        select_planned_id: str,
+        status_prefix: str,
+        label: str,
+    ) -> None:
+        if result.state == PathState.CANCELLED:
+            self.locate_status_label.setText("定位已取消")
+            return
+        if result.state == PathState.AMBIGUOUS:
+            if result.candidates:
+                cand_labels = []
+                for dp in result.candidates[:4]:
+                    prod_disp = (
+                        dp.product_identity
+                        or dp.product_name
+                        or str(dp.product_id)
+                    )
+                    cand_labels.append("%s / %s" % (dp.folder_path, prod_disp))
+                suffix = (
+                    " 等 %d 个候选" % len(result.candidates)
+                    if len(result.candidates) > 4
+                    else ""
+                )
+                self.locate_status_label.setText(
+                    "存在多个有效路径，无法自动定位（%s）：%s%s"
+                    % (label, "；".join(cand_labels), suffix)
+                )
+            else:
+                detail = "；".join([*result.errors, *result.warnings]) or "存在多个归属候选"
+                self.locate_status_label.setText(
+                    "存在多个有效路径，无法自动定位（%s）：%s" % (label, detail)
+                )
+            return
+        if result.state == PathState.CYCLE:
+            detail = "；".join([*result.errors, *result.warnings]) or "检测到循环引用"
+            self.locate_status_label.setText(
+                "定位阻止（循环引用）：%s（%s）" % (label, detail)
+            )
+            return
+        if result.state == PathState.INCOMPLETE:
+            detail = "；".join([*result.errors, *result.warnings]) or "路径证据不完整"
+            self.locate_status_label.setText(
+                "定位未完成（%s）：%s" % (label, detail)
+            )
+            return
+        if result.state != PathState.RESOLVED:
+            detail = "；".join([*result.errors, *result.warnings])
+            msg = "未在 CAXA 设计树找到 %s" % label
+            if detail:
+                msg += "：%s" % detail
+            self.locate_status_label.setText(msg)
+            return
+
+        resolved_node_id = result.node_id or (
+            result.design_path.target_node_id if result.design_path else ""
+        )
+        selected = self._expand_node_preserving_others(
+            resolved_node_id, select_planned_id=select_planned_id
+        )
+        if selected is not None:
+            self.locate_status_label.setText(status_prefix)
+        else:
+            self.locate_status_label.setText(
+                "已读取 CAXA 路径，但未能在树视图挂载节点：%s" % label
+            )
 
     def _locate_and_select(
         self,
@@ -1888,193 +2096,218 @@ class UploadDesignTreePanel(QFrame):
         folder_path: str,
         select_planned_id: str,
         status_prefix: str,
+        intent: PathIntent | None = None,
+        hints: dict[str, Any] | None = None,
     ) -> None:
-        self._locate_request += 1
+        token = self._new_locate_token()
         req_id = self._locate_request
         try:
             settings = self._query_settings()
         except QueryServiceError as exc:
             self.locate_status_label.setText(str(exc))
             return
-        self._ensure_cache(settings)
+        resolver, _loader, locator = self._ensure_pipeline(settings)
         cache = self._cache
         cache_path = self._cache_path
         if cache is None:
             return
 
-        # Note: if an anchor is a product folder not yet in SQLite cache, try locating remotely too.
-        cached_nid = self._find_cached_node_id(
-            kind=kind, code=code, part_id=part_id, folder_path=folder_path
-        )
-        if cached_nid:
-            selected_item = self._expand_node_preserving_others(
-                cached_nid, select_planned_id=select_planned_id
+        resolved_intent = intent
+        if resolved_intent is None:
+            if kind == "folder":
+                resolved_intent = PathIntent.FOLDER
+            elif kind == "product":
+                resolved_intent = PathIntent.PRODUCT
+            else:
+                resolved_intent = PathIntent.OWNER
+
+        hint_map = dict(hints or {})
+        product_id = int(hint_map.get("product_id") or 0)
+        if resolved_intent == PathIntent.PRODUCT and product_id <= 0 and part_id > 0:
+            product_id = part_id
+
+        label = code or folder_path or str(part_id or product_id or "")
+
+        with cache.batch():
+            can_local, eff_part_id, eff_prod_id, eff_folder = (
+                self._has_fresh_cached_target(
+                    cache,
+                    intent=resolved_intent,
+                    part_id=part_id,
+                    code=code,
+                    product_id=product_id,
+                    folder_path=folder_path,
+                )
             )
-            if selected_item is not None:
-                self.locate_status_label.setText(status_prefix)
+        if can_local:
+            local_res = locator.locate(
+                intent=resolved_intent,
+                part_id=eff_part_id,
+                expected_identity=code,
+                product_id=eff_prod_id,
+                folder_path=eff_folder,
+                hints=hint_map,
+                prefer_cache=True,
+                token=token,
+                priority=RequestPriority.INTERACTIVE,
+            )
+            if local_res.state == PathState.RESOLVED:
+                self._apply_locate_result(
+                    local_res,
+                    select_planned_id=select_planned_id,
+                    status_prefix=status_prefix,
+                    label=label,
+                )
+                return
+            if local_res.state == PathState.AMBIGUOUS:
+                self._apply_locate_result(
+                    local_res,
+                    select_planned_id=select_planned_id,
+                    status_prefix=status_prefix,
+                    label=label,
+                )
                 return
 
-        self.locate_status_label.setText("正在后台读取 CAXA 路径以定位：%s…" % (code or folder_path))
+        self.locate_status_label.setText(
+            "正在后台读取 CAXA 路径以定位：%s…" % label
+        )
 
-        def _worker():
+        def _worker() -> LocateResult:
             service = self._service_instance()
             service.connect(settings)
-            folder_node = design_tree.folder_node_id(folder_path) if folder_path else ""
-            if cache.count() <= 1 or (folder_node and cache.node(folder_node) is None):
-                folders = service.product_folders()
-                with cache.batch():
-                    cache.replace_skeleton(folders, [], preserve_products=True)
+            target_part_id = int(eff_part_id or part_id or 0)
+            target_prod_id = int(eff_prod_id or product_id or 0)
+            target_folder = str(eff_folder or folder_path or "").strip()
 
-            if kind in ("folder", "product") and folder_path:
-                products = service.products_in_folder(folder_path)
-                with cache.batch():
-                    cache.replace_folder_products(folder_node, products)
-                    if kind == "folder":
-                        return folder_node
-                    if part_id > 0:
-                        product_node = design_tree.product_node_id(part_id, folder_path)
-                        if cache.node(product_node) is not None:
-                            return product_node
-                    else:
-                        product_ids = [
-                            int(row.get("object_id") or 0)
-                            for row in products
-                            if drawing_bundle.normalize_code(row.get("identity")) == code
-                        ]
-                        if len(product_ids) == 1 and product_ids[0] > 0:
-                            return design_tree.product_node_id(product_ids[0], folder_path)
-                raise QueryServiceError("已预检的产品不在目标目录：%s" % folder_path)
-
-            if not code and part_id <= 0:
-                raise QueryServiceError("缺少图号或对象 ID，无法定位")
-
-            nav = service.navigate(code)
-            target_part = nav.get("part") or {}
-            resolved_id = int(target_part.get("object_id") or part_id or 0)
-            resolved_ident = str(target_part.get("identity") or code or "").strip()
-            product_contexts = list(nav.get("products") or [])
-            if kind == "product":
-                for prod in product_contexts:
-                    pid = int(prod.get("product_id") or 0)
-                    paths = prod.get("folder_paths") or []
-                    for p in paths:
-                        p_str = str(p or "").strip()
-                        if not p_str:
-                            continue
-                        products = service.products_in_folder(p_str)
-                        cache.replace_folder_products(
-                            design_tree.folder_node_id(p_str), products
-                        )
-                        return design_tree.product_node_id(pid, p_str)
-                raise QueryServiceError("未能定位产品节点：%s" % code)
-            if part_id > 0 and resolved_id != part_id:
-                raise QueryServiceError("CAXA 返回的原件与选定零件不一致：%s" % code)
-
-            def _part_children(pid: int) -> list[dict]:
-                try:
-                    return service.part_children_sql(pid)
-                except Exception:
-                    return service.part_children(pid)
-
-            def _product_root_parts(pid: int) -> list[dict]:
-                try:
-                    return service.product_root_parts_sql(pid)
-                except QueryCancelledError:
-                    raise
-                except Exception:
-                    return service.product_root_parts(pid)
-
-            identity_by_id = {resolved_id: resolved_ident}
-
-            def parent_rows(part_id: int) -> list[dict[str, Any]]:
-                try:
-                    rows = service.part_parents_sql(part_id)
-                except QueryCancelledError:
-                    raise
-                except Exception:
-                    identity_for_part = identity_by_id.get(part_id, "")
-                    if not identity_for_part:
-                        return []
-                    parent_nav = service.navigate(identity_for_part)
-                    rows = list(parent_nav.get("own_parents") or [])
-                for row in rows:
-                    if not isinstance(row, dict):
-                        continue
-                    parent_id = int(row.get("parent_id") or 0)
-                    parent_ident = str(
-                        row.get("parent_identity") or ""
-                    ).strip()
-                    if parent_id > 0 and parent_ident:
-                        identity_by_id[parent_id] = parent_ident
-                return rows
-
-            for prod in product_contexts:
-                pid = int(prod.get("product_id") or 0)
-                if pid <= 0:
-                    continue
-                paths = prod.get("folder_paths") or []
-                p_str = str(paths[0]) if paths else ""
-                prod_node = design_tree.product_node_id(pid, p_str)
-                if p_str and cache.node(prod_node) is None:
-                    cache.replace_folder_products(
-                        design_tree.folder_node_id(p_str),
-                        service.products_in_folder(p_str),
-                    )
-                roots = _product_root_parts(pid)
-                cache.replace_product_roots([prod_node], roots)
-                root_ids = {
-                    int(row.get("object_id") or row.get("part_id") or 0)
-                    for row in roots
-                }
-                chain = query_logic.build_owner_chain_to_roots(
-                    resolved_id,
-                    resolved_ident,
-                    root_ids,
-                    parent_rows,
+            if resolved_intent == PathIntent.OWNER and target_part_id <= 0 and code:
+                search_res = resolver.search(
+                    code, token=token, priority=RequestPriority.INTERACTIVE
                 )
-                if not chain or chain[0][0] not in root_ids:
-                    continue
-                root_node = design_tree.part_node_id(prod_node, chain[0][0])
-                if cache.node(root_node) is None:
-                    continue
-                parent_node = prod_node
-                for idx, (cid, _cident) in enumerate(chain):
-                    cur_node = design_tree.part_node_id(parent_node, cid)
-                    if cid == resolved_id:
-                        return cur_node
-                    next_id = chain[idx + 1][0]
-                    next_node = design_tree.part_node_id(cur_node, next_id)
-                    if cache.node(next_node) is None:
-                        children = _part_children(cid)
-                        cache.replace_part_children(
-                            cur_node, children, complete=True, total_count=len(children)
+                if search_res.state == ReadState.CANCELLED:
+                    return LocateResult(
+                        state=PathState.CANCELLED,
+                        intent=resolved_intent,
+                        errors=("请求已取消",),
+                    )
+                if search_res.state == ReadState.ERROR:
+                    return LocateResult(
+                        state=PathState.INCOMPLETE,
+                        intent=resolved_intent,
+                        errors=search_res.errors or ("搜索零件失败",),
+                        warnings=search_res.warnings,
+                    )
+                exact = search_res.exact_identity_matches()
+                if len(exact) > 1:
+                    return LocateResult(
+                        state=PathState.AMBIGUOUS,
+                        intent=resolved_intent,
+                        warnings=(
+                            "图号 %s 对应多个 Part，请先人工清理重复零件" % code,
+                        ),
+                    )
+                chosen = search_res.unique_candidate
+                if (
+                    chosen is None
+                    and len(exact) == 1
+                    and not search_res.truncated
+                    and not search_res.has_more
+                ):
+                    chosen = exact[0]
+                if chosen is None:
+                    if not search_res.candidates:
+                        return LocateResult(
+                            state=PathState.NOT_FOUND,
+                            intent=resolved_intent,
+                            warnings=search_res.warnings,
                         )
-                        if cache.node(next_node) is None:
-                            break
-                    parent_node = cur_node
-            raise QueryServiceError("未在 CAXA 设计树找到 %s" % code)
+                    return LocateResult(
+                        state=(
+                            PathState.AMBIGUOUS
+                            if len(search_res.candidates) > 1
+                            else PathState.INCOMPLETE
+                        ),
+                        intent=resolved_intent,
+                        warnings=(
+                            "未能唯一确定图号 %s 的零件 ID" % code,
+                            *search_res.warnings,
+                        ),
+                    )
+                target_part_id = chosen.part_id
 
-        def _done(resolved_node_id: str) -> None:
             if (
-                not self._request_is_current(req_id, settings)
+                resolved_intent == PathIntent.PRODUCT
+                and target_prod_id <= 0
+                and code
+            ):
+                qprod_res = resolver.port.query_product_read(
+                    code, token=token, priority=RequestPriority.INTERACTIVE
+                )
+                if qprod_res.state == ReadState.CANCELLED:
+                    return LocateResult(
+                        state=PathState.CANCELLED,
+                        intent=resolved_intent,
+                        errors=("请求已取消",),
+                    )
+                exact_prods = [
+                    p
+                    for p in (qprod_res.value or ())
+                    if p.identity.strip().casefold() == code.strip().casefold()
+                ]
+                if len(exact_prods) == 1:
+                    target_prod_id = exact_prods[0].product_id
+                    if not target_folder and exact_prods[0].folder_paths:
+                        target_folder = exact_prods[0].folder_paths[0]
+                elif len(exact_prods) > 1:
+                    return LocateResult(
+                        state=PathState.AMBIGUOUS,
+                        intent=resolved_intent,
+                        warnings=("存在多个同名或同代号产品：%s" % code,),
+                    )
+
+            return locator.locate(
+                intent=resolved_intent,
+                part_id=target_part_id,
+                expected_identity=code,
+                product_id=target_prod_id,
+                folder_path=target_folder,
+                hints=hint_map,
+                prefer_cache=True,
+                token=token,
+                priority=RequestPriority.INTERACTIVE,
+            )
+
+        def _done(result: LocateResult | str) -> None:
+            if (
+                not self._request_is_current(req_id, settings, token=token)
                 or cache_path != self._cache_path
             ):
                 return
-            selected = self._expand_node_preserving_others(
-                resolved_node_id, select_planned_id=select_planned_id
-            )
-            if selected is not None:
-                self.locate_status_label.setText(status_prefix)
-            else:
-                self.locate_status_label.setText(
-                    "已读取 CAXA 路径，但未能在树视图挂载节点：%s" % (code or folder_path)
+            if isinstance(result, str):
+                selected = self._expand_node_preserving_others(
+                    result, select_planned_id=select_planned_id
                 )
+                if selected is not None:
+                    self.locate_status_label.setText(status_prefix)
+                else:
+                    self.locate_status_label.setText(
+                        "已读取 CAXA 路径，但未能在树视图挂载节点：%s" % label
+                    )
+                return
+            self._apply_locate_result(
+                result,
+                select_planned_id=select_planned_id,
+                status_prefix=status_prefix,
+                label=label,
+            )
 
         def _error(exc: Exception) -> None:
             if (
-                not self._request_is_current(req_id, settings)
+                not self._request_is_current(req_id, settings, token=token)
                 or cache_path != self._cache_path
             ):
+                return
+            if isinstance(exc, QueryCancelledError) or getattr(exc, "cancelled", False):
+                self.locate_status_label.setText("定位已取消")
                 return
             self.locate_status_label.setText("定位失败：%s" % exc)
 
@@ -2091,7 +2324,7 @@ class UploadDesignTreePanel(QFrame):
     # ------------------------------------------------------------------
 
     def _search_text_edited(self, text: str) -> None:
-        self._locate_request += 1
+        self._cancel_locate_requests()
         if text.strip():
             self.locate_status_label.setText("按回车或点击「搜索」查询 CAXA")
         else:
@@ -2103,53 +2336,66 @@ class UploadDesignTreePanel(QFrame):
             self._search_text_edited("")
             self.search_edit.setFocus()
             return
-        self._locate_request += 1
+        token = self._new_locate_token()
         request_id = self._locate_request
         try:
             settings = self._query_settings()
         except QueryServiceError as exc:
             self.locate_status_label.setText(str(exc))
             return
+        resolver, _loader, _locator = self._ensure_pipeline(settings)
         self.locate_status_label.setText("正在搜索 CAXA：%s…" % query)
 
-        def _worker() -> dict:
+        def _worker() -> PartSearchResult:
             service = self._service_instance()
             service.connect(settings)
-            return service.search_parts(query)
+            return resolver.search(
+                query, token=token, priority=RequestPriority.INTERACTIVE
+            )
 
         def _is_current() -> bool:
             return (
-                self._request_is_current(request_id, settings)
+                self._request_is_current(request_id, settings, token=token)
                 and self.search_edit.text().strip() == query
             )
 
-        def _done(result: dict) -> None:
+        def _done(result: PartSearchResult) -> None:
             if not _is_current():
                 return
-            matches = list(result.get("matches") or [])
-            if not matches:
+            if result.state == ReadState.CANCELLED:
+                self.locate_status_label.setText("搜索已取消")
+                return
+            if result.state == ReadState.ERROR:
+                err_msg = "；".join([*result.errors, *result.warnings]) or "搜索失败"
+                self.locate_status_label.setText("搜索 CAXA 失败：%s" % err_msg)
+                return
+            candidates = list(result.candidates or ())
+            if not candidates:
                 self.locate_status_label.setText("未找到匹配的 CAXA 零件：%s" % query)
                 return
-            parsed = query_logic.normalize_query_input(query)
-            field = "identity" if parsed["code"] else "name"
-            keyword = (parsed["code"] or parsed["name_query"]).casefold()
-            exact = [
-                row for row in matches
-                if str(row.get(field) or "").strip().casefold() == keyword
-            ]
-            if len(exact) == 1 or len(matches) == 1:
-                selected = (exact or matches)[0]
-            else:
-                dialog = PartSearchChoiceDialog(self, query, matches)
+
+            if result.parsed_code:
+                exact = result.exact_identity_matches()
+                if len(exact) > 1:
+                    self.locate_status_label.setText(
+                        "图号 %s 对应多个 Part，请先人工清理重复零件"
+                        % exact[0].identity
+                    )
+                    return
+
+            selected: PartSearchCandidate | None = result.unique_candidate
+            if selected is None:
+                legacy_matches = [c.to_legacy_dict() for c in candidates]
+                dialog = PartSearchChoiceDialog(self, query, legacy_matches)
                 accepted = dialog.exec() == QDialog.DialogCode.Accepted
                 if not _is_current():
                     return
                 if not accepted or not dialog.selected_identity:
                     self.locate_status_label.setText("已取消选择 CAXA 零件")
                     return
+                chosen_cf = dialog.selected_identity.strip().casefold()
                 same_code = [
-                    row for row in matches
-                    if row.get("identity") == dialog.selected_identity
+                    c for c in candidates if c.identity.strip().casefold() == chosen_cf
                 ]
                 if len(same_code) != 1:
                     self.locate_status_label.setText(
@@ -2158,19 +2404,30 @@ class UploadDesignTreePanel(QFrame):
                     )
                     return
                 selected = same_code[0]
-            code = str(selected["identity"])
+
+            code = selected.identity
             self._locate_and_select(
                 kind="part",
                 code=code,
-                part_id=int(selected.get("object_id") or 0),
+                part_id=int(selected.part_id or 0),
                 folder_path="",
                 select_planned_id="",
                 status_prefix="已定位 CAXA 零件：%s" % code,
+                intent=PathIntent.OWNER,
+                hints={
+                    "identity": code,
+                    "name": selected.name,
+                    "part_id": int(selected.part_id or 0),
+                },
             )
 
         def _error(exc: Exception) -> None:
-            if _is_current():
-                self.locate_status_label.setText("搜索 CAXA 失败：%s" % exc)
+            if not _is_current():
+                return
+            if isinstance(exc, QueryCancelledError) or getattr(exc, "cancelled", False):
+                self.locate_status_label.setText("搜索已取消")
+                return
+            self.locate_status_label.setText("搜索 CAXA 失败：%s" % exc)
 
         run_in_daemon(
             _worker,
@@ -2210,12 +2467,33 @@ class UploadDesignTreePanel(QFrame):
         if addable:
             code = drawing_bundle.normalize_code(row.get("identity"))
             obj_id = int(row.get("object_id") or 0)
+            node_id = str(row.get("node_id") or "")
+            series_name = ""
+            series_folder = ""
+            if self._cache is not None and node_id:
+                try:
+                    prod_ctx = self._cache.find_product_context_for_node(node_id)
+                    series_name = str(prod_ctx.get("product_name") or "").strip()
+                    series_folder = str(prod_ctx.get("folder_path") or "").strip()
+                except Exception:
+                    series_name = ""
+                    series_folder = ""
+            if not series_name or not series_folder:
+                data = row.get("data") or {}
+                if not series_name:
+                    series_name = str(data.get("product_name") or "").strip()
+                if not series_folder:
+                    paths = data.get("folder_paths") or []
+                    if paths:
+                        series_folder = str(paths[0] or "").strip()
             payload = {
                 "code": code,
                 "name": str(row.get("name") or "").strip(),
                 "object_id": obj_id,
                 "part_id": obj_id,
                 "kind": str(row.get("kind") or "part"),
+                "series_product_name": series_name,
+                "series_product_folder": series_folder,
             }
             action.triggered.connect(
                 lambda _checked=False, node=payload: self.addExternalNodesRequested.emit([node])
@@ -2254,14 +2532,23 @@ class UploadDesignTreePanel(QFrame):
             _restyle(self.design_tree.topLevelItem(idx))
 
     def hideEvent(self, event) -> None:  # noqa: N802
-        self._locate_request += 1
+        self._cancel_locate_requests()
         super().hideEvent(event)
 
     def shutdown(self) -> None:
         self._closed = True
         self._sync_request += 1
         self._child_request += 1
-        self._locate_request += 1
+        self._cancel_locate_requests()
+        if self._active_child_token is not None:
+            self._active_child_token.cancel()
+            self._active_child_token = None
+        if self._active_sync_token is not None:
+            self._active_sync_token.cancel()
+            self._active_sync_token = None
+        self._resolver = None
+        self._loader = None
+        self._locator = None
         service = self._service
         self._service = None
         if service is not None:

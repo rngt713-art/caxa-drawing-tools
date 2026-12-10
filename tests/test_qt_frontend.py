@@ -607,14 +607,15 @@ class QtFrontendTests(unittest.TestCase):
                 ok_child = _wait_until(
                     self.app,
                     lambda: (
-                        page._navigation is not None
+                        not page._lower_busy
+                        and page._navigation is not None
                         and page._navigation["part"]["identity"] == "01.QT.CHILD"
                     ),
                     timeout=5.0,
                 )
                 self.assertTrue(ok_child)
-                self.assertIsNotNone(page._lookup_cached_part(100, "01.QT.ROOT"))
-                self.assertIsNotNone(page._lookup_cached_part(101, "01.QT.CHILD"))
+                self.assertIsNotNone(page._lookup_resolved_context(100, "01.QT.ROOT"))
+                self.assertIsNotNone(page._lookup_resolved_context(101, "01.QT.CHILD"))
 
                 # Export package via service in fixture mode
                 summary = page._service_instance().export_drawings_package(
@@ -984,30 +985,8 @@ class QtFrontendTests(unittest.TestCase):
                 root_part = prod_item.child(0)
                 root_part.setExpanded(True)
 
-                # EAP fallback loads 2 pages (80/100) + load-more sentinel
-                batch1_ok = _wait_until(
-                    self.app,
-                    lambda: (
-                        not page._design_loading
-                        and root_part.childCount() == 81
-                    ),
-                    timeout=8.0,
-                )
-                self.assertTrue(
-                    batch1_ok,
-                    msg=f"childCount={root_part.childCount()} loading={page._design_loading} status={page.design_status_label.text()}",
-                )
-                root_node_id = (root_part.data(0, Qt.ItemDataRole.UserRole) or {}).get("node_id")
-                self.assertEqual(
-                    page._design_cache.node(root_node_id)["children_state"],
-                    "partial",
-                )
-                sentinel = root_part.child(root_part.childCount() - 1)
-                self.assertTrue((sentinel.data(0, Qt.ItemDataRole.UserRole) or {}).get("load_more"))
-
-                # Clicking sentinel loads remaining 20 items -> complete (100 children)
-                page._on_design_tree_clicked(sentinel, 0)
-                batch2_ok = _wait_until(
+                # EAP fallback pages through staging and atomically commits all 100 children
+                batch_ok = _wait_until(
                     self.app,
                     lambda: (
                         not page._design_loading
@@ -1015,7 +994,11 @@ class QtFrontendTests(unittest.TestCase):
                     ),
                     timeout=8.0,
                 )
-                self.assertTrue(batch2_ok)
+                self.assertTrue(
+                    batch_ok,
+                    msg=f"childCount={root_part.childCount()} loading={page._design_loading} status={page.design_status_label.text()}",
+                )
+                root_node_id = (root_part.data(0, Qt.ItemDataRole.UserRole) or {}).get("node_id")
                 self.assertEqual(
                     page._design_cache.node(root_node_id)["children_state"],
                     "complete",
@@ -1528,26 +1511,23 @@ class QtFrontendTests(unittest.TestCase):
                 self.assertTrue(_wait_until(self.app, lambda: prod_item.childCount() == 1 and not page._design_loading, timeout=5.0))
                 root_part = prod_item.child(0)
                 root_part.setExpanded(True)
-                self.assertTrue(_wait_until(self.app, lambda: not page._design_loading and root_part.childCount() == 81, timeout=8.0))
-
-                # Click load_more while page>=80 fails -> sentinel must be restored
-                fail_second_click["flag"] = True
-                sentinel = root_part.child(root_part.childCount() - 1)
-                page._on_design_tree_clicked(sentinel, 0)
-                self.assertTrue(_wait_until(self.app, lambda: not page._design_loading, timeout=5.0))
-                self.assertEqual(root_part.childCount(), 81)
-                restored_sentinel = root_part.child(root_part.childCount() - 1)
-                self.assertTrue((restored_sentinel.data(0, Qt.ItemDataRole.UserRole) or {}).get("load_more"))
-
-                # Partial cache restore via _load_design_cached_children(..., allow_partial=True) keeps load_more
-                self.assertTrue(page._load_design_cached_children(root_part, allow_partial=True))
-                self.assertEqual(root_part.childCount(), 81)
-                self.assertTrue((root_part.child(root_part.childCount() - 1).data(0, Qt.ItemDataRole.UserRole) or {}).get("load_more"))
-
-                # Retry after network recovers -> finishes all 95 items
-                fail_second_click["flag"] = False
-                page._on_design_tree_clicked(root_part.child(root_part.childCount() - 1), 0)
                 self.assertTrue(_wait_until(self.app, lambda: not page._design_loading and root_part.childCount() == 95, timeout=8.0))
+                root_nid = (root_part.data(0, Qt.ItemDataRole.UserRole) or {}).get("node_id")
+                self.assertEqual(page._design_cache.node(root_nid)["children_state"], "complete")
+
+                # Refresh mid-paging failure must preserve the 95-child active snapshot & mark stale
+                fail_second_click["flag"] = True
+                page._load_design_network_children(root_part)
+                self.assertTrue(_wait_until(self.app, lambda: not page._design_loading, timeout=5.0))
+                self.assertEqual(root_part.childCount(), 95)
+                self.assertEqual(page._design_cache.node(root_nid)["freshness"], "stale")
+                self.assertEqual(page._design_cache.node(root_nid)["children_state"], "complete")
+
+                # Retry after network recovers -> finishes and restores fresh state
+                fail_second_click["flag"] = False
+                page._load_design_network_children(root_part)
+                self.assertTrue(_wait_until(self.app, lambda: not page._design_loading and root_part.childCount() == 95, timeout=8.0))
+                self.assertEqual(page._design_cache.node(root_nid)["freshness"], "fresh")
             finally:
                 page.shutdown()
                 page.deleteLater()

@@ -1,20 +1,34 @@
-"""Persistent read-only cache for the CAXA product design tree."""
+"""Persistent read-only DesignTreeStore SQLite cache for the CAXA design tree."""
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import hashlib
 import json
 import os
+from pathlib import Path
 import sqlite3
 import threading
 import time
-from contextlib import contextmanager
-from pathlib import Path
-from typing import Iterable
+from typing import Any, Iterable, Protocol
+
+from part_context import (
+    CommitResult,
+    CommitStatus,
+    FreshnessState,
+    PathEdge,
+    ReferenceState,
+    canonical_account_key,
+    folder_path_key,
+    normalize_folder_path,
+    parse_optional_bool,
+    parse_reference_state,
+)
 
 
 ROOT_NODE_ID = "root"
 ROOT_NODE_LABEL = "产品大类"
+SCHEMA_VERSION = "3"
 _SQL_CHUNK_SIZE = 500
 
 SORT_MODES = (
@@ -31,6 +45,60 @@ _KIND_ORDER = {
     "product": 2,
     "part": 3,
 }
+
+
+def _text(value: Any) -> str:
+    return str(value or "").strip()
+
+
+def _normalize_folder_path(value: Any) -> str:
+    return normalize_folder_path(value)
+
+
+def _path_key(value: Any) -> str:
+    return folder_path_key(value)
+
+
+def folder_node_id(path: str) -> str:
+    return "folder:" + _path_key(path)
+
+
+def product_node_id(product_id: int, folder_path: str) -> str:
+    return "product:%s:%s" % (_path_key(folder_path), int(product_id))
+
+
+def part_edge_node_id(
+    parent_node_id: str, link_class_id: int, link_id: int
+) -> str:
+    cls = int(link_class_id or 1037)
+    return "part-edge:%s:%s:%s" % (parent_node_id, cls, int(link_id))
+
+
+def product_root_node_id(
+    product_node_id_value: str,
+    part_id: int,
+    *,
+    link_id: int = 0,
+    link_class_id: int = 0,
+) -> str:
+    lid = int(link_id or 0)
+    if lid > 0:
+        cls = int(link_class_id or 1012)
+        return "product-root:%s:%s:%s" % (product_node_id_value, cls, lid)
+    return "part:%s:%s" % (product_node_id_value, int(part_id))
+
+
+def part_node_id(
+    parent_node_id: str,
+    part_id: int,
+    *,
+    link_id: int = 0,
+    link_class_id: int = 0,
+) -> str:
+    lid = int(link_id or 0)
+    if lid > 0:
+        return part_edge_node_id(parent_node_id, link_class_id, lid)
+    return "part:%s:%s" % (parent_node_id, int(part_id))
 
 
 def sort_design_rows(rows: Iterable[dict], mode: str = "ascii_asc") -> list[dict]:
@@ -56,7 +124,6 @@ def sort_design_rows(rows: Iterable[dict], mode: str = "ascii_asc") -> list[dict
             if kind in ("folder", "product"):
                 return (name.casefold(), name, ident.casefold(), nid)
             return (ident.casefold(), ident, name.casefold(), name, nid)
-        # caxa_order
         if kind == "part":
             data = row.get("data") if isinstance(row.get("data"), dict) else {}
             raw_serial = data.get("serial_no", row.get("serial_no"))
@@ -82,34 +149,6 @@ def sort_design_rows(rows: Iterable[dict], mode: str = "ascii_asc") -> list[dict
         )
         ordered.extend(bucket)
     return ordered
-
-
-def _text(value) -> str:
-    return str(value or "").strip()
-
-
-def _normalize_folder_path(value) -> str:
-    return "/".join(
-        part.strip()
-        for part in _text(value).replace("\\", "/").split("/")
-        if part.strip()
-    )
-
-
-def _path_key(value) -> str:
-    return _normalize_folder_path(value).casefold()
-
-
-def folder_node_id(path: str) -> str:
-    return "folder:" + _path_key(path)
-
-
-def product_node_id(product_id: int, folder_path: str) -> str:
-    return "product:%s:%s" % (_path_key(folder_path), int(product_id))
-
-
-def part_node_id(parent_node_id: str, part_id: int) -> str:
-    return "part:%s:%s" % (parent_node_id, int(part_id))
 
 
 def default_design_tree_root() -> Path:
@@ -144,13 +183,126 @@ def account_cache_path(settings: dict, root=None) -> Path:
     return base / ("%s.sqlite3" % digest)
 
 
+class DesignTreeStore(Protocol):
+    """Typed store contract behind DesignTreeLoader and DesignTreeLocator."""
+
+    path: Path
+    account_key: str
+
+    def batch(self): ...
+    def node(self, node_id: str) -> dict | None: ...
+    def children(self, parent_id: str | None) -> list[dict]: ...
+    def has_children(self, node_id: str) -> bool: ...
+    def children_complete(self, node_id: str) -> bool: ...
+    def count(self) -> int: ...
+    def ancestor_path(self, node_id: str) -> list[dict]: ...
+    def folder_path_exists(self, path: str) -> bool: ...
+    def find_part_nodes(self, part_id: int) -> list[dict]: ...
+    def find_parts_by_identity(self, identity: str) -> list[dict]: ...
+    def all_folders(self) -> list[dict]: ...
+    def find_product_context_for_node(self, node_id: str) -> dict: ...
+    def meta(self, key: str, default: str = "") -> str: ...
+    def set_meta(self, key: str, value: str) -> None: ...
+    def is_stale(self, ttl_seconds: int = 86400) -> bool: ...
+    def replace_skeleton(
+        self,
+        folders: Iterable[dict],
+        products: Iterable[dict] | None = None,
+        *,
+        error: str = "",
+        preserve_products: bool | None = None,
+        source: str = "",
+        session_generation: int = 0,
+    ) -> dict: ...
+    def replace_folder_products(
+        self,
+        folder_node_id_value: str,
+        products: Iterable[dict],
+        *,
+        account_key: str = "",
+        cache_path: str | os.PathLike | None = None,
+        session_generation: int = 0,
+        source: str = "",
+    ) -> CommitResult: ...
+    def replace_product_roots(
+        self,
+        product_node_ids: Iterable[str],
+        parts: Iterable[dict],
+        *,
+        account_key: str = "",
+        cache_path: str | os.PathLike | None = None,
+        session_generation: int = 0,
+        source: str = "",
+    ) -> CommitResult: ...
+    def begin_children_generation(
+        self,
+        parent_node_id: str,
+        *,
+        account_key: str = "",
+        cache_path: str | os.PathLike | None = None,
+        session_generation: int = 0,
+        expected_parent_generation: int | None = None,
+    ) -> tuple[int, CommitResult]: ...
+    def stage_children_page(
+        self,
+        parent_node_id: str,
+        generation: int,
+        children: Iterable[dict],
+        *,
+        cursor_token: str = "",
+        next_cursor_token: str = "",
+        has_more: bool = False,
+        account_key: str = "",
+        cache_path: str | os.PathLike | None = None,
+        session_generation: int = 0,
+        source: str = "",
+    ) -> CommitResult: ...
+    def finalize_children_generation(
+        self,
+        parent_node_id: str,
+        generation: int,
+        *,
+        complete: bool = True,
+        total_count: int | None = None,
+        account_key: str = "",
+        cache_path: str | os.PathLike | None = None,
+        session_generation: int = 0,
+        source: str = "",
+    ) -> CommitResult: ...
+    def abort_children_generation(
+        self,
+        parent_node_id: str,
+        generation: int,
+        *,
+        mark_stale: bool = True,
+    ) -> None: ...
+    def upsert_path_skeleton(
+        self,
+        *,
+        folder_path: str,
+        product: dict,
+        chain_nodes: Iterable[dict],
+        edges: Iterable[PathEdge],
+        account_key: str = "",
+        cache_path: str | os.PathLike | None = None,
+        session_generation: int = 0,
+        source: str = "",
+    ) -> str: ...
+    def mark_stale_for_write(
+        self,
+        part_identities: Iterable[str] = (),
+        folder_paths: Iterable[str] = (),
+    ) -> list[str]: ...
+
+
 class DesignTreeCache:
-    """Small SQLite cache that never writes CAXA objects."""
+    """SQLite implementation of DesignTreeStore; derived read-only cache."""
 
     def __init__(self, path: str | os.PathLike, *, account_key: str = ""):
         self.path = Path(path)
-        self.account_key = account_key
+        self.account_key = canonical_account_key(account_key)
         self._local = threading.local()
+        self._next_gen_lock = threading.Lock()
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._ensure_schema()
 
@@ -196,6 +348,30 @@ class DesignTreeCache:
             connection.execute("PRAGMA busy_timeout=15000")
             connection.execute("PRAGMA journal_mode=WAL")
             connection.execute("PRAGMA synchronous=NORMAL")
+            existing_schema = ""
+            try:
+                has_meta = connection.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta'"
+                ).fetchone()
+                if has_meta is not None:
+                    row = connection.execute(
+                        "SELECT value FROM meta WHERE key='schema'"
+                    ).fetchone()
+                    existing_schema = str(row["value"]) if row else ""
+            except sqlite3.Error:
+                existing_schema = ""
+
+            if existing_schema and existing_schema != SCHEMA_VERSION:
+                # Derived cache: drop and rebuild cleanly on incompatible schema.
+                connection.executescript(
+                    """
+                    DROP TABLE IF EXISTS children_staging;
+                    DROP TABLE IF EXISTS staging_state;
+                    DROP TABLE IF EXISTS nodes;
+                    DELETE FROM meta;
+                    """
+                )
+
             connection.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS meta (
@@ -209,13 +385,26 @@ class DesignTreeCache:
                     object_id INTEGER NOT NULL DEFAULT 0,
                     identity TEXT NOT NULL DEFAULT '',
                     name TEXT NOT NULL DEFAULT '',
+                    display_path TEXT NOT NULL DEFAULT '',
                     reference INTEGER NOT NULL DEFAULT 0,
+                    reference_state TEXT NOT NULL DEFAULT 'owner',
+                    link_id INTEGER NOT NULL DEFAULT 0,
+                    link_class_id INTEGER NOT NULL DEFAULT 0,
+                    serial_no INTEGER,
                     sort_key TEXT NOT NULL DEFAULT '',
                     data_json TEXT NOT NULL DEFAULT '{}',
-                    updated_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL DEFAULT 0,
+                    loaded_at INTEGER NOT NULL DEFAULT 0,
+                    last_validated_at INTEGER NOT NULL DEFAULT 0,
+                    source TEXT NOT NULL DEFAULT '',
+                    freshness TEXT NOT NULL DEFAULT 'unknown',
+                    node_write_seq INTEGER NOT NULL DEFAULT 1,
+                    account_key TEXT NOT NULL DEFAULT '',
+                    session_generation INTEGER NOT NULL DEFAULT 0,
                     children_state TEXT NOT NULL DEFAULT 'unknown',
                     children_total INTEGER NOT NULL DEFAULT 0,
-                    children_updated_at INTEGER NOT NULL DEFAULT 0
+                    children_updated_at INTEGER NOT NULL DEFAULT 0,
+                    children_generation INTEGER NOT NULL DEFAULT 0
                 );
                 CREATE INDEX IF NOT EXISTS idx_nodes_parent
                     ON nodes(parent_id, kind, sort_key);
@@ -223,29 +412,78 @@ class DesignTreeCache:
                     ON nodes(kind, object_id);
                 CREATE INDEX IF NOT EXISTS idx_nodes_kind_identity
                     ON nodes(kind, identity COLLATE NOCASE);
+                CREATE TABLE IF NOT EXISTS children_staging (
+                    parent_node_id TEXT NOT NULL,
+                    generation INTEGER NOT NULL,
+                    account_key TEXT NOT NULL DEFAULT '',
+                    session_generation INTEGER NOT NULL DEFAULT 0,
+                    rel_node_id TEXT NOT NULL,
+                    object_id INTEGER NOT NULL,
+                    identity TEXT NOT NULL DEFAULT '',
+                    name TEXT NOT NULL DEFAULT '',
+                    reference_state TEXT NOT NULL DEFAULT 'unknown',
+                    link_id INTEGER NOT NULL DEFAULT 0,
+                    link_class_id INTEGER NOT NULL DEFAULT 0,
+                    serial_no INTEGER,
+                    data_json TEXT NOT NULL DEFAULT '{}',
+                    source TEXT NOT NULL DEFAULT '',
+                    updated_at INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (parent_node_id, generation, rel_node_id)
+                );
+                CREATE TABLE IF NOT EXISTS staging_state (
+                    parent_node_id TEXT PRIMARY KEY,
+                    generation INTEGER NOT NULL,
+                    account_key TEXT NOT NULL DEFAULT '',
+                    session_generation INTEGER NOT NULL DEFAULT 0,
+                    seen_cursors_json TEXT NOT NULL DEFAULT '[]',
+                    row_count INTEGER NOT NULL DEFAULT 0,
+                    updated_at INTEGER NOT NULL DEFAULT 0
+                );
                 """
             )
-            columns = {
-                row["name"]
-                for row in connection.execute("PRAGMA table_info(nodes)").fetchall()
-            }
-            for col_name, col_def in (
-                ("children_state", "TEXT NOT NULL DEFAULT 'unknown'"),
-                ("children_total", "INTEGER NOT NULL DEFAULT 0"),
-                ("children_updated_at", "INTEGER NOT NULL DEFAULT 0"),
-            ):
-                if col_name not in columns:
-                    connection.execute(
-                        "ALTER TABLE nodes ADD COLUMN %s %s" % (col_name, col_def)
-                    )
             connection.execute(
-                "INSERT OR IGNORE INTO meta(key, value) VALUES('schema', '2')"
+                "INSERT OR REPLACE INTO meta(key, value) VALUES('schema', ?)",
+                (SCHEMA_VERSION,),
             )
             if self.account_key:
                 connection.execute(
-                    "INSERT OR REPLACE INTO meta(key, value) VALUES(?, ?)",
-                    ("account_key", self.account_key),
+                    "INSERT OR REPLACE INTO meta(key, value) VALUES('account_key', ?)",
+                    (self.account_key,),
                 )
+
+    def _validate_scope(
+        self,
+        *,
+        account_key: str = "",
+        cache_path: str | os.PathLike | None = None,
+    ) -> CommitResult | None:
+        norm_acct = canonical_account_key(account_key)
+        if norm_acct and self.account_key and norm_acct != self.account_key:
+            return CommitResult(
+                status=CommitStatus.ACCOUNT_MISMATCH,
+                account_key=norm_acct,
+                cache_path=str(self.path),
+                reason="账号作用域不匹配：%s != %s" % (norm_acct, self.account_key),
+            )
+        if cache_path is not None:
+            try:
+                target = Path(cache_path).resolve()
+                current = self.path.resolve()
+                if target != current:
+                    return CommitResult(
+                        status=CommitStatus.ACCOUNT_MISMATCH,
+                        account_key=norm_acct or self.account_key,
+                        cache_path=str(cache_path),
+                        reason="缓存路径不匹配",
+                    )
+            except OSError:
+                return CommitResult(
+                    status=CommitStatus.ACCOUNT_MISMATCH,
+                    account_key=norm_acct or self.account_key,
+                    cache_path=str(cache_path),
+                    reason="无效缓存路径",
+                )
+        return None
 
     @staticmethod
     def _delete_by_ids_chunked(
@@ -299,6 +537,15 @@ class DesignTreeCache:
         if not isinstance(data, dict):
             data = {}
         keys = row.keys()
+        ref_state = (
+            parse_reference_state(row["reference_state"])
+            if "reference_state" in keys
+            else (
+                ReferenceState.BORROW
+                if bool(row["reference"])
+                else ReferenceState.OWNER
+            )
+        )
         return {
             "node_id": row["node_id"],
             "parent_id": row["parent_id"],
@@ -306,10 +553,40 @@ class DesignTreeCache:
             "object_id": int(row["object_id"] or 0),
             "identity": row["identity"],
             "name": row["name"],
-            "reference": bool(row["reference"]),
+            "display_path": str(row["display_path"] or "")
+            if "display_path" in keys
+            else "",
+            "reference": parse_optional_bool(ref_state)
+            if ref_state != ReferenceState.UNKNOWN
+            else bool(row["reference"]),
+            "reference_state": ref_state.value,
+            "link_id": int(row["link_id"] or 0) if "link_id" in keys else 0,
+            "link_class_id": int(row["link_class_id"] or 0)
+            if "link_class_id" in keys
+            else 0,
+            "serial_no": row["serial_no"] if "serial_no" in keys else None,
             "sort_key": row["sort_key"],
             "data": data,
             "updated_at": int(row["updated_at"] or 0),
+            "loaded_at": int(row["loaded_at"] or 0)
+            if "loaded_at" in keys
+            else int(row["updated_at"] or 0),
+            "last_validated_at": int(row["last_validated_at"] or 0)
+            if "last_validated_at" in keys
+            else int(row["updated_at"] or 0),
+            "source": str(row["source"] or "") if "source" in keys else "",
+            "freshness": str(row["freshness"] or "unknown")
+            if "freshness" in keys
+            else "unknown",
+            "node_write_seq": int(row["node_write_seq"] or 1)
+            if "node_write_seq" in keys
+            else 1,
+            "account_key": str(row["account_key"] or "")
+            if "account_key" in keys
+            else "",
+            "session_generation": int(row["session_generation"] or 0)
+            if "session_generation" in keys
+            else 0,
             "children_state": (
                 str(row["children_state"] or "unknown")
                 if "children_state" in keys
@@ -325,7 +602,107 @@ class DesignTreeCache:
                 if "children_updated_at" in keys
                 else 0
             ),
+            "children_generation": (
+                int(row["children_generation"] or 0)
+                if "children_generation" in keys
+                else 0
+            ),
         }
+
+    def _upsert_node(
+        self,
+        connection: sqlite3.Connection,
+        *,
+        node_id: str,
+        parent_id: str | None,
+        kind: str,
+        object_id: int,
+        identity: str,
+        name: str,
+        display_path: str = "",
+        reference_state: ReferenceState = ReferenceState.OWNER,
+        link_id: int = 0,
+        link_class_id: int = 0,
+        serial_no: int | None = None,
+        sort_key: str = "",
+        data: dict | None = None,
+        now: int = 0,
+        source: str = "",
+        freshness: FreshnessState = FreshnessState.FRESH,
+        session_generation: int = 0,
+        children_state: str = "unknown",
+        children_total: int = 0,
+        children_updated_at: int = 0,
+        children_generation: int | None = None,
+        preserve_children_meta: bool = False,
+        min_write_seq: int | None = None,
+    ) -> bool:
+        ts = now or int(time.time())
+        existing = connection.execute(
+            "SELECT node_write_seq, children_state, children_total, "
+            "children_updated_at, children_generation "
+            "FROM nodes WHERE node_id=?",
+            (node_id,),
+        ).fetchone()
+        if existing is not None and min_write_seq is not None:
+            if int(existing["node_write_seq"] or 0) > min_write_seq:
+                return False
+        next_seq = (int(existing["node_write_seq"] or 0) + 1) if existing else 1
+        final_cstate = children_state
+        final_ctotal = children_total
+        final_cupdated = children_updated_at
+        final_cgen = (
+            int(children_generation)
+            if children_generation is not None
+            else (int(existing["children_generation"] or 0) if existing else 0)
+        )
+        if preserve_children_meta and existing is not None:
+            final_cstate = str(existing["children_state"] or children_state)
+            final_ctotal = int(existing["children_total"] or children_total)
+            final_cupdated = int(
+                existing["children_updated_at"] or children_updated_at
+            )
+            final_cgen = int(existing["children_generation"] or final_cgen)
+        ref_int = 1 if reference_state == ReferenceState.BORROW else 0
+        payload = json.dumps(data or {}, ensure_ascii=False)
+        connection.execute(
+            "INSERT OR REPLACE INTO nodes("
+            "node_id,parent_id,kind,object_id,identity,name,display_path,"
+            "reference,reference_state,link_id,link_class_id,serial_no,sort_key,"
+            "data_json,updated_at,loaded_at,last_validated_at,source,freshness,"
+            "node_write_seq,account_key,session_generation,"
+            "children_state,children_total,children_updated_at,children_generation"
+            ") VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                node_id,
+                parent_id,
+                kind,
+                int(object_id or 0),
+                identity,
+                name,
+                display_path,
+                ref_int,
+                reference_state.value,
+                int(link_id or 0),
+                int(link_class_id or 0),
+                serial_no,
+                sort_key,
+                payload,
+                ts,
+                ts,
+                ts if freshness == FreshnessState.FRESH else 0,
+                source,
+                freshness.value,
+                next_seq,
+                self.account_key,
+                int(session_generation or 0),
+                final_cstate,
+                int(final_ctotal or 0),
+                int(final_cupdated or 0),
+                final_cgen,
+            ),
+        )
+        return True
 
     def node(self, node_id: str) -> dict | None:
         with self._connection() as connection:
@@ -447,6 +824,8 @@ class DesignTreeCache:
         with self._connection() as connection:
             connection.execute("BEGIN IMMEDIATE")
             try:
+                connection.execute("DELETE FROM children_staging")
+                connection.execute("DELETE FROM staging_state")
                 connection.execute("DELETE FROM nodes")
                 connection.execute(
                     "DELETE FROM meta "
@@ -465,6 +844,8 @@ class DesignTreeCache:
         *,
         error: str = "",
         preserve_products: bool | None = None,
+        source: str = "",
+        session_generation: int = 0,
     ) -> dict:
         now = int(time.time())
         folder_rows = [dict(value) for value in folders if isinstance(value, dict)]
@@ -487,35 +868,27 @@ class DesignTreeCache:
         with self._connection() as connection:
             connection.execute("BEGIN IMMEDIATE")
             try:
-                existing_root = connection.execute(
-                    "SELECT children_state, children_total, children_updated_at "
-                    "FROM nodes WHERE node_id=?",
-                    (ROOT_NODE_ID,),
-                ).fetchone()
-                connection.execute(
-                    "INSERT OR REPLACE INTO nodes("
-                    "node_id,parent_id,kind,object_id,identity,name,reference,"
-                    "sort_key,data_json,updated_at,children_state,children_total,children_updated_at"
-                    ") VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                    (
-                        ROOT_NODE_ID,
-                        None,
-                        "root",
-                        0,
-                        "",
-                        ROOT_NODE_LABEL,
-                        0,
-                        "",
-                        json.dumps({"kind": "root"}, ensure_ascii=False),
-                        now,
-                        "complete" if folder_rows else (
-                            existing_root["children_state"]
-                            if existing_root
-                            else "unknown"
-                        ),
-                        len(folder_rows),
-                        now,
-                    ),
+                self._upsert_node(
+                    connection,
+                    node_id=ROOT_NODE_ID,
+                    parent_id=None,
+                    kind="root",
+                    object_id=0,
+                    identity="",
+                    name=ROOT_NODE_LABEL,
+                    display_path="",
+                    sort_key="",
+                    data={"kind": "root"},
+                    now=now,
+                    source=source,
+                    freshness=FreshnessState.FRESH
+                    if folder_rows and not error
+                    else FreshnessState.STALE,
+                    session_generation=session_generation,
+                    children_state="complete" if folder_rows else "unknown",
+                    children_total=len(folder_rows),
+                    children_updated_at=now,
+                    preserve_children_meta=not folder_rows,
                 )
                 active_folder_ids = set()
                 for value in folder_rows:
@@ -533,35 +906,24 @@ class DesignTreeCache:
                     )
                     node_id = folder_node_id(path)
                     active_folder_ids.add(node_id)
-                    existing = connection.execute(
-                        "SELECT children_state, children_total, children_updated_at "
-                        "FROM nodes WHERE node_id=?",
-                        (node_id,),
-                    ).fetchone()
                     data = dict(value)
                     data.update({"kind": "folder", "path": path})
-                    connection.execute(
-                        "INSERT OR REPLACE INTO nodes("
-                        "node_id,parent_id,kind,object_id,identity,name,reference,"
-                        "sort_key,data_json,updated_at,children_state,children_total,children_updated_at"
-                        ") VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                        (
-                            node_id,
-                            parent_id,
-                            "folder",
-                            int(value.get("object_id") or 0),
-                            path,
-                            _text(value.get("name") or path.rsplit("/", 1)[-1]),
-                            0,
-                            path.casefold(),
-                            json.dumps(data, ensure_ascii=False),
-                            now,
-                            existing["children_state"] if existing else "unknown",
-                            int(existing["children_total"] or 0) if existing else 0,
-                            int(existing["children_updated_at"] or 0)
-                            if existing
-                            else 0,
-                        ),
+                    self._upsert_node(
+                        connection,
+                        node_id=node_id,
+                        parent_id=parent_id,
+                        kind="folder",
+                        object_id=int(value.get("object_id") or 0),
+                        identity=path,
+                        name=_text(value.get("name") or path.rsplit("/", 1)[-1]),
+                        display_path=path,
+                        sort_key=key,
+                        data=data,
+                        now=now,
+                        source=source,
+                        freshness=FreshnessState.FRESH,
+                        session_generation=session_generation,
+                        preserve_children_meta=True,
                     )
 
                 active_product_ids = set()
@@ -575,65 +937,49 @@ class DesignTreeCache:
                     ]:
                         norm = _normalize_folder_path(raw_path)
                         key = _path_key(norm)
-                        if key and key in known_paths and key not in {p[0] for p in raw_paths}:
+                        if (
+                            key
+                            and key in known_paths
+                            and key not in {p[0] for p in raw_paths}
+                        ):
                             raw_paths.append((key, norm))
                     if not raw_paths:
                         raw_paths = [("", "")]
                     for path_key, display_path in raw_paths:
                         node_id = product_node_id(product_id, path_key)
                         active_product_ids.add(node_id)
-                        existing = connection.execute(
-                            "SELECT children_state, children_total, children_updated_at "
-                            "FROM nodes WHERE node_id=?",
-                            (node_id,),
-                        ).fetchone()
                         data = dict(value)
                         data.update(
                             {
                                 "kind": "product",
                                 "product_id": product_id,
-                                "product_identity": _text(
-                                    value.get("identity")
-                                ),
+                                "product_identity": _text(value.get("identity")),
                                 "product_name": _text(value.get("name")),
-                                "folder_paths": (
-                                    [display_path] if display_path else []
-                                ),
+                                "folder_paths": [display_path]
+                                if display_path
+                                else [],
                             }
                         )
-                        connection.execute(
-                            "INSERT OR REPLACE INTO nodes("
-                            "node_id,parent_id,kind,object_id,identity,name,"
-                            "reference,sort_key,data_json,updated_at,"
-                            "children_state,children_total,children_updated_at"
-                            ") VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                            (
-                                node_id,
-                                folder_node_id(path_key)
-                                if path_key
-                                else ROOT_NODE_ID,
-                                "product",
-                                product_id,
-                                _text(value.get("identity")),
-                                _text(value.get("name")),
-                                0,
-                                (
-                                    _text(value.get("identity")).casefold()
-                                    + "|"
-                                    + _text(value.get("name")).casefold()
-                                ),
-                                json.dumps(data, ensure_ascii=False),
-                                now,
-                                existing["children_state"]
-                                if existing
-                                else "unknown",
-                                int(existing["children_total"] or 0)
-                                if existing
-                                else 0,
-                                int(existing["children_updated_at"] or 0)
-                                if existing
-                                else 0,
-                            ),
+                        self._upsert_node(
+                            connection,
+                            node_id=node_id,
+                            parent_id=folder_node_id(path_key)
+                            if path_key
+                            else ROOT_NODE_ID,
+                            kind="product",
+                            object_id=product_id,
+                            identity=_text(value.get("identity")),
+                            name=_text(value.get("name")),
+                            display_path=display_path,
+                            sort_key=_text(value.get("identity")).casefold()
+                            + "|"
+                            + _text(value.get("name")).casefold(),
+                            data=data,
+                            now=now,
+                            source=source,
+                            freshness=FreshnessState.FRESH,
+                            session_generation=session_generation,
+                            preserve_children_meta=True,
                         )
 
                 folder_rows_db = connection.execute(
@@ -705,7 +1051,17 @@ class DesignTreeCache:
         self,
         folder_node_id_value: str,
         products: Iterable[dict],
-    ) -> dict:
+        *,
+        account_key: str = "",
+        cache_path: str | os.PathLike | None = None,
+        session_generation: int = 0,
+        source: str = "",
+    ) -> CommitResult:
+        rejected = self._validate_scope(
+            account_key=account_key, cache_path=cache_path
+        )
+        if rejected is not None:
+            return rejected
         now = int(time.time())
         product_rows = [
             dict(value) for value in products if isinstance(value, dict)
@@ -714,59 +1070,61 @@ class DesignTreeCache:
         with self._connection() as connection:
             connection.execute("BEGIN IMMEDIATE")
             try:
+                parent_row = connection.execute(
+                    "SELECT display_path FROM nodes WHERE node_id=?",
+                    (folder_node_id_value,),
+                ).fetchone()
+                folder_display = (
+                    _text(parent_row["display_path"]) if parent_row else ""
+                )
+                folder_path_key_val = (
+                    ""
+                    if folder_node_id_value == ROOT_NODE_ID
+                    else folder_node_id_value.removeprefix("folder:")
+                )
                 connection.execute(
                     "DELETE FROM nodes WHERE parent_id=? AND kind='product'",
                     (folder_node_id_value,),
                 )
                 self._delete_orphans_recursive(connection)
-                folder_path_key = (
-                    ""
-                    if folder_node_id_value == ROOT_NODE_ID
-                    else folder_node_id_value.removeprefix("folder:")
-                )
                 for value in product_rows:
                     product_id = int(value.get("object_id") or 0)
                     if product_id <= 0:
                         continue
                     node_id = product_node_id(
                         product_id,
-                        folder_path_key,
+                        folder_path_key_val,
                     )
                     data = dict(value)
+                    paths_list = list(value.get("folder_paths") or [])
+                    if folder_display and not paths_list:
+                        paths_list = [folder_display]
                     data.update(
                         {
                             "kind": "product",
                             "product_id": product_id,
                             "product_identity": _text(value.get("identity")),
                             "product_name": _text(value.get("name")),
-                            "folder_paths": list(value.get("folder_paths") or []),
+                            "folder_paths": paths_list,
                         }
                     )
-                    connection.execute(
-                        "INSERT OR REPLACE INTO nodes("
-                        "node_id,parent_id,kind,object_id,identity,name,"
-                        "reference,sort_key,data_json,updated_at,"
-                        "children_state,children_total,children_updated_at"
-                        ") VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                        (
-                            node_id,
-                            folder_node_id_value,
-                            "product",
-                            product_id,
-                            _text(value.get("identity")),
-                            _text(value.get("name")),
-                            0,
-                            (
-                                _text(value.get("identity")).casefold()
-                                + "|"
-                                + _text(value.get("name")).casefold()
-                            ),
-                            json.dumps(data, ensure_ascii=False),
-                            now,
-                            "unknown",
-                            0,
-                            0,
-                        ),
+                    self._upsert_node(
+                        connection,
+                        node_id=node_id,
+                        parent_id=folder_node_id_value,
+                        kind="product",
+                        object_id=product_id,
+                        identity=_text(value.get("identity")),
+                        name=_text(value.get("name")),
+                        display_path=folder_display,
+                        sort_key=_text(value.get("identity")).casefold()
+                        + "|"
+                        + _text(value.get("name")).casefold(),
+                        data=data,
+                        now=now,
+                        source=source,
+                        freshness=FreshnessState.FRESH,
+                        session_generation=session_generation,
                     )
                     inserted_count += 1
                 subfolders_count = int(
@@ -777,7 +1135,7 @@ class DesignTreeCache:
                 )
                 connection.execute(
                     "UPDATE nodes SET children_state='complete', children_total=?, "
-                    "children_updated_at=? WHERE node_id=?",
+                    "children_updated_at=?, freshness='fresh' WHERE node_id=?",
                     (inserted_count + subfolders_count, now, folder_node_id_value),
                 )
                 connection.execute(
@@ -791,16 +1149,32 @@ class DesignTreeCache:
             except Exception:
                 connection.rollback()
                 raise
-        return {"products": inserted_count}
+        return CommitResult(
+            status=CommitStatus.COMMITTED,
+            account_key=self.account_key,
+            cache_path=str(self.path),
+            written_nodes=inserted_count,
+        )
 
     def replace_product_roots(
         self,
         product_node_ids: Iterable[str],
         parts: Iterable[dict],
-    ) -> dict:
+        *,
+        account_key: str = "",
+        cache_path: str | os.PathLike | None = None,
+        session_generation: int = 0,
+        source: str = "",
+    ) -> CommitResult:
+        rejected = self._validate_scope(
+            account_key=account_key, cache_path=cache_path
+        )
+        if rejected is not None:
+            return rejected
         now = int(time.time())
         product_nodes = [str(value) for value in product_node_ids]
         part_rows = [dict(value) for value in parts if isinstance(value, dict)]
+        written = 0
         with self._connection() as connection:
             connection.execute("BEGIN IMMEDIATE")
             try:
@@ -821,7 +1195,19 @@ class DesignTreeCache:
                         )
                         if part_id <= 0:
                             continue
-                        node_id = part_node_id(product_node, part_id)
+                        link_id = int(value.get("link_id") or 0)
+                        link_class_id = int(value.get("link_class_id") or 1012)
+                        ref_state = parse_reference_state(
+                            value.get("reference")
+                            if "reference" in value
+                            else False
+                        )
+                        node_id = product_root_node_id(
+                            product_node,
+                            part_id,
+                            link_id=link_id,
+                            link_class_id=link_class_id,
+                        )
                         data = dict(value)
                         data.update(
                             {
@@ -829,56 +1215,731 @@ class DesignTreeCache:
                                 "object_id": part_id,
                                 "identity": _text(value.get("identity")),
                                 "name": _text(value.get("name")),
+                                "link_id": link_id,
+                                "link_class_id": link_class_id if link_id else 0,
+                                "reference_state": ref_state.value,
                             }
                         )
-                        connection.execute(
-                            "INSERT OR REPLACE INTO nodes("
-                            "node_id,parent_id,kind,object_id,identity,name,"
-                            "reference,sort_key,data_json,updated_at,"
-                            "children_state,children_total,children_updated_at"
-                            ") VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                            (
-                                node_id,
-                                product_node,
-                                "part",
-                                part_id,
-                                _text(value.get("identity")),
-                                _text(value.get("name")),
-                                0,
-                                (
-                                    _text(value.get("identity")).casefold()
-                                    + "|"
-                                    + _text(value.get("name")).casefold()
-                                ),
-                                json.dumps(data, ensure_ascii=False),
-                                now,
-                                "unknown",
-                                0,
-                                0,
-                            ),
+                        self._upsert_node(
+                            connection,
+                            node_id=node_id,
+                            parent_id=product_node,
+                            kind="part",
+                            object_id=part_id,
+                            identity=_text(value.get("identity")),
+                            name=_text(value.get("name")),
+                            reference_state=ref_state,
+                            link_id=link_id,
+                            link_class_id=link_class_id if link_id else 0,
+                            sort_key=_text(value.get("identity")).casefold()
+                            + "|"
+                            + _text(value.get("name")).casefold(),
+                            data=data,
+                            now=now,
+                            source=source,
+                            freshness=FreshnessState.FRESH,
+                            session_generation=session_generation,
                         )
                         inserted_count += 1
+                        written += 1
                     connection.execute(
                         "UPDATE nodes SET children_state='complete', "
-                        "children_total=?, children_updated_at=? WHERE node_id=?",
+                        "children_total=?, children_updated_at=?, freshness='fresh' "
+                        "WHERE node_id=?",
                         (inserted_count, now, product_node),
                     )
                 connection.commit()
             except Exception:
                 connection.rollback()
                 raise
-        return {"product_nodes": len(product_nodes), "parts": len(part_rows)}
+        return CommitResult(
+            status=CommitStatus.COMMITTED,
+            account_key=self.account_key,
+            cache_path=str(self.path),
+            written_nodes=written,
+        )
+
+    def _next_generation_locked(
+        self, connection: sqlite3.Connection, parent_node_id: str
+    ) -> int:
+        row_node = connection.execute(
+            "SELECT children_generation FROM nodes WHERE node_id=?",
+            (parent_node_id,),
+        ).fetchone()
+        row_stage = connection.execute(
+            "SELECT generation FROM staging_state WHERE parent_node_id=?",
+            (parent_node_id,),
+        ).fetchone()
+        cur_node_gen = int(row_node["children_generation"] or 0) if row_node else 0
+        cur_stage_gen = int(row_stage["generation"] or 0) if row_stage else 0
+        return max(cur_node_gen, cur_stage_gen) + 1
+
+    def begin_children_generation(
+        self,
+        parent_node_id: str,
+        *,
+        account_key: str = "",
+        cache_path: str | os.PathLike | None = None,
+        session_generation: int = 0,
+        expected_parent_generation: int | None = None,
+    ) -> tuple[int, CommitResult]:
+        rejected = self._validate_scope(
+            account_key=account_key, cache_path=cache_path
+        )
+        if rejected is not None:
+            return (0, rejected)
+        now = int(time.time())
+        with self._next_gen_lock:
+            with self._connection() as connection:
+                connection.execute("BEGIN IMMEDIATE")
+                try:
+                    parent = connection.execute(
+                        "SELECT children_generation FROM nodes WHERE node_id=?",
+                        (parent_node_id,),
+                    ).fetchone()
+                    if parent is None:
+                        connection.rollback()
+                        return (
+                            0,
+                            CommitResult(
+                                status=CommitStatus.INCOMPLETE,
+                                reason="父节点不存在：%s" % parent_node_id,
+                            ),
+                        )
+                    if (
+                        expected_parent_generation is not None
+                        and int(parent["children_generation"] or 0)
+                        != expected_parent_generation
+                    ):
+                        connection.rollback()
+                        return (
+                            0,
+                            CommitResult(
+                                status=CommitStatus.REJECTED_STALE,
+                                reason="父节点 children_generation 已变化",
+                            ),
+                        )
+                    new_gen = self._next_generation_locked(
+                        connection, parent_node_id
+                    )
+                    connection.execute(
+                        "DELETE FROM children_staging WHERE parent_node_id=?",
+                        (parent_node_id,),
+                    )
+                    connection.execute(
+                        "INSERT OR REPLACE INTO staging_state("
+                        "parent_node_id, generation, account_key, session_generation, "
+                        "seen_cursors_json, row_count, updated_at"
+                        ") VALUES(?,?,?,?,?,?,?)",
+                        (
+                            parent_node_id,
+                            new_gen,
+                            canonical_account_key(account_key)
+                            or self.account_key,
+                            int(session_generation or 0),
+                            "[]",
+                            0,
+                            now,
+                        ),
+                    )
+                    connection.commit()
+                    return (
+                        new_gen,
+                        CommitResult(
+                            status=CommitStatus.COMMITTED,
+                            account_key=self.account_key,
+                            cache_path=str(self.path),
+                            generation=new_gen,
+                        ),
+                    )
+                except Exception:
+                    connection.rollback()
+                    raise
+
+    def stage_children_page(
+        self,
+        parent_node_id: str,
+        generation: int,
+        children: Iterable[dict],
+        *,
+        cursor_token: str = "",
+        next_cursor_token: str = "",
+        has_more: bool = False,
+        account_key: str = "",
+        cache_path: str | os.PathLike | None = None,
+        session_generation: int = 0,
+        source: str = "",
+    ) -> CommitResult:
+        rejected = self._validate_scope(
+            account_key=account_key, cache_path=cache_path
+        )
+        if rejected is not None:
+            return rejected
+        if has_more and next_cursor_token and next_cursor_token == cursor_token:
+            return CommitResult(
+                status=CommitStatus.INCOMPLETE,
+                generation=generation,
+                reason="分页游标未前进",
+            )
+        rows = [dict(v) for v in children if isinstance(v, dict)]
+        now = int(time.time())
+        with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                st = connection.execute(
+                    "SELECT generation, account_key, session_generation, seen_cursors_json "
+                    "FROM staging_state WHERE parent_node_id=?",
+                    (parent_node_id,),
+                ).fetchone()
+                if st is None or int(st["generation"]) != int(generation):
+                    connection.rollback()
+                    return CommitResult(
+                        status=CommitStatus.REJECTED_STALE,
+                        generation=generation,
+                        reason="staging generation 已过期或被新刷新替代",
+                    )
+                expected_acct = str(st["account_key"] or "")
+                given_acct = (
+                    canonical_account_key(account_key) or self.account_key
+                )
+                if expected_acct and given_acct and expected_acct != given_acct:
+                    connection.rollback()
+                    return CommitResult(
+                        status=CommitStatus.ACCOUNT_MISMATCH,
+                        generation=generation,
+                        reason="staging account_key 不匹配",
+                    )
+                if (
+                    int(session_generation or 0) > 0
+                    and int(st["session_generation"] or 0) > 0
+                    and int(session_generation) != int(st["session_generation"])
+                ):
+                    connection.rollback()
+                    return CommitResult(
+                        status=CommitStatus.REJECTED_STALE,
+                        generation=generation,
+                        reason="session_generation 已变化",
+                    )
+
+                seen_cursors = json.loads(st["seen_cursors_json"] or "[]")
+                if cursor_token and cursor_token not in seen_cursors:
+                    seen_cursors.append(cursor_token)
+
+                written = 0
+                for value in rows:
+                    child_id = int(
+                        value.get("child_id")
+                        or value.get("sub_id")
+                        or value.get("object_id")
+                        or 0
+                    )
+                    if child_id <= 0:
+                        continue
+                    link_id = int(value.get("link_id") or 0)
+                    link_class_id = int(value.get("link_class_id") or 1037)
+                    rel_node_id = part_node_id(
+                        parent_node_id,
+                        child_id,
+                        link_id=link_id,
+                        link_class_id=link_class_id,
+                    )
+                    ref_state = parse_reference_state(
+                        value.get("reference_state")
+                        if value.get("reference_state") is not None
+                        else value.get("reference")
+                    )
+                    identity = _text(
+                        value.get("child_identity") or value.get("identity")
+                    )
+                    name = _text(value.get("child_name") or value.get("name"))
+                    raw_serial = value.get("serial_no", value.get("serial"))
+                    try:
+                        serial_no = (
+                            int(raw_serial) if raw_serial is not None else None
+                        )
+                    except (TypeError, ValueError):
+                        serial_no = None
+                    payload = dict(value)
+                    payload.update(
+                        {
+                            "kind": "part",
+                            "object_id": child_id,
+                            "identity": identity,
+                            "name": name,
+                            "link_id": link_id,
+                            "link_class_id": link_class_id if link_id else 0,
+                            "reference_state": ref_state.value,
+                            "reference": parse_optional_bool(ref_state)
+                            if ref_state != ReferenceState.UNKNOWN
+                            else None,
+                        }
+                    )
+                    connection.execute(
+                        "INSERT OR REPLACE INTO children_staging("
+                        "parent_node_id, generation, account_key, session_generation, "
+                        "rel_node_id, object_id, identity, name, reference_state, "
+                        "link_id, link_class_id, serial_no, data_json, source, updated_at"
+                        ") VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        (
+                            parent_node_id,
+                            int(generation),
+                            expected_acct,
+                            int(st["session_generation"] or 0),
+                            rel_node_id,
+                            child_id,
+                            identity,
+                            name,
+                            ref_state.value,
+                            link_id,
+                            link_class_id if link_id else 0,
+                            serial_no,
+                            json.dumps(payload, ensure_ascii=False),
+                            source,
+                            now,
+                        ),
+                    )
+                    written += 1
+
+                total_staged = int(
+                    connection.execute(
+                        "SELECT COUNT(*) FROM children_staging "
+                        "WHERE parent_node_id=? AND generation=?",
+                        (parent_node_id, int(generation)),
+                    ).fetchone()[0]
+                )
+                connection.execute(
+                    "UPDATE staging_state SET seen_cursors_json=?, row_count=?, updated_at=? "
+                    "WHERE parent_node_id=? AND generation=?",
+                    (
+                        json.dumps(seen_cursors),
+                        total_staged,
+                        now,
+                        parent_node_id,
+                        int(generation),
+                    ),
+                )
+                connection.commit()
+            except Exception:
+                connection.rollback()
+                raise
+        return CommitResult(
+            status=CommitStatus.COMMITTED,
+            account_key=self.account_key,
+            cache_path=str(self.path),
+            generation=generation,
+            written_nodes=written,
+        )
+
+    def finalize_children_generation(
+        self,
+        parent_node_id: str,
+        generation: int,
+        *,
+        complete: bool = True,
+        total_count: int | None = None,
+        account_key: str = "",
+        cache_path: str | os.PathLike | None = None,
+        session_generation: int = 0,
+        source: str = "",
+    ) -> CommitResult:
+        rejected = self._validate_scope(
+            account_key=account_key, cache_path=cache_path
+        )
+        if rejected is not None:
+            return rejected
+        if not complete:
+            self.abort_children_generation(
+                parent_node_id, generation, mark_stale=True
+            )
+            return CommitResult(
+                status=CommitStatus.INCOMPLETE,
+                generation=generation,
+                reason="非完整读取禁止切换 active snapshot",
+            )
+        now = int(time.time())
+        with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                st = connection.execute(
+                    "SELECT generation, account_key, session_generation "
+                    "FROM staging_state WHERE parent_node_id=?",
+                    (parent_node_id,),
+                ).fetchone()
+                if st is None or int(st["generation"]) != int(generation):
+                    connection.rollback()
+                    return CommitResult(
+                        status=CommitStatus.REJECTED_STALE,
+                        generation=generation,
+                        reason="staging generation 不存在或已被 supersede",
+                    )
+                if (
+                    int(session_generation or 0) > 0
+                    and int(st["session_generation"] or 0) > 0
+                    and int(session_generation) != int(st["session_generation"])
+                ):
+                    connection.rollback()
+                    return CommitResult(
+                        status=CommitStatus.REJECTED_STALE,
+                        generation=generation,
+                        reason="session_generation 已变化",
+                    )
+                parent_row = connection.execute(
+                    "SELECT children_generation FROM nodes WHERE node_id=?",
+                    (parent_node_id,),
+                ).fetchone()
+                if parent_row is None or int(parent_row["children_generation"] or 0) >= int(generation):
+                    connection.rollback()
+                    return CommitResult(
+                        status=CommitStatus.REJECTED_STALE,
+                        generation=generation,
+                        reason="已有更新的 active children_generation",
+                    )
+
+                staged = connection.execute(
+                    "SELECT * FROM children_staging "
+                    "WHERE parent_node_id=? AND generation=?",
+                    (parent_node_id, int(generation)),
+                ).fetchall()
+                staged_ids = {str(r["rel_node_id"]) for r in staged}
+
+                existing_children = connection.execute(
+                    "SELECT node_id FROM nodes WHERE parent_id=?",
+                    (parent_node_id,),
+                ).fetchall()
+                removed_ids = [
+                    str(r["node_id"])
+                    for r in existing_children
+                    if str(r["node_id"]) not in staged_ids
+                ]
+                if removed_ids:
+                    self._delete_subtree(connection, removed_ids)
+
+                for r in staged:
+                    data = json.loads(r["data_json"] or "{}")
+                    has_children_hint = data.get("has_children")
+                    c_state = "complete" if has_children_hint is False else "unknown"
+                    c_updated = now if has_children_hint is False else 0
+                    self._upsert_node(
+                        connection,
+                        node_id=str(r["rel_node_id"]),
+                        parent_id=parent_node_id,
+                        kind="part",
+                        object_id=int(r["object_id"]),
+                        identity=str(r["identity"]),
+                        name=str(r["name"]),
+                        reference_state=parse_reference_state(
+                            r["reference_state"]
+                        ),
+                        link_id=int(r["link_id"] or 0),
+                        link_class_id=int(r["link_class_id"] or 0),
+                        serial_no=r["serial_no"],
+                        sort_key=str(r["identity"]).casefold()
+                        + "|"
+                        + str(r["name"]).casefold(),
+                        data=data,
+                        now=now,
+                        source=source or str(r["source"] or ""),
+                        freshness=FreshnessState.FRESH,
+                        session_generation=int(st["session_generation"] or 0),
+                        children_state=c_state,
+                        children_total=0,
+                        children_updated_at=c_updated,
+                        preserve_children_meta=(has_children_hint is not False),
+                    )
+
+                total = len(staged) if total_count is None else int(total_count)
+                connection.execute(
+                    "UPDATE nodes SET children_state='complete', children_total=?, "
+                    "children_updated_at=?, children_generation=?, freshness='fresh' "
+                    "WHERE node_id=?",
+                    (total, now, int(generation), parent_node_id),
+                )
+                connection.execute(
+                    "DELETE FROM children_staging WHERE parent_node_id=?",
+                    (parent_node_id,),
+                )
+                connection.execute(
+                    "DELETE FROM staging_state WHERE parent_node_id=?",
+                    (parent_node_id,),
+                )
+                connection.commit()
+            except Exception:
+                connection.rollback()
+                raise
+        return CommitResult(
+            status=CommitStatus.COMMITTED,
+            account_key=self.account_key,
+            cache_path=str(self.path),
+            generation=generation,
+            written_nodes=len(staged),
+        )
+
+    def abort_children_generation(
+        self,
+        parent_node_id: str,
+        generation: int,
+        *,
+        mark_stale: bool = True,
+    ) -> None:
+        with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                st = connection.execute(
+                    "SELECT generation FROM staging_state WHERE parent_node_id=?",
+                    (parent_node_id,),
+                ).fetchone()
+                if st is not None and int(st["generation"]) == int(generation):
+                    connection.execute(
+                        "DELETE FROM children_staging "
+                        "WHERE parent_node_id=? AND generation=?",
+                        (parent_node_id, int(generation)),
+                    )
+                    connection.execute(
+                        "DELETE FROM staging_state WHERE parent_node_id=?",
+                        (parent_node_id,),
+                    )
+                if mark_stale:
+                    connection.execute(
+                        "UPDATE nodes SET freshness='stale' WHERE node_id=?",
+                        (parent_node_id,),
+                    )
+                connection.commit()
+            except Exception:
+                connection.rollback()
+                raise
+
+    def upsert_path_skeleton(
+        self,
+        *,
+        folder_path: str,
+        product: dict,
+        chain_nodes: Iterable[dict],
+        edges: Iterable[PathEdge],
+        account_key: str = "",
+        cache_path: str | os.PathLike | None = None,
+        session_generation: int = 0,
+        source: str = "",
+    ) -> str:
+        """Persist only the nodes needed along a validated DesignPath.
+
+        Ancestors keep ``children_state='unknown'`` or ``'partial'`` unless already
+        complete so expanding them later still lazy-loads full sibling sets.
+        """
+        rejected = self._validate_scope(
+            account_key=account_key, cache_path=cache_path
+        )
+        if rejected is not None:
+            return ""
+        now = int(time.time())
+        norm_folder = _normalize_folder_path(folder_path)
+        chain_list = [dict(n) for n in chain_nodes if isinstance(n, dict)]
+        edge_list = list(edges)
+
+        with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                if (
+                    connection.execute(
+                        "SELECT 1 FROM nodes WHERE node_id=?", (ROOT_NODE_ID,)
+                    ).fetchone()
+                    is None
+                ):
+                    self._upsert_node(
+                        connection,
+                        node_id=ROOT_NODE_ID,
+                        parent_id=None,
+                        kind="root",
+                        object_id=0,
+                        identity="",
+                        name=ROOT_NODE_LABEL,
+                        data={"kind": "root"},
+                        now=now,
+                        source=source,
+                        freshness=FreshnessState.STALE,
+                        session_generation=session_generation,
+                        children_state="partial",
+                    )
+
+                parent_nid = ROOT_NODE_ID
+                if norm_folder:
+                    parts: list[str] = []
+                    for seg in norm_folder.split("/"):
+                        parts.append(seg)
+                        cur_path = "/".join(parts)
+                        fid = folder_node_id(cur_path)
+                        self._upsert_node(
+                            connection,
+                            node_id=fid,
+                            parent_id=parent_nid,
+                            kind="folder",
+                            object_id=0,
+                            identity=cur_path,
+                            name=seg,
+                            display_path=cur_path,
+                            sort_key=_path_key(cur_path),
+                            data={
+                                "kind": "folder",
+                                "path": cur_path,
+                                "name": seg,
+                            },
+                            now=now,
+                            source=source,
+                            freshness=FreshnessState.FRESH,
+                            session_generation=session_generation,
+                            children_state="partial",
+                            preserve_children_meta=True,
+                        )
+                        parent_nid = fid
+
+                product_id = int(
+                    product.get("product_id") or product.get("object_id") or 0
+                )
+                target_nid = parent_nid
+                if product_id > 0:
+                    prod_ident = _text(
+                        product.get("product_identity")
+                        or product.get("identity")
+                    )
+                    prod_name = _text(
+                        product.get("product_name") or product.get("name")
+                    )
+                    prod_nid = product_node_id(product_id, norm_folder)
+                    self._upsert_node(
+                        connection,
+                        node_id=prod_nid,
+                        parent_id=parent_nid,
+                        kind="product",
+                        object_id=product_id,
+                        identity=prod_ident,
+                        name=prod_name,
+                        display_path=norm_folder,
+                        sort_key=prod_ident.casefold()
+                        + "|"
+                        + prod_name.casefold(),
+                        data={
+                            "kind": "product",
+                            "product_id": product_id,
+                            "product_identity": prod_ident,
+                            "product_name": prod_name,
+                            "folder_paths": [norm_folder]
+                            if norm_folder
+                            else [],
+                        },
+                        now=now,
+                        source=source,
+                        freshness=FreshnessState.FRESH,
+                        session_generation=session_generation,
+                        children_state="partial",
+                        preserve_children_meta=True,
+                    )
+                    target_nid = prod_nid
+
+                if chain_list:
+                    root_info = chain_list[0]
+                    root_part_id = int(root_info.get("object_id") or 0)
+                    root_edge = next(
+                        (
+                            e
+                            for e in edge_list
+                            if e.parent_kind == "product"
+                            and e.child_id == root_part_id
+                        ),
+                        None,
+                    )
+                    root_nid = product_root_node_id(
+                        target_nid,
+                        root_part_id,
+                        link_id=root_edge.link_id if root_edge else int(root_info.get("link_id") or 0),
+                        link_class_id=root_edge.link_class_id if root_edge else int(root_info.get("link_class_id") or 1012),
+                    )
+                    root_ident = _text(root_info.get("identity"))
+                    root_name = _text(root_info.get("name"))
+                    self._upsert_node(
+                        connection,
+                        node_id=root_nid,
+                        parent_id=target_nid,
+                        kind="part",
+                        object_id=root_part_id,
+                        identity=root_ident,
+                        name=root_name,
+                        reference_state=root_edge.reference_state
+                        if root_edge
+                        else ReferenceState.OWNER,
+                        link_id=root_edge.link_id if root_edge else int(root_info.get("link_id") or 0),
+                        link_class_id=root_edge.link_class_id if root_edge else int(root_info.get("link_class_id") or 0),
+                        sort_key=root_ident.casefold() + "|" + root_name.casefold(),
+                        data={
+                            "kind": "part",
+                            "object_id": root_part_id,
+                            "identity": root_ident,
+                            "name": root_name,
+                        },
+                        now=now,
+                        source=source,
+                        freshness=FreshnessState.FRESH,
+                        session_generation=session_generation,
+                        children_state="unknown",
+                        preserve_children_meta=True,
+                    )
+                    target_nid = root_nid
+
+                    part_edges = [
+                        e for e in edge_list if e.parent_kind == "part"
+                    ]
+                    for edge in part_edges:
+                        child_nid = part_node_id(
+                            target_nid,
+                            edge.child_id,
+                            link_id=edge.link_id,
+                            link_class_id=edge.link_class_id,
+                        )
+                        c_ident = _text(edge.child_identity)
+                        c_name = _text(edge.child_name)
+                        self._upsert_node(
+                            connection,
+                            node_id=child_nid,
+                            parent_id=target_nid,
+                            kind="part",
+                            object_id=edge.child_id,
+                            identity=c_ident,
+                            name=c_name,
+                            reference_state=edge.reference_state,
+                            link_id=edge.link_id,
+                            link_class_id=edge.link_class_id,
+                            serial_no=edge.serial_no,
+                            sort_key=c_ident.casefold() + "|" + c_name.casefold(),
+                            data={
+                                "kind": "part",
+                                "object_id": edge.child_id,
+                                "identity": c_ident,
+                                "name": c_name,
+                                "link_id": edge.link_id,
+                                "link_class_id": edge.link_class_id,
+                                "reference_state": edge.reference_state.value,
+                                "reference": parse_optional_bool(
+                                    edge.reference_state
+                                ),
+                            },
+                            now=now,
+                            source=source,
+                            freshness=FreshnessState.FRESH,
+                            session_generation=session_generation,
+                            children_state="unknown",
+                            preserve_children_meta=True,
+                        )
+                        target_nid = child_nid
+
+                connection.commit()
+            except Exception:
+                connection.rollback()
+                raise
+        return target_nid
 
     def merge_precheck_machine_nodes(
         self,
         machine_products: Iterable[dict],
     ) -> dict:
-        """Merge precheck-confirmed machine folders/products/parts into the cache.
-
-        The merge is additive: existing sibling products and root parts are kept.
-        Newly seeded containers are marked ``partial`` so normal lazy loading
-        still fetches the complete sibling set from CAXA when expanded.
-        """
+        """Merge precheck-confirmed machine folders/products/parts into the cache."""
         rows = [
             dict(value)
             for value in (machine_products or ())
@@ -890,32 +1951,25 @@ class DesignTreeCache:
         with self._connection() as connection:
             connection.execute("BEGIN IMMEDIATE")
             try:
-                root = connection.execute(
-                    "SELECT 1 FROM nodes WHERE node_id=?",
-                    (ROOT_NODE_ID,),
-                ).fetchone()
-                if root is None:
+                if (
                     connection.execute(
-                        "INSERT INTO nodes("
-                        "node_id,parent_id,kind,object_id,identity,name,reference,"
-                        "sort_key,data_json,updated_at,children_state,children_total,"
-                        "children_updated_at"
-                        ") VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                        (
-                            ROOT_NODE_ID,
-                            None,
-                            "root",
-                            0,
-                            "",
-                            ROOT_NODE_LABEL,
-                            0,
-                            "",
-                            json.dumps({"kind": "root"}, ensure_ascii=False),
-                            now,
-                            "partial",
-                            0,
-                            0,
-                        ),
+                        "SELECT 1 FROM nodes WHERE node_id=?", (ROOT_NODE_ID,)
+                    ).fetchone()
+                    is None
+                ):
+                    self._upsert_node(
+                        connection,
+                        node_id=ROOT_NODE_ID,
+                        parent_id=None,
+                        kind="root",
+                        object_id=0,
+                        identity="",
+                        name=ROOT_NODE_LABEL,
+                        data={"kind": "root"},
+                        now=now,
+                        source="precheck",
+                        freshness=FreshnessState.STALE,
+                        children_state="partial",
                     )
 
                 def ensure_folder_path(raw_path) -> str:
@@ -928,37 +1982,32 @@ class DesignTreeCache:
                         parts.append(part)
                         current_path = "/".join(parts)
                         node_id = folder_node_id(current_path)
-                        existing = connection.execute(
-                            "SELECT 1 FROM nodes WHERE node_id=?",
-                            (node_id,),
-                        ).fetchone()
-                        if existing is None:
-                            data = {
-                                "kind": "folder",
-                                "path": current_path,
-                                "name": part,
-                            }
+                        if (
                             connection.execute(
-                                "INSERT INTO nodes("
-                                "node_id,parent_id,kind,object_id,identity,name,"
-                                "reference,sort_key,data_json,updated_at,"
-                                "children_state,children_total,children_updated_at"
-                                ") VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                                (
-                                    node_id,
-                                    parent_id,
-                                    "folder",
-                                    0,
-                                    current_path,
-                                    part,
-                                    0,
-                                    current_path.casefold(),
-                                    json.dumps(data, ensure_ascii=False),
-                                    now,
-                                    "partial",
-                                    0,
-                                    0,
-                                ),
+                                "SELECT 1 FROM nodes WHERE node_id=?",
+                                (node_id,),
+                            ).fetchone()
+                            is None
+                        ):
+                            self._upsert_node(
+                                connection,
+                                node_id=node_id,
+                                parent_id=parent_id,
+                                kind="folder",
+                                object_id=0,
+                                identity=current_path,
+                                name=part,
+                                display_path=current_path,
+                                sort_key=current_path.casefold(),
+                                data={
+                                    "kind": "folder",
+                                    "path": current_path,
+                                    "name": part,
+                                },
+                                now=now,
+                                source="precheck",
+                                freshness=FreshnessState.STALE,
+                                children_state="partial",
                             )
                             counts["folders"] += 1
                         parent_id = node_id
@@ -986,11 +2035,6 @@ class DesignTreeCache:
                         continue
 
                     product_node = product_node_id(product_id, folder_path)
-                    existing_product = connection.execute(
-                        "SELECT children_state, children_total, children_updated_at "
-                        "FROM nodes WHERE node_id=?",
-                        (product_node,),
-                    ).fetchone()
                     product_identity = _text(
                         value.get("identity") or value.get("code")
                     )
@@ -1007,53 +2051,36 @@ class DesignTreeCache:
                             "folder_paths": [folder_path],
                         }
                     )
-                    connection.execute(
-                        "INSERT OR REPLACE INTO nodes("
-                        "node_id,parent_id,kind,object_id,identity,name,reference,"
-                        "sort_key,data_json,updated_at,children_state,children_total,"
-                        "children_updated_at"
-                        ") VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                        (
-                            product_node,
-                            folder_node,
-                            "product",
-                            product_id,
-                            product_identity,
-                            product_name,
-                            0,
-                            product_identity.casefold()
-                            + "|"
-                            + product_name.casefold(),
-                            json.dumps(product_data, ensure_ascii=False),
-                            now,
-                            (
-                                str(existing_product["children_state"] or "partial")
-                                if existing_product
-                                else "partial"
-                            ),
-                            (
-                                int(existing_product["children_total"] or 0)
-                                if existing_product
-                                else 0
-                            ),
-                            (
-                                int(existing_product["children_updated_at"] or 0)
-                                if existing_product
-                                else 0
-                            ),
-                        ),
+                    self._upsert_node(
+                        connection,
+                        node_id=product_node,
+                        parent_id=folder_node,
+                        kind="product",
+                        object_id=product_id,
+                        identity=product_identity,
+                        name=product_name,
+                        display_path=folder_path,
+                        sort_key=product_identity.casefold()
+                        + "|"
+                        + product_name.casefold(),
+                        data=product_data,
+                        now=now,
+                        source="precheck",
+                        freshness=FreshnessState.STALE,
+                        children_state="partial",
+                        preserve_children_meta=True,
                     )
                     counts["products"] += 1
 
                     part_id = int(value.get("part_id") or 0)
                     if part_id <= 0 or not bool(value.get("part_exists")):
                         continue
-                    part_node = part_node_id(product_node, part_id)
-                    existing_part = connection.execute(
-                        "SELECT children_state, children_total, children_updated_at "
-                        "FROM nodes WHERE node_id=?",
-                        (part_node,),
-                    ).fetchone()
+                    part_node = product_root_node_id(
+                        product_node,
+                        part_id,
+                        link_id=int(value.get("link_id") or 0),
+                        link_class_id=int(value.get("link_class_id") or 1012),
+                    )
                     part_identity = _text(
                         value.get("code") or value.get("identity")
                     )
@@ -1068,43 +2095,29 @@ class DesignTreeCache:
                             "identity": part_identity,
                             "name": part_name,
                             "reference": False,
+                            "reference_state": ReferenceState.OWNER.value,
                         }
                     )
-                    connection.execute(
-                        "INSERT OR REPLACE INTO nodes("
-                        "node_id,parent_id,kind,object_id,identity,name,reference,"
-                        "sort_key,data_json,updated_at,children_state,children_total,"
-                        "children_updated_at"
-                        ") VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                        (
-                            part_node,
-                            product_node,
-                            "part",
-                            part_id,
-                            part_identity,
-                            part_name,
-                            0,
-                            part_identity.casefold()
-                            + "|"
-                            + part_name.casefold(),
-                            json.dumps(part_data, ensure_ascii=False),
-                            now,
-                            (
-                                str(existing_part["children_state"] or "unknown")
-                                if existing_part
-                                else "unknown"
-                            ),
-                            (
-                                int(existing_part["children_total"] or 0)
-                                if existing_part
-                                else 0
-                            ),
-                            (
-                                int(existing_part["children_updated_at"] or 0)
-                                if existing_part
-                                else 0
-                            ),
-                        ),
+                    self._upsert_node(
+                        connection,
+                        node_id=part_node,
+                        parent_id=product_node,
+                        kind="part",
+                        object_id=part_id,
+                        identity=part_identity,
+                        name=part_name,
+                        reference_state=ReferenceState.OWNER,
+                        link_id=int(value.get("link_id") or 0),
+                        link_class_id=int(value.get("link_class_id") or 0),
+                        sort_key=part_identity.casefold()
+                        + "|"
+                        + part_name.casefold(),
+                        data=part_data,
+                        now=now,
+                        source="precheck",
+                        freshness=FreshnessState.STALE,
+                        children_state="unknown",
+                        preserve_children_meta=True,
                     )
                     counts["parts"] += 1
 
@@ -1134,15 +2147,23 @@ class DesignTreeCache:
             )
             if child_id <= 0:
                 continue
-            node_id = part_node_id(parent_node_id, child_id)
-            if node_id in used_ids:
-                link_id = int(value.get("link_id") or 0)
-                if link_id > 0:
-                    candidate = "%s:l%d" % (node_id, link_id)
-                    if candidate not in used_ids:
-                        node_id = candidate
+            link_id = int(value.get("link_id") or 0)
+            link_class_id = int(value.get("link_class_id") or 1037)
+            node_id = part_node_id(
+                parent_node_id,
+                child_id,
+                link_id=link_id,
+                link_class_id=link_class_id,
+            )
+            if link_id <= 0 and node_id in used_ids:
+                # Without link_id we only deduplicate rather than inventing order IDs.
+                pass
             used_ids.add(node_id)
-            reference = bool(value.get("reference"))
+            ref_state = parse_reference_state(
+                value.get("reference_state")
+                if value.get("reference_state") is not None
+                else (value.get("reference") if "reference" in value else False)
+            )
             identity = _text(
                 value.get("child_identity") or value.get("identity")
             )
@@ -1150,6 +2171,11 @@ class DesignTreeCache:
             has_children_hint = value.get("has_children")
             child_state = "complete" if has_children_hint is False else "unknown"
             child_updated = now if has_children_hint is False else 0
+            raw_serial = value.get("serial_no", value.get("serial"))
+            try:
+                serial_no = int(raw_serial) if raw_serial is not None else None
+            except (TypeError, ValueError):
+                serial_no = None
             data = dict(value)
             data.update(
                 {
@@ -1157,30 +2183,30 @@ class DesignTreeCache:
                     "object_id": child_id,
                     "identity": identity,
                     "name": name,
-                    "reference": reference,
+                    "link_id": link_id,
+                    "link_class_id": link_class_id if link_id else 0,
+                    "reference": parse_optional_bool(ref_state),
+                    "reference_state": ref_state.value,
                 }
             )
-            connection.execute(
-                "INSERT OR REPLACE INTO nodes("
-                "node_id,parent_id,kind,object_id,identity,name,"
-                "reference,sort_key,data_json,updated_at,"
-                "children_state,children_total,children_updated_at"
-                ") VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                (
-                    node_id,
-                    parent_node_id,
-                    "part",
-                    child_id,
-                    identity,
-                    name,
-                    1 if reference else 0,
-                    identity.casefold() + "|" + name.casefold(),
-                    json.dumps(data, ensure_ascii=False),
-                    now,
-                    child_state,
-                    0,
-                    child_updated,
-                ),
+            self._upsert_node(
+                connection,
+                node_id=node_id,
+                parent_id=parent_node_id,
+                kind="part",
+                object_id=child_id,
+                identity=identity,
+                name=name,
+                reference_state=ref_state,
+                link_id=link_id,
+                link_class_id=link_class_id if link_id else 0,
+                serial_no=serial_no,
+                sort_key=identity.casefold() + "|" + name.casefold(),
+                data=data,
+                now=now,
+                freshness=FreshnessState.FRESH,
+                children_state=child_state,
+                children_updated_at=child_updated,
             )
             written_ids.add(node_id)
         return len(written_ids)
@@ -1217,7 +2243,7 @@ class DesignTreeCache:
                 total = inserted if total_count is None else int(total_count)
                 connection.execute(
                     "UPDATE nodes SET children_state=?, children_total=?, "
-                    "children_updated_at=? WHERE node_id=?",
+                    "children_updated_at=?, freshness='fresh' WHERE node_id=?",
                     (state, total, now, parent_node_id),
                 )
                 connection.commit()
@@ -1305,7 +2331,12 @@ class DesignTreeCache:
             if node is None:
                 continue
             data = node.get("data") or {}
-            path = _normalize_folder_path(data.get("path") or node.get("identity") or node.get("name"))
+            path = _normalize_folder_path(
+                node.get("display_path")
+                or data.get("path")
+                or node.get("identity")
+                or node.get("name")
+            )
             if not path:
                 continue
             folders.append(
@@ -1331,14 +2362,23 @@ class DesignTreeCache:
             data = anc.get("data") or {}
             if kind == "folder":
                 candidate_path = _normalize_folder_path(
-                    data.get("path") or anc.get("identity") or anc.get("name")
+                    anc.get("display_path")
+                    or data.get("path")
+                    or anc.get("identity")
+                    or anc.get("name")
                 )
                 if candidate_path:
                     folder_path = candidate_path
             elif kind == "product":
-                product_id = int(data.get("product_id") or anc.get("object_id") or 0)
-                product_identity = _text(data.get("product_identity") or anc.get("identity"))
-                product_name = _text(data.get("product_name") or anc.get("name"))
+                product_id = int(
+                    data.get("product_id") or anc.get("object_id") or 0
+                )
+                product_identity = _text(
+                    data.get("product_identity") or anc.get("identity")
+                )
+                product_name = _text(
+                    data.get("product_name") or anc.get("name")
+                )
                 if not folder_path:
                     paths = data.get("folder_paths") or []
                     if paths:
@@ -1368,7 +2408,7 @@ class DesignTreeCache:
                 "SELECT p.node_id AS parent_node_id, p.object_id AS parent_id, "
                 "p.identity AS parent_identity, c.node_id AS child_node_id, "
                 "c.object_id AS child_id, c.identity AS child_identity, "
-                "c.reference AS reference "
+                "c.reference AS reference, c.reference_state AS reference_state "
                 "FROM nodes p INNER JOIN nodes c ON c.parent_id = p.node_id "
                 "WHERE p.kind='part' AND c.kind='part' "
                 "AND LOWER(p.identity)=LOWER(?) AND LOWER(c.identity)=LOWER(?) "
@@ -1381,7 +2421,8 @@ class DesignTreeCache:
         child_id = int(row["child_id"] or 0)
         if parent_id <= 0 or child_id <= 0:
             return None
-        reference = bool(row["reference"])
+        ref_state = parse_reference_state(row["reference_state"])
+        reference = ref_state == ReferenceState.BORROW
         return {
             "parent_node_id": str(row["parent_node_id"] or ""),
             "child_node_id": str(row["child_node_id"] or ""),
@@ -1390,6 +2431,7 @@ class DesignTreeCache:
             "parent_identity": _text(row["parent_identity"]),
             "child_identity": _text(row["child_identity"]),
             "reference": reference,
+            "reference_state": ref_state.value,
             "link_type": "borrow" if reference else "own",
         }
 
@@ -1473,7 +2515,11 @@ class DesignTreeCache:
                             if nid and nid not in seen:
                                 seen.add(nid)
                                 affected.append(nid)
-                            if pid and str(r["kind"] or "") in ("product", "part") and pid not in seen:
+                            if (
+                                pid
+                                and str(r["kind"] or "") in ("product", "part")
+                                and pid not in seen
+                            ):
                                 seen.add(pid)
                                 affected.append(pid)
                 for fpath in folders:
@@ -1494,7 +2540,7 @@ class DesignTreeCache:
                         chunk = affected[start : start + _SQL_CHUNK_SIZE]
                         placeholders = ",".join("?" for _ in chunk)
                         connection.execute(
-                            "UPDATE nodes SET children_state='unknown' "
+                            "UPDATE nodes SET children_state='unknown', freshness='stale' "
                             "WHERE node_id IN (%s)" % placeholders,
                             chunk,
                         )

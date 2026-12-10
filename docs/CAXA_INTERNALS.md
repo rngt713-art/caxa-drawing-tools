@@ -90,10 +90,17 @@
 ### 5.2 EAP 缓存刷新与字段兼容
 
 - **必须优先 `Refresh()`**：CAXA SDK 反射与现场实测（如 `Drawing 20475` 实际已升到 `l.2`、回读仍卡在 `l.1`）证明低层 `Retrieve()` 无法使父级图纸列表及历史版本缓存失效。`CmdPartDrawings(refresh=true)` 与 `CmdDrawingHistory` 必须优先调用实体的 `Refresh()`，失败时再回退 `Retrieve()`。
-- 新文档多版次问题目前尚未定性：现场是最终成功而不是进入待核实，不能仅凭
-  `attached=false` 或 EAP 缓存经验直接改判定。下一版本先记录上传前后
-  `part_drawings` 完整时间线、helper 原始返回和 iterator/history 变化，待复现
-  后再决定是否调整回读策略。
+- **同文档多版次问题已定性（2026-12-08）**：2026-12-08 现场诊断包实证同一
+  文档连续追加多个同大小版次的根因是旧版 `ClickDialogPrimaryButton` 对导入
+  确认对话框的三级同步 `SendMessageTimeoutPtr` 超时穿透重入 `OnOK`；现已改为
+  异步 `PostMessageW` 并增加按 `_uploadSequence` 隔离的 `importClickedSeq`
+  单次点击锁与 `IsWindowEnabled(dlg)` 校验（早期按“未定性”补充时间线仅为
+  当时排查过程）。
+- **CAXA EAP 瞬态读取中断（2026-12-10 现场实测）**：CAXA EAP 只读会话偶发返回
+  `行为传播执行被终止`，且一旦触发，同一 helper 进程内的后续读取会持续失败，
+  必须关闭并重启 helper 进程才能恢复；`dc4d8af` 已针对 `READ_COMMANDS` 允许的
+  只读请求实施“销毁会话 → 重建重试一次”。重构后重起 helper 时必须同步递增
+  `session_generation`，写命令严禁重试。
 - **文件名与版次字段兼容**：部分环境下 `part_drawings` 的实际文件名保存在 `name` 字段而 `file_name` 为空，恢复核对逻辑必须同时匹配两者；同时不能用旧 `DocumentOfWFInstance` 历史流程关联判定禁止升版，反审回到「设计」态的图纸可正常追加版次。
 - **文件代号字段兼容（2026-12-09 现场确认）**：界面“文件代号”有值时，
   `IEAPDrawingEntity.DrawNo` 仍可能返回空；必须继续调用实例属性
@@ -104,12 +111,11 @@
 - **导入/追加区分**：上传弹窗中的“在现有版本上追加新的版次”底层是在同一 `Drawing(1002)` 与同一 `drawingRev` 下追加 `drawingItr(3221) + File(3064)`；不能将其与 `EAPDrawingEntity.NewRelease()`（`new_release`）混淆。
 - **低层 `InputFileToPart` 一次只允许尝试一个类**：该调用是写入，
   返回 `null` 或抛异常不能证明没有创建对象。过去按
-  `CappDocument → Document → Drawing → CappDocument` 连续回退，可能对同一
-  PDF 连续导入并自动追加版次；现场截图曾在 11 秒内把同一 P03 文档追加到
-  `a / a.1 / a.2 / a.3`。现场同事未观察到追加版次对话框，因此“换类回退”
-  只是与四个版本吻合的高概率候选，尚不能据此断言 CAXA 一定弹过并确认了
-  四次重复对象框；也可能是单次低层 API 内部重复写入。现在只调用当前图纸类型
-  对应的单个类，结果不明时停止并待核实，不得换类重放，并记录实际尝试次数。
+  `CappDocument → Document → Drawing → CappDocument` 连续回退，存在对同一
+  PDF 连续导入并误追加版次的风险。尽管 2026-12-08 已另案确认 `P03` /
+  `03.HT.HGB03-06150` 重复版次的实际现场触发源是导入框同步超时重入，仍必须
+  坚持单类单次安全规则：只调用当前图纸类型对应的单个类，结果不明时停止并
+  待核实，不得换类重放，并记录实际尝试次数。
 
 ---
 
@@ -277,7 +283,7 @@ EAP SDK 中对应的只读能力：
   `template\CommData`；`create_database()` 由 CAXA DLL 内部读取并解密
   `DBCfg.xml`。
 - helper 不读取、记录或保存数据库密码。
-- 查询页只允许固定的只读 `SELECT`，当前仅用于
+- 公共只读查询路径允许使用固定的只读 `SELECT` 白名单，其中设计树部分用于
   `T_PartPartLink + T_Part` 的 Part 直接子项查询，参数只有已校验的正整数
   `part_id`。
 - `01.10` 的 481 个直接子项通过该只读 JOIN 返回约 `0.03s`。
@@ -290,9 +296,10 @@ EAP SDK 中对应的只读能力：
   `_svc.QueryProduct()` 在部分名称组合上抛出索引越界；返回名称、图号和对象 ID。
 - 纯中文名称查询通过 `search_parts_sql` 现场返回约 `0.04-0.30s`，不再走
   全产品树递归 `find_part`。
-- 只允许查询页的 `part_children_sql`、`part_parents_sql`、
-  `product_root_parts_sql`、`query_product` 与 `search_parts_sql` 五个固定入口使用
-  该路径；上传、关系删除/解除、建对象和流程写入继续严格走 EAP SDK。
+- 只允许公共只读查询白名单的 `part_children_sql`、`part_parents_sql`、
+  `product_root_parts_sql`、`query_product` 与 `search_parts_sql` 五个固定入口
+  使用该路径；上传、写前查重/写后强刷新回读、关系删除/解除、建对象和流程写入
+  继续严格走 EAP SDK。
 
 实现不得保存数据库账号，也不得开放任意 SQL、表名或连接参数。只读 SQL 失败时
 必须回退 EAP；Qt 预览版使用上述固定只读路径按节点后台加载，并持久化到本机

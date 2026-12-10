@@ -69,6 +69,13 @@ class MainWindow(QMainWindow):
         self.upload_page.caxaWriteCompleted.connect(
             self.query_page.sync_after_caxa_write
         )
+        self.upload_page.caxaWriteCompleted.connect(
+            self.upload_page.side_design_tree.sync_after_caxa_write,
+            Qt.ConnectionType.UniqueConnection,
+        )
+        self.query_page.upgradeDrawingRequested.connect(
+            self._handle_upgrade_drawing_request
+        )
 
         corner = QWidget(self.tabs)
         corner_layout = QHBoxLayout(corner)
@@ -245,6 +252,20 @@ class MainWindow(QMainWindow):
     def _open_uploaded_version_in_query(self, payload: dict) -> None:
         self.tabs.setCurrentWidget(self.query_page)
         self.query_page.open_uploaded_version(payload)
+
+    def _handle_upgrade_drawing_request(self, req) -> None:
+        query_settings_fn = getattr(
+            self.query_page, "current_query_settings", None
+        )
+        query_settings = (
+            query_settings_fn() if callable(query_settings_fn) else None
+        )
+        self.upload_page.handle_upgrade_drawing_request(
+            req,
+            parent_widget=self.query_page,
+            service_provider=self.query_page._service_instance,
+            query_settings=query_settings,
+        )
 
     def closeEvent(self, event) -> None:  # noqa: N802
         if self.upload_page.is_busy():

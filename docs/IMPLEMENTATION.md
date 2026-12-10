@@ -9,8 +9,8 @@
 项目当前并行维护两套桌面界面：正式 `main` 使用 **Tkinter**，
 `feat/qt6-frontend` 使用 **PySide6 / Qt6**。两套界面共享 Python 业务编排和
 C# x86 子进程（`caxa_helper.exe`），不依赖云端服务。上传、创建、删除、解除
-挂接和流程写入仍只通过 EAP SDK；查询页允许 helper 复用 CAXA 自带配置和
-`CxDalDatabaseMgr` 执行代码内固定的只读查询。
+挂接、流程写入及写前/写后安全校验仍只通过 EAP SDK；公共只读查询路径允许
+helper 复用 CAXA 自带配置和 `CxDalDatabaseMgr` 执行代码内固定的只读查询白名单。
 
 ```text
 app/
@@ -542,6 +542,17 @@ Qt6 预览分支没有需要长期兼容的稳定 API，因此本次采用一次
     helper 级 `abort()`。
 16. `UPLOAD_ANCHOR` 在进入任何后续写操作前必须用当前账号会话重新验证身份、
     Product membership 和必要关系。
+17. **写链路强一致读边界**：`CaxaUploader`、`upload_core.py` 与
+    `recovery_verifier.py` 中的写前查重、写后 `refresh=True` 回读及借用关系
+    端点核验继续走上传写会话的权威 EAP 路径，严禁接入设计树 SQLite 缓存或
+    `WITH (NOLOCK)` 只读 SQL（仅 `query_product` 固定白名单查询允许按既定精确
+    比对规则复用）。
+18. **Tk 同名 API 兼容与内部重写**：`app/query_view.py` 依赖的公共查询接口保留
+    同名与相同业务语义；实际内部实现允许重写并收敛至新公共查询架构，且不得
+    影响 `main` 主分支与 Tk 验收。
+19. **离线夹具同步重写**：`FixtureBridge`（`app/caxa/fixture_bridge.py`）专为
+    无 CAXA 机器开发与离线回归准备，纳入本次重构范围并随新 `PartReadPort` /
+    helper 协议同步重写。
 
 ### 15.3 目标模块
 
@@ -696,6 +707,21 @@ complete/errors 和 session generation；Python 缓存重建不能自动假定 h
 `timings` 观察瓶颈；只有现场证据表明固定 SQL 往返仍是主耗时，才评估增加专用
 只读组合命令。
 
+补充协议与瞬态重建约定：
+
+- `part_basic_by_id` 必须纳入 `CaxaBridge.READ_COMMANDS`（仅只读 allowlist 允许
+  幂等重放，写命令严禁重试）。
+- `dc4d8af` 针对 CAXA EAP 瞬态错误 `"行为传播执行被终止"` 的只读重试是施工方案
+  定稿后补入的临时兼容修复：实测在原 helper 会话内该错误会持续失败，关闭并重建
+  helper 进程后可恢复。重构后，一旦 `CaxaBridge` 因该瞬态错误或会话重建丢弃并
+  重起 helper 进程，`PartReadPort` / `CaxaQueryService` **必须递增
+  `session_generation`**，使旧会话的 single-flight 键
+  `(account_key, part_id, session_generation, section_name)` 与 helper 内部
+  `ProductFolder` 索引代次同步失效。
+- `FixtureBridge` 须同步重写并补齐新命令集（含 `part_basic_by_id`、
+  `part_parents_sql`、`product_root_parts_sql`、`query_product`）、统一
+  envelope、稳定 link identity 与三态 `reference`。
+
 ### 15.7 设计树路径与缓存定位
 
 `DesignTreeLocator` 接收 `part_id + hints + path intent`，内部按需调用
@@ -839,22 +865,25 @@ Qt 调用点必须完成切换，旧路径必须删除。
 
 1. **基线与夹具**：记录当前 SHA 和 `394` 项单测基线；补充 canonical 目录、
    多 owner、多 root、borrow 多 link、同父子多 link、环、legacy bool、分页重放、
-   账号切换和 SQL/EAP 部分成功夹具。
+   账号切换和 SQL/EAP 部分成功夹具，并准备同步重写 `FixtureBridge`。
 2. **领域契约与严格解析器**：完成 `ReadResult`、`ReferenceState`、`PathState`、
    `PartRef/PathEdge/DesignPath/PartContext`、分页 Cursor 和纯逻辑测试；公共
    模块禁止导入 Qt 页面。
-3. **PartReadPort 与 helper**：新增 `part_basic_by_id`，统一 envelope、
-   `ok/complete/errors/source/timing`、link identity 和三态 reference；禁止完整
-   navigation 充当按 ID 父链 fallback。
+3. **PartReadPort、helper 与 FixtureBridge**：新增 `part_basic_by_id`（纳入
+   `READ_COMMANDS`），统一 envelope、`ok/complete/errors/source/timing`、link
+   identity、三态 reference 与 helper 重建时 `session_generation` 递增；同步
+   重写 `FixtureBridge` 离线实现，禁止完整 navigation 充当按 ID 父链 fallback。
 4. **缓存 schema**：实现稳定 relation node ID、node write seq、children
    generation、staging/finalize、freshness、schema version 和账号 scope 校验。
 5. **Loader 与调度**：实现 children/ProductFolder/roots 读取、SQL/EAP 窄回退、
    single-flight、取消隔离、前台/可见预取/后台优先级与 aging。
 6. **Resolver 与 Locator**：实现 search、按 ID section 解析、OWNER/BORROW/
    PRODUCT/FOLDER/UPLOAD_ANCHOR 路径意图和完整证据/候选。
-7. **Qt 两页切换与删除旧路径**：先 QueryPage，再 UploadDesignTreePanel；替换
-   搜索、点击、冷定位、children lazy load，删除 `_nav_cache` 和页面内重复编排，
-   保留现有 Widget、菜单和计划 overlay。
+7. **Qt 两页切换、Tk 同名封装与删除旧路径**：先 QueryPage，再
+   UploadDesignTreePanel；替换搜索、点击、冷定位、children lazy load，删除
+   `_nav_cache` 和页面内重复编排，保留现有 Widget、菜单和计划 overlay；同时为
+   Tk `app/query_view.py` 保留同名同语义 API 封装（内部委托新公共实现），并确保
+   不影响 `main` 分支与 Tk 验收。
 8. **完整验收**：全量单测、compileall、helper x86 编译、Qt 启动、4 套外部验收、
    并发/分页/取消回归、现场只读对比和性能对比；通过后整体切换预览版。
 
@@ -873,4 +902,9 @@ Qt 调用点必须完成切换，旧路径必须删除。
 - 跨页面共享一个可任意 `abort()` 的 QueryService 单例；
 - 让文件大小下载长期霸占导航调用通道；
 - 把上传计划节点写入基础设计树缓存；
-- 为本次重构重写 SQLite schema 或拆分 PDF、导出、上传状态机等无关模块。
+- 将上传写前查重、写后 `refresh=True` 回读或借用端点核验接入设计树缓存或
+  `WITH (NOLOCK)` 只读 SQL；
+- helper 进程因瞬态错误关闭重建后继续复用旧 `session_generation`；
+- 为本次重构重写上传任务日志（`journal.py`）的 SQLite schema，或顺带拆分
+  PDF、导出、上传状态机等无关模块（`DesignTreeCache` 派生缓存的 SQLite schema
+  允许按 §15.8 重构重建）。

@@ -3,8 +3,9 @@
 import importlib.util
 import os
 from pathlib import Path
+import time
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 import _support
 
@@ -16,7 +17,199 @@ if HAS_PYSIDE6:
     from PySide6.QtWidgets import QApplication, QDialog
 
     import design_tree
+    from part_context import (
+        FreshnessState,
+        PartBasic,
+        PartSearchCandidate,
+        PartSearchResult,
+        PathEdge,
+        PathState,
+        ProductRef,
+        ReadResult,
+        ReadState,
+        ReferenceState,
+        canonical_account_key,
+    )
     from qt_ui import upload_design_tree
+    from query_service import QueryCancelledError
+
+
+if HAS_PYSIDE6:
+    class _FakePartReadPortService:
+        """Offline PartReadPort test double for UploadDesignTreePanel."""
+
+        def __init__(self, folders: list[dict] | None = None):
+            self._account_key = ""
+            self._session_generation = 0
+            self.connect_calls: list[dict] = []
+            self.calls: list[tuple[str, object]] = []
+            self.folders = list(folders or [])
+            self.products_by_folder: dict[str, list[ProductRef]] = {}
+            self.folder_paths_by_product: dict[int, tuple[str, ...]] = {}
+            self.root_parts_by_product: dict[int, list[PathEdge]] = {}
+            self.basics_by_id: dict[int, PartBasic] = {}
+            self.parents_by_id: dict[int, list[PathEdge]] = {}
+            self.products_by_part: dict[int, list[ProductRef]] = {}
+            self.children_by_id: dict[int, list[PathEdge]] = {}
+            self.children_error_by_id: dict[int, Exception | ReadResult] = {}
+            self.search_handler = None
+
+        @property
+        def session_generation(self) -> int:
+            return self._session_generation
+
+        @property
+        def account_key(self) -> str:
+            return self._account_key
+
+        def connect(self, settings: dict) -> dict:
+            self.connect_calls.append(dict(settings))
+            new_key = canonical_account_key(settings)
+            if new_key != self._account_key or self._session_generation == 0:
+                self._account_key = new_key
+                self._session_generation += 1
+            return {"reused_session": False}
+
+        def close(self) -> None:
+            return None
+
+        def abort(self) -> None:
+            raise AssertionError("Ordinary switch must NOT call service.abort()")
+
+        def _ok(self, value, *, state=ReadState.LOADED):
+            return ReadResult(
+                value=value,
+                state=state,
+                source="fake_port",
+                complete=True,
+                freshness=FreshnessState.FRESH,
+                observed_at=time.time(),
+                session_generation=self._session_generation,
+            )
+
+        def search_parts_read(self, query_text: str, *, limit: int = 100, token=None, priority=None):
+            self.calls.append(("search_parts_read", query_text))
+            if token is not None and token.is_cancelled:
+                return ReadResult(state=ReadState.CANCELLED, errors=("请求已取消",))
+            if callable(self.search_handler):
+                return self.search_handler(query_text, limit=limit)
+            return ReadResult(
+                value=PartSearchResult(
+                    query_text=query_text,
+                    candidates=(),
+                    state=ReadState.EMPTY,
+                    complete=True,
+                    session_generation=self._session_generation,
+                ),
+                state=ReadState.EMPTY,
+                complete=True,
+                session_generation=self._session_generation,
+            )
+
+        def part_basic_by_id(self, part_id: int, *, token=None, priority=None):
+            self.calls.append(("part_basic_by_id", part_id))
+            if token is not None and token.is_cancelled:
+                return ReadResult(state=ReadState.CANCELLED, errors=("请求已取消",))
+            basic = self.basics_by_id.get(int(part_id))
+            if isinstance(basic, ReadResult):
+                return basic
+            if basic is None:
+                return ReadResult(
+                    state=ReadState.ERROR,
+                    complete=False,
+                    errors=("Part(%d) 不存在" % int(part_id),),
+                    session_generation=self._session_generation,
+                )
+            return self._ok(basic)
+
+        def part_parents_read(
+            self,
+            part_id: int,
+            *,
+            expected_identity: str = "",
+            allow_navigation_fallback: bool = False,
+            token=None,
+            priority=None,
+        ):
+            self.calls.append(("part_parents_read", part_id))
+            if token is not None and token.is_cancelled:
+                return ReadResult(state=ReadState.CANCELLED, errors=("请求已取消",))
+            edges = tuple(self.parents_by_id.get(int(part_id), ()))
+            return self._ok(
+                edges, state=ReadState.LOADED if edges else ReadState.EMPTY
+            )
+
+        def part_children_read(self, part_id: int, *, cursor=None, token=None, priority=None):
+            self.calls.append(("part_children_read", part_id))
+            if token is not None and token.is_cancelled:
+                return ReadResult(state=ReadState.CANCELLED, errors=("请求已取消",))
+            override = self.children_error_by_id.get(int(part_id))
+            if isinstance(override, Exception):
+                raise override
+            if isinstance(override, ReadResult):
+                return override
+            edges = tuple(self.children_by_id.get(int(part_id), ()))
+            return self._ok(
+                edges, state=ReadState.LOADED if edges else ReadState.EMPTY
+            )
+
+        def product_folders_read(self, *, force_refresh: bool = False, token=None, priority=None):
+            self.calls.append(("product_folders_read", force_refresh))
+            if token is not None and token.is_cancelled:
+                return ReadResult(state=ReadState.CANCELLED, errors=("请求已取消",))
+            return self._ok(
+                tuple(self.folders),
+                state=ReadState.LOADED if self.folders else ReadState.EMPTY,
+            )
+
+        def products_in_folder_read(self, folder_path: str, *, token=None, priority=None):
+            self.calls.append(("products_in_folder_read", folder_path))
+            if token is not None and token.is_cancelled:
+                return ReadResult(state=ReadState.CANCELLED, errors=("请求已取消",))
+            prods = tuple(self.products_by_folder.get(folder_path, ()))
+            return self._ok(
+                prods, state=ReadState.LOADED if prods else ReadState.EMPTY
+            )
+
+        def product_folder_paths_read(
+            self, product_id: int, *, force_refresh: bool = False, token=None, priority=None
+        ):
+            self.calls.append(("product_folder_paths_read", product_id))
+            if token is not None and token.is_cancelled:
+                return ReadResult(state=ReadState.CANCELLED, errors=("请求已取消",))
+            paths = tuple(self.folder_paths_by_product.get(int(product_id), ()))
+            return self._ok(
+                paths, state=ReadState.LOADED if paths else ReadState.EMPTY
+            )
+
+        def product_root_parts_read(
+            self, product_id: int, *, prefer_sql: bool = True, token=None, priority=None
+        ):
+            self.calls.append(("product_root_parts_read", product_id))
+            if token is not None and token.is_cancelled:
+                return ReadResult(state=ReadState.CANCELLED, errors=("请求已取消",))
+            edges = tuple(self.root_parts_by_product.get(int(product_id), ()))
+            return self._ok(
+                edges, state=ReadState.LOADED if edges else ReadState.EMPTY
+            )
+
+        def part_products_read(self, part_id: int, *, token=None, priority=None):
+            self.calls.append(("part_products_read", part_id))
+            if token is not None and token.is_cancelled:
+                return ReadResult(state=ReadState.CANCELLED, errors=("请求已取消",))
+            prods = tuple(self.products_by_part.get(int(part_id), ()))
+            return self._ok(
+                prods, state=ReadState.LOADED if prods else ReadState.EMPTY
+            )
+
+        def part_documents_read(self, part_id: int, *, token=None, priority=None):
+            return self._ok((), state=ReadState.EMPTY)
+
+        def query_product_read(self, keyword: str, *, token=None, priority=None):
+            return self._ok((), state=ReadState.EMPTY)
+
+        def document_sizes_read(self, documents, *, token=None, priority=None):
+            return self._ok({}, state=ReadState.EMPTY)
 
 
 @unittest.skipUnless(HAS_PYSIDE6, "PySide6 is required for design tree tests")
@@ -29,12 +222,22 @@ class UploadDesignTreeRegressionTests(unittest.TestCase):
 
     def setUp(self):
         self.app = QApplication.instance() or QApplication([])
-        root = self.enterContext(_support.temp_dir("upload_design_tree_"))
+        self.temp_root = Path(self.enterContext(_support.temp_dir("upload_design_tree_")))
         self.enterContext(
-            patch.object(design_tree, "account_cache_path", return_value=Path(root) / "tree.sqlite3")
+            patch.object(
+                design_tree,
+                "account_cache_path",
+                side_effect=lambda s: self.temp_root
+                / ("%s_%s.sqlite3" % (s.get("server_port"), str(s.get("user") or "").casefold())),
+            )
         )
-        self.settings = {"server_ip": "offline-fixture", "server_port": 8900, "user": "test"}
-        self.service = Mock()
+        self.settings = {"server_ip": "offline-fixture", "server_port": 8900, "user": "Test"}
+        self.folders = [
+            {"path": "产品", "name": "产品"},
+            {"path": self.folder, "name": "试验系列"},
+            {"path": self.other_folder, "name": self.other_folder},
+        ]
+        self.service = _FakePartReadPortService(self.folders)
         self.panel = upload_design_tree.UploadDesignTreePanel(
             settings_provider=lambda: self.settings,
             service_factory=lambda: self.service,
@@ -43,11 +246,6 @@ class UploadDesignTreeRegressionTests(unittest.TestCase):
         self.addCleanup(self.panel.shutdown)
         self.panel.ensure_initialized()
         self.cache = self.panel._cache
-        self.folders = [
-            {"path": "产品", "name": "产品"},
-            {"path": self.folder, "name": "试验系列"},
-            {"path": self.other_folder, "name": self.other_folder},
-        ]
         self.cache.replace_skeleton(self.folders, [])
         self.panel._render_tree()
 
@@ -78,6 +276,17 @@ class UploadDesignTreeRegressionTests(unittest.TestCase):
 
     def _part_id(self, product_id, folder, part_id):
         return design_tree.part_node_id(design_tree.product_node_id(product_id, folder), part_id)
+
+    def test_account_switch_uses_canonical_key_and_rebuilds_pipeline(self):
+        self.assertEqual(self.cache.account_key, "offline-fixture|8900|test")
+        _r1, _l1, _loc1 = self.panel._ensure_pipeline(self.settings)
+        self.settings = {"server_ip": "offline-fixture", "server_port": 8900, "user": "OtherUser"}
+        self.panel.ensure_initialized()
+        r2, l2, loc2 = self.panel._ensure_pipeline(self.settings)
+        self.assertIsNot(r2, _r1)
+        self.assertIsNot(l2, _l1)
+        self.assertIsNot(loc2, _loc1)
+        self.assertEqual(self.panel._cache.account_key, "offline-fixture|8900|otheruser")
 
     def test_repeated_locates_never_duplicate_the_plan_or_leave_ghosts(self):
         self._seed_parts()
@@ -312,11 +521,11 @@ class UploadDesignTreeRegressionTests(unittest.TestCase):
             self.assertEqual(self.panel.locate_status_label.text(), idle_status)
 
     def test_cold_product_anchor_uses_prechecked_id_and_folder(self):
-        self.service.products_in_folder.return_value = [
-            {"object_id": 100, "identity": self.machine},
-            {"object_id": 101, "identity": "LEGACY-PRODUCT", "name": "现有产品"},
+        self.service.folder_paths_by_product[101] = (self.folder,)
+        self.service.products_by_folder[self.folder] = [
+            ProductRef(100, self.machine, "", folder_paths=(self.folder,)),
+            ProductRef(101, "LEGACY-PRODUCT", "现有产品", folder_paths=(self.folder,)),
         ]
-        self.service.navigate.side_effect = AssertionError("The host Part does not yet exist")
         item = {"code": self.machine, "kind": "machine_drawing", "prechecked": True}
         precheck = {
             "machine_products": [{
@@ -328,10 +537,11 @@ class UploadDesignTreeRegressionTests(unittest.TestCase):
             }],
         }
         with patch.object(upload_design_tree, "run_in_daemon", side_effect=self._run_inline):
-            self.panel.locate_upload_target(self.machine, [item], [], {}, precheck)
+            target = self.panel.locate_upload_target(self.machine, [item], [], {}, precheck)
 
-        self.service.products_in_folder.assert_called_once_with(self.folder)
-        self.service.navigate.assert_not_called()
+        self.assertEqual(target["intent"].value, "product")
+        self.assertIn(("products_in_folder_read", self.folder), self.service.calls)
+        self.assertFalse(any(name == "search_parts_read" for name, _ in self.service.calls))
         self.assertIs(
             self.panel.design_tree.currentItem(),
             self.panel._planned_items_by_id[upload_design_tree.planned_node_id(self.machine)],
@@ -402,23 +612,32 @@ class UploadDesignTreeRegressionTests(unittest.TestCase):
                 )
             )
         )
-        self.assertEqual(self.service.connect.call_count, 1)
-        connected = self.service.connect.call_args.args[0]
+        self.assertEqual(len(self.service.connect_calls), 1)
+        connected = self.service.connect_calls[0]
         self.assertEqual(connected["server_ip"], self.settings["server_ip"])
         self.assertEqual(connected["server_port"], self.settings["server_port"])
         self.assertEqual(connected["user"], self.settings["user"])
 
-    def test_search_prefers_exact_code_and_prompts_for_ambiguous_name(self):
+    def test_search_prefers_exact_code_and_blocks_truncated_or_duplicate(self):
         self._seed_parts()
         other = self.panel._expand_node_preserving_others(
             design_tree.product_node_id(102, self.other_folder)
         )
-        self.service.search_parts.return_value = {
-            "matches": [
-                {"identity": self.machine, "object_id": self.root_part_id, "name": "试验整机"},
-                {"identity": self.other_code, "object_id": 52, "name": "试验子件"},
-            ],
-        }
+        self.service.search_handler = lambda q, limit=100: ReadResult(
+            value=PartSearchResult(
+                query_text=q,
+                parsed_code=self.machine if q == self.machine else "",
+                candidates=(
+                    PartSearchCandidate(self.root_part_id, self.machine, "试验整机"),
+                    PartSearchCandidate(52, self.other_code, "试验子件"),
+                ),
+                state=ReadState.LOADED,
+                complete=True,
+                truncated=False,
+            ),
+            state=ReadState.LOADED,
+            complete=True,
+        )
         with (
             patch.object(upload_design_tree, "run_in_daemon", side_effect=self._run_inline),
             patch.object(upload_design_tree, "PartSearchChoiceDialog") as picker,
@@ -443,6 +662,51 @@ class UploadDesignTreeRegressionTests(unittest.TestCase):
             )
             self.assertTrue(other.isExpanded())
 
+            # Truncated exact result must refuse auto-pick and open picker
+            picker.reset_mock()
+            self.service.search_handler = lambda q, limit=100: ReadResult(
+                value=PartSearchResult(
+                    query_text=q,
+                    parsed_code=self.machine,
+                    candidates=(
+                        PartSearchCandidate(self.root_part_id, self.machine, "试验整机"),
+                    ),
+                    state=ReadState.LOADED,
+                    complete=True,
+                    truncated=True,
+                    has_more=True,
+                ),
+                state=ReadState.LOADED,
+                complete=True,
+                truncated=True,
+                has_more=True,
+            )
+            picker.return_value.exec.return_value = QDialog.DialogCode.Rejected
+            self.panel.search_edit.setText(self.machine)
+            self.panel.search_button.click()
+            picker.assert_called_once()
+
+            # Duplicate identity blocks auto-pick cleanly
+            picker.reset_mock()
+            self.service.search_handler = lambda q, limit=100: ReadResult(
+                value=PartSearchResult(
+                    query_text=q,
+                    parsed_code=self.machine,
+                    candidates=(
+                        PartSearchCandidate(self.root_part_id, self.machine, "甲"),
+                        PartSearchCandidate(99, self.machine, "乙"),
+                    ),
+                    state=ReadState.LOADED,
+                    complete=True,
+                ),
+                state=ReadState.LOADED,
+                complete=True,
+            )
+            self.panel.search_edit.setText(self.machine)
+            self.panel.search_button.click()
+            picker.assert_not_called()
+            self.assertIn("对应多个 Part", self.panel.locate_status_label.text())
+
     def test_late_search_cannot_override_a_newer_input(self):
         queued = []
         with patch.object(
@@ -455,45 +719,61 @@ class UploadDesignTreeRegressionTests(unittest.TestCase):
             self.panel.search_edit.setText(self.other_code)
             self.panel.search_button.click()
             status = self.panel.locate_status_label.text()
-            queued[0]["on_result"]({"matches": [{"identity": self.machine, "object_id": 51}]})
+            queued[0]["on_result"](
+                PartSearchResult(
+                    query_text=self.machine,
+                    parsed_code=self.machine,
+                    candidates=(PartSearchCandidate(51, self.machine, "试验整机"),),
+                    state=ReadState.LOADED,
+                    complete=True,
+                )
+            )
             self.assertEqual(self.panel.locate_status_label.text(), status)
             self.assertIsNone(self.panel.design_tree.currentItem())
 
-    def test_cold_part_locate_loads_remote_chain_without_unbound_local_error(self):
+    def test_cold_part_locate_loads_remote_chain_with_stable_link_ids(self):
         child_code = "01.10.0007"
         child_id = 77
-        self.service.navigate.return_value = {
-            "part": {"object_id": child_id, "identity": child_code, "name": "冷缓存子件"},
-            "products": [
-                {
-                    "product_id": 101,
-                    "product_identity": "PRODUCT-101",
-                    "folder_paths": [self.folder],
-                }
-            ],
-        }
-        self.service.products_in_folder.return_value = [
-            {"object_id": 101, "identity": "PRODUCT-101", "name": "试验产品"}
+        prod_ref = ProductRef(
+            101, "PRODUCT-101", "试验产品", folder_paths=(self.folder,)
+        )
+        self.service.basics_by_id[child_id] = PartBasic(
+            part_id=child_id, identity=child_code, name="冷缓存子件"
+        )
+        self.service.products_by_part[child_id] = [prod_ref]
+        self.service.parents_by_id[child_id] = [
+            PathEdge(
+                parent_kind="part",
+                parent_id=self.root_part_id,
+                child_kind="part",
+                child_id=child_id,
+                reference_state=ReferenceState.OWNER,
+                link_class_id=1037,
+                link_id=901,
+                parent_identity=self.machine,
+                parent_name="试验整机",
+                child_identity=child_code,
+                child_name="冷缓存子件",
+            )
         ]
-        self.service.product_root_parts_sql.return_value = [
-            {"object_id": self.root_part_id, "identity": self.machine, "name": "试验整机"}
+        self.service.parents_by_id[self.root_part_id] = []
+        self.service.products_by_part[self.root_part_id] = [prod_ref]
+        self.service.root_parts_by_product[101] = [
+            PathEdge(
+                parent_kind="product",
+                parent_id=101,
+                child_kind="part",
+                child_id=self.root_part_id,
+                reference_state=ReferenceState.OWNER,
+                link_class_id=1012,
+                link_id=801,
+                parent_identity="PRODUCT-101",
+                parent_name="试验产品",
+                child_identity=self.machine,
+                child_name="试验整机",
+            )
         ]
-        self.service.part_parents_sql.return_value = [
-            {
-                "parent_id": self.root_part_id,
-                "parent_identity": self.machine,
-                "parent_name": "试验整机",
-                "reference": False,
-            }
-        ]
-        self.service.part_children_sql.return_value = [
-            {
-                "child_id": child_id,
-                "identity": child_code,
-                "name": "冷缓存子件",
-                "reference": False,
-            }
-        ]
+        self.service.products_by_folder[self.folder] = [prod_ref]
         items = [
             {
                 "code": child_code,
@@ -522,13 +802,192 @@ class UploadDesignTreeRegressionTests(unittest.TestCase):
             (parent_data.get("object_id"), parent_data.get("identity")),
             (child_id, child_code),
         )
-        self.assertTrue(self.cache.find_part_nodes(child_id))
+        part_nodes = self.cache.find_part_nodes(child_id)
+        self.assertEqual(len(part_nodes), 1)
+        expected_prod_nid = design_tree.product_node_id(101, self.folder)
+        expected_root_nid = design_tree.product_root_node_id(
+            expected_prod_nid, self.root_part_id, link_id=801, link_class_id=1012
+        )
+        expected_child_nid = design_tree.part_edge_node_id(expected_root_nid, 1037, 901)
+        self.assertEqual(part_nodes[0]["node_id"], expected_child_nid)
         self.assertIn(child_code, self.panel.locate_status_label.text())
         self.assertNotIn("定位失败", self.panel.locate_status_label.text())
-        self.service.navigate.assert_called_once_with(child_code)
-        self.service.product_root_parts_sql.assert_called_once_with(101)
-        self.service.part_parents_sql.assert_called_once_with(child_id)
-        self.service.part_children_sql.assert_called_once_with(self.root_part_id)
+        self.assertIn(("part_basic_by_id", child_id), self.service.calls)
+        self.assertIn(("part_parents_read", child_id), self.service.calls)
+        self.assertIn(("product_root_parts_read", 101), self.service.calls)
+        self.assertIn(("products_in_folder_read", self.folder), self.service.calls)
+
+    def test_ambiguous_multi_folder_never_blindly_picks_first(self):
+        target_code = "01.10.0099"
+        target_id = 99
+        prod_ref = ProductRef(
+            101,
+            "PRODUCT-101",
+            "试验产品",
+            folder_paths=(self.folder, self.other_folder),
+        )
+        self.service.basics_by_id[target_id] = PartBasic(
+            part_id=target_id, identity=target_code, name="多目录子件"
+        )
+        self.service.products_by_part[target_id] = [prod_ref]
+        self.service.parents_by_id[target_id] = []
+        self.service.root_parts_by_product[101] = [
+            PathEdge(
+                parent_kind="product",
+                parent_id=101,
+                child_kind="part",
+                child_id=target_id,
+                reference_state=ReferenceState.OWNER,
+                link_class_id=1012,
+                link_id=802,
+                child_identity=target_code,
+                child_name="多目录子件",
+            )
+        ]
+        self.service.products_by_folder[self.folder] = [prod_ref]
+        self.service.products_by_folder[self.other_folder] = [prod_ref]
+
+        with patch.object(upload_design_tree, "run_in_daemon", side_effect=self._run_inline):
+            self.panel.locate_upload_target(
+                target_code,
+                [{"code": target_code, "kind": "component", "prechecked": True, "existing_original": True}],
+                [],
+                {target_code: {"object_id": target_id}},
+            )
+
+        self.assertIsNone(self.panel.design_tree.currentItem())
+        status = self.panel.locate_status_label.text()
+        self.assertIn("多个有效路径", status)
+        self.assertIn(self.folder, status)
+        self.assertIn(self.other_folder, status)
+
+    def test_children_lazy_load_uses_loader_handles_stable_links_and_errors(self):
+        self._seed_parts()
+        parent_nid = self._part_id(101, self.folder, self.root_part_id)
+        parent_item = self.panel._expand_node_preserving_others(parent_nid)
+        self.assertIsNotNone(parent_item)
+
+        # Two distinct links between the same parent and child must both mount cleanly
+        self.service.children_by_id[self.root_part_id] = [
+            PathEdge(
+                parent_kind="part",
+                parent_id=self.root_part_id,
+                child_kind="part",
+                child_id=88,
+                reference_state=ReferenceState.OWNER,
+                link_class_id=1037,
+                link_id=1001,
+                serial_no=1,
+                child_identity="01.10.0088",
+                child_name="双关系件",
+            ),
+            PathEdge(
+                parent_kind="part",
+                parent_id=self.root_part_id,
+                child_kind="part",
+                child_id=88,
+                reference_state=ReferenceState.BORROW,
+                link_class_id=1037,
+                link_id=1002,
+                serial_no=2,
+                child_identity="01.10.0088",
+                child_name="双关系件",
+            ),
+        ]
+        with patch.object(upload_design_tree, "run_in_daemon", side_effect=self._run_inline):
+            self.panel._load_network_children(parent_item)
+
+        self.assertEqual(parent_item.childCount(), 2)
+        node_ids = {
+            parent_item.child(i).data(0, Qt.ItemDataRole.UserRole)["node_id"]
+            for i in range(parent_item.childCount())
+        }
+        self.assertEqual(
+            node_ids,
+            {
+                design_tree.part_edge_node_id(parent_nid, 1037, 1001),
+                design_tree.part_edge_node_id(parent_nid, 1037, 1002),
+            },
+        )
+
+        # Error must NOT be swallowed as empty
+        other_nid = self._part_id(102, self.other_folder, 52)
+        other_item = self.panel._expand_node_preserving_others(other_nid)
+        self.service.children_error_by_id[52] = ReadResult(
+            state=ReadState.ERROR,
+            complete=False,
+            errors=("SQL与EAP均不可用",),
+        )
+        with patch.object(upload_design_tree, "run_in_daemon", side_effect=self._run_inline):
+            self.panel._load_network_children(other_item)
+        self.assertIn("失败", self.panel.status_label.text())
+        self.assertIn("SQL与EAP均不可用", self.panel.status_label.text())
+
+        # QueryCancelledError must be handled without treating as empty or calling abort()
+        self.service.children_error_by_id[52] = QueryCancelledError("已取消")
+        with patch.object(upload_design_tree, "run_in_daemon", side_effect=self._run_inline):
+            self.panel._load_network_children(other_item)
+        self.assertIn("取消", self.panel.status_label.text())
+
+    def test_verify_upload_anchor_enforces_live_session_validation(self):
+        self._seed_parts()
+        # Even though cache has root_part_id, live port returns ERROR -> verify_upload_anchor must reject
+        self.service.basics_by_id[self.root_part_id] = ReadResult(
+            state=ReadState.ERROR,
+            complete=False,
+            errors=("会话校验失败",),
+        )
+        bad_res = self.panel.verify_upload_anchor(
+            part_id=self.root_part_id,
+            expected_identity=self.machine,
+        )
+        self.assertNotEqual(bad_res.state, PathState.RESOLVED)
+
+        # When live session returns fresh data, verify_upload_anchor succeeds
+        prod_ref = ProductRef(101, "PRODUCT-101", "试验产品", folder_paths=(self.folder,))
+        self.service.basics_by_id[self.root_part_id] = PartBasic(
+            part_id=self.root_part_id, identity=self.machine, name="试验整机"
+        )
+        self.service.parents_by_id[self.root_part_id] = []
+        self.service.products_by_part[self.root_part_id] = [prod_ref]
+        self.service.root_parts_by_product[101] = [
+            PathEdge(
+                parent_kind="product",
+                parent_id=101,
+                child_kind="part",
+                child_id=self.root_part_id,
+                reference_state=ReferenceState.OWNER,
+                link_class_id=1012,
+                link_id=801,
+                child_identity=self.machine,
+                child_name="试验整机",
+            )
+        ]
+        self.service.products_by_folder[self.folder] = [prod_ref]
+        ok_res = self.panel.verify_upload_anchor(
+            part_id=self.root_part_id,
+            expected_identity=self.machine,
+            product_id=101,
+            folder_path=self.folder,
+        )
+        self.assertEqual(ok_res.state, PathState.RESOLVED)
+        self.assertEqual(ok_res.design_path.folder_path, self.folder)
+
+    def test_sync_after_caxa_write_marks_stale_and_preserves_expanded_branches(self):
+        self._seed_parts()
+        other_prod_nid = design_tree.product_node_id(102, self.other_folder)
+        self.panel._expand_node_preserving_others(other_prod_nid)
+        other_folder_nid = design_tree.folder_node_id(self.other_folder)
+        self.assertTrue(self.panel._nodes[other_folder_nid].isExpanded())
+        self.assertTrue(self.panel._nodes[other_prod_nid].isExpanded())
+
+        self.panel.sync_after_caxa_write({"codes": [self.machine], "reason": "upload"})
+        self.assertTrue(self.panel._nodes[other_folder_nid].isExpanded())
+        self.assertTrue(self.panel._nodes[other_prod_nid].isExpanded())
+        machine_nodes = self.cache.find_parts_by_identity(self.machine)
+        self.assertTrue(machine_nodes)
+        self.assertEqual(machine_nodes[0]["freshness"], "stale")
+        self.assertIn("已同步 CAXA 变更", self.panel.status_label.text())
 
 
 if __name__ == "__main__":

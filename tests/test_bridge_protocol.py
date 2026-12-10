@@ -142,6 +142,7 @@ class BridgeProtocolTests(unittest.TestCase):
 
     def test_drawing_query_download_and_workflow_commands_are_idempotent_reads(self):
         for name in (
+            "part_basic_by_id",
             "query_part_navigation",
             "query_part_documents",
             "download_document_version",
@@ -152,6 +153,56 @@ class BridgeProtocolTests(unittest.TestCase):
         ):
             with self.subTest(name=name):
                 self.assertIn(name, bridge_module.READ_COMMANDS)
+
+    def test_session_generation_increments_on_login_and_transient_read_restart(self):
+        class SimBridge(CaxaBridge):
+            def __init__(self):
+                super().__init__()
+                self.sent = []
+                self.replies = []
+
+            def _spawn(self):
+                self._proc = SimpleNamespace(
+                    stdin=Mock(),
+                    stdout=Mock(),
+                    stderr=Mock(),
+                    poll=lambda: None,
+                    terminate=lambda: None,
+                    kill=lambda: None,
+                    wait=lambda timeout=0: 0,
+                )
+                self._logged_in = False
+
+            def _send_raw(self, cmd):
+                self.sent.append(cmd["cmd"])
+
+            def _readline(self, timeout):
+                return self.replies.pop(0)
+
+        bridge = SimBridge()
+        self.assertEqual(bridge.session_generation, 0)
+        bridge.replies = ['{"ok":true,"logged_in":true}']
+        bridge.login("127.0.0.1", 8900, "tester", "")
+        self.assertEqual(bridge.session_generation, 1)
+
+        bridge.replies = [
+            '{"ok":false,"error":"行为传播执行被终止"}',
+            '{"ok":true,"logged_in":true}',
+            '{"ok":true,"part_id":42}',
+        ]
+        resp = bridge.call({"cmd": "part_basic_by_id", "part_id": 42})
+        self.assertEqual(resp["part_id"], 42)
+        self.assertEqual(bridge.session_generation, 2)
+        self.assertEqual(
+            bridge.sent,
+            ["login", "part_basic_by_id", "login", "part_basic_by_id"],
+        )
+
+        # Write error must not retry or bump session_generation.
+        bridge.replies = ['{"ok":false,"error":"行为传播执行被终止"}']
+        with self.assertRaises(CaxaError):
+            bridge.call({"cmd": "unlink_part_relation"})
+        self.assertEqual(bridge.session_generation, 2)
 
     def test_stop_closes_pipes_and_waits_for_logout(self):
         proc = SimpleNamespace(
