@@ -2,7 +2,7 @@
 
 用于把扫描或可读工程图 PDF 识别、拆页、命名，并上传到 CAXA 协同管理
 2011，可选建立设计树借用关系并发起“审核打印”流程。内置独立
-“图纸查询”页，可按图号或名称只读查看装配层级、文档属性、PDF 第一页、
+“图纸查询”页，可按图号或名称只读查看装配层级、文档属性、PDF 多页预览、
 工作版本和审核流程。
 
 ## 发布与源码
@@ -23,8 +23,8 @@
 - `feat/qt6-frontend` 预览分支提供 PySide6/Qt6 上传与查询界面；查询页左侧支持
   ProductFolder 首屏、逐级展开的只读设计树、从查询结果反向定位，以及查询中
   可直接取消。
-- 上传端可独立运行，不依赖 Qwen 或识别模块；查询页的 PDF 第一页预览使用
-  轻量 `pypdfium2 + Pillow`，不会引入 Qwen 或 OCR。上传、建对象、关系变更
+- 上传端可独立运行，不依赖 Qwen 或识别模块；查询页的 PDF 预览使用
+  轻量 `pypdfium2 + Pillow` 逐页渲染，不会引入 Qwen 或 OCR。上传、建对象、关系变更
   和流程写入仍只走 EAP SDK；只有查询页允许通过 helper 复用 CAXA 自带配置和
   `CxDalDatabaseMgr` 执行代码内固定的只读查询。
 - 识别端可调用本机 Qwen 视觉服务，人工核对后导出上传包。
@@ -40,7 +40,7 @@
   `HT合同特殊/HGB系列` 等嵌套路径。`OM/OV/OW` 统一使用 `OW系列`；
   历史目录 `NS防爆箱` 和设计目录 `W6` 保持人工指定。
 - 同一界面清单使用稳定 `batch_id`，追加勾选或只处理部分行不会重传已确认项。
-- Qt6 预览分支最新离线回归：390 项单元测试、9 项边界/C# 源码验收、真实 Tk
+- Qt6 预览分支最新离线回归：391 项单元测试、9 项边界/C# 源码验收、真实 Tk
   UI 49 项、工艺 Tk UI 2 项通过。工作机真机验收与后续发布状态详见
   [验证记录](docs/VALIDATION.md)。
 - 私有开发仓库新增 `fixtures/caxa/2026-12-09` 合成离线夹具，用于复现
@@ -48,7 +48,7 @@
   时间线；公开仓库只保留兼容桥接代码和动态回归。
 - 新增只读“图纸查询”页：同一图号唯一查到 Part 后，左侧只显示
   ProductFolder → Product → 真实归属上级 → 原件 → 直接子项；右侧按
-  Drawing、工艺文档、3D 文档和其它分类显示属性，PDF 只嵌入第一页，
+  Drawing、工艺文档、3D 文档和其它分类显示属性，PDF 可逐页预览，
   EXB/DWG 等通过右键“查看”交给 Windows 文件关联。工作版本和各版本文件大小由
   helper 显式下载到本地查询缓存，不依赖 CAXA `temp~~` 临时目录长期存在。
 - 点击左树中的其他 Part 会切换右侧文档表，并显示该零件的图号、物料编码、
@@ -176,8 +176,10 @@ Qt6 预览分支单独构建，不包含在 `-All` 中：
 pwsh -NoProfile -ExecutionPolicy Bypass -File .\build_all.ps1 -QtPreview
 ```
 
-默认产物为 `dist\CAXA-Drawing-Uploader-Qt6-Preview.exe`。该预览分支尚未提升
-正式版本号，也未创建正式 Release。
+默认产物为 `dist\CAXA-Drawing-Uploader-Qt6-Preview.exe`。当前源码版本为
+`1.4.0`，可发布带预览 tag 的 GitHub prerelease；正式 GitHub Release 仍以
+`release/latest` 指向的 `v1.3.3` 为准。预览分支的实际分发包继续使用 onefile，
+onedir 仅用于本地测试。
 
 helper 必须由安装了 CAXA 2011r3 引用 DLL 的工作机从
 `app/caxa/caxa_helper/caxa_helper.cs` 编译。不要用旧 EXE 冒充新源码。

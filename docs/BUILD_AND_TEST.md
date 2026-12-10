@@ -28,7 +28,7 @@
 
 环境要求：PowerShell 7（`pwsh`）、Python 3.11+、PyInstaller、
 `tkinterdnd2`、`Pillow`、`pypdfium2`、`PySide6` 与 `.NET Framework 4`
-x86 `csc.exe`。Tk 上传端和 Qt6 预览端的 PDF 第一页预览均通过
+x86 `csc.exe`。Tk 上传端和 Qt6 预览端的 PDF 多页预览均通过
 `--collect-all pypdfium2` 打包；Qt6 构建显式排除 `tkinter` 和
 `tkinterdnd2`。
 
@@ -68,7 +68,8 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File .\build_all.ps1 -QtPreview
 - 默认产物：`dist/CAXA-Drawing-Uploader-Qt6-Preview.exe`。
 - 构建前同样校验 `caxa_helper.exe` 必须与当前 `caxa_helper.cs` 的编译记录一致。
 - 产物嵌入图标、`pypdfium2` 和当前 helper，排除 Tk 相关模块。
-- 当前分支只发布本地预览产物，不提升 `VERSION`，也不创建 GitHub Release。
+- 当前源码 `VERSION=1.4.0`，可发布测试用 GitHub prerelease；正式 Release
+  仍为 `v1.3.3`。实际分发继续使用 onefile，onedir 仅作为本地测试构建。
 - 每次替换预览 EXE 后先关闭旧进程，再核对文件 SHA-256 和窗口内版本号。
 
 ---
@@ -163,7 +164,7 @@ Get-Content "$env:TEMP\caxa_autoconfirmer.log" -Tail 50
 | **T4** | **独立发起流程与待核实恢复** | 模拟/筛选仅确认上传与关系的记录，或制造 `OP_PENDING` 后使用「核实待定结果」与「发起审核打印」 | 核实窗口不需手填内部 ID，后台自动回读证据或批确认未写入；独立「发起审核打印」不重传 PDF 仅补发关联 `1002+1003` 文档的流程 |
 | **T5** | **仅限本批新建借用原地撤回** *(新增)* | 同批上传并新建一条借用到错误 `03` 整机，**未发流程前**右键选择「撤回 CAXA 借用（仅限本批）…」；另验证已有借用、`reference=False` 归属及已发流程后右键行为 | 仅本批新建 `borrow` 边允许撤回，写前按 `parent_id` 回读且服务端校验 `require_reference=true`；撤回后 CAXA 中该借用边消失而父子 Part/图纸均完好；历史借用、归属边及已发流程任务不可撤回 |
 | **T6** | **弹窗边界与空密码/依赖 PATH** | 清空密码登录未设密测试账号；上传期间手工在 CAXA 客户端开启其他无关弹窗 | 空密码可保存并登录；无关人工弹窗与缺失 EAP PATH 机器均不发生误点或 `0x8007007E` |
-| **T7** | **只读图纸查询与预览** | 查询 `03` 整机、`04` 组件和 `01` 子件；粘贴带中文名文件名；输入 `01.21.01.SFD2-17` 做前缀查询；右键和 `Ctrl+C` 复制图纸 | 文件名自动提取图号；多个命中显示名称/代号选择表；点击其他 Part 后切换文档并显示属性；剪贴板含真实 `CF_HDROP` 文件，可在资源管理器粘贴；PDF 第一页可预览 |
+| **T7** | **只读图纸查询与预览** | 查询 `03` 整机、`04` 组件和 `01` 子件；粘贴带中文名文件名；输入 `01.21.01.SFD2-17` 做前缀查询；右键和 `Ctrl+C` 复制图纸 | 文件名自动提取图号；多个命中显示名称/代号选择表；点击其他 Part 后切换文档并显示属性；剪贴板含真实 `CF_HDROP` 文件，可在资源管理器粘贴；PDF 可逐页预览并测试旋转、缩放和拖拽 |
 
 ### 4.3 Qt6 预览版验收
 

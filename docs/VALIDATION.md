@@ -24,11 +24,11 @@
 | `app/caxa/caxa_helper/caxa_helper.exe` | `fae493f7d8da76b48fb7dca02048485aae349fa945bb7740d9c5092316400a4b` | 本地基于 CAXA 2011r3 引用编通的 x86 helper |
 | `dist/图纸上传助手.exe` | `5eb1eb7f6fd813cdf0e996a80a970ad2f66aa51f09d3a11044d0fec5c40a5419` | v1.3.3 真实文件剪贴板、文件名查询和结果选择表的 64 位单文件构建 |
 
-### 1.1 Qt6 预览分支验证基线（2026-12-01）
+### 1.1 Qt6 预览分支历史基线（2026-12-01）
 
 - 分支：`feat/qt6-frontend`
 - 最新功能提交：`f2a77a5 fix(query): support name search and cancellation`
-- `VERSION` 与 `app/version.py`：仍为 `1.3.3`；本地预览产物另用
+- 当时 `VERSION` 与 `app/version.py` 仍为 `1.3.3`；本地预览产物另用
   `v1.4.0-qt6-preview.4` 标识，尚未发布正式 Release。
 
 | 工件 | SHA-256 | 说明 |
@@ -37,7 +37,7 @@
 | `app/caxa/caxa_helper/caxa_helper.exe` | `d44ebd62a02152ebcdc38e93d74e8bf1c11dc10357711d5872da82a0333edf69` | 基于 CAXA 2011r3 引用编通的 x86 helper |
 | `dist/CAXA-Drawing-Uploader-Qt6-Preview.exe` | `fd3646c97242edeace6656013c3f5de6552b37cae1a22ef1f6b3a17a4f3f0713` | `-EN` 工艺文档与人工整机覆盖修复后的本地预览 EXE |
 
-### 1.2 最新远端审计基线（2026-12-02）
+### 1.2 历史远端审计基线（2026-12-02）
 
 - 分支：`feat/qt6-frontend`
 - 远端/本地 HEAD：
@@ -68,7 +68,7 @@
 - preview.32 EXE SHA-256：
   `2c3ebf4d453f599a33445f3b8835aa78469b33931cb82324f944086627fcd8fe`
 - 私有开发仓库新增离线夹具：`fixtures/caxa/2026-12-09/`。
-- 验证：`compileall` 通过；全量离线单测 `390` 项通过；4 套外部验收
+- 验证：`compileall` 通过；全量离线单测 `391` 项通过；4 套外部验收
   `79` 项全部通过（独立 `19`、纯工艺 `2`、UI `49`、边界/C# `9`）；
   preview.32 已通过 12 秒启动冒烟。
 
@@ -111,7 +111,8 @@
   `10990/10991/11003/14163`；需过滤 activity/workitem。
 - `WFProcessInst` 类属性包含 `template_id`、状态、创建人和时间。
 - Windows Shell 对 PDF/EXB/DWG 只返回文件图标，不能用作嵌入预览。
-- 由此确定首版只嵌入预览 PDF 第一页；其它文件统一提示右键查看，外部打开
+- 当时首版只嵌入预览 PDF 第一页，后续已扩展为多页翻页、旋转与缩放。
+- 其它文件统一提示右键查看，外部打开
   遵循 Windows 文件关联。
 
 ### 2.3 2026-11-30 图纸查询功能实现验证
@@ -141,7 +142,7 @@
   `10990 / 10991 / 11003 / 14163`，均映射模板 `审核打印`；
   activity/workitem 被过滤。
 - 真实 Tk 查询页现场截图验证了 `HX系列 → 产品 → 整机 → 借用子项`、
-  分类文档表、当前文件大小补全和 PDF 第一页预览。
+  分类文档表、当前文件大小补全和当时的 PDF 第一页预览。
 - 性能定位与修复：
   - 原首次 `query_part_navigation` 为 `34.909s`，同一 helper 会话第二次
     `0.195s`；身份、Part 和 Document 查询均低于 `0.7s`，说明不是 CAXA 数据
@@ -160,7 +161,7 @@
   - 查询页只持久缓存显式下载文件和预览 PNG；Part/文档/版本/流程元数据每次
     搜索实时读取。
 - UI 复核：右侧文档表与预览/版本区已调整为主窗口高度约 `38% / 62%`；
-  工作版本表全部列在默认宽度内可见，PDF 第一页可完整缩放进放大后的预览区。
+  工作版本表全部列在默认宽度内可见，当时的 PDF 第一页可完整缩放进放大后的预览区。
 - 查看缓存文件改用图纸显示名保存，单元测试覆盖中文名称、扩展名保留和 Windows
   非法字符清理；内部唯一性由 `documents/class_id_drawing_id/version/size`
   目录保证。
@@ -191,7 +192,7 @@
   834 个合成文档、2502 个合成版次和 139 个合成流程；真实文档内容全部替换为
   明显标注的 `SYNTHETIC` 占位模板。
 - 私有仓库快照清单和全部文件 SHA-256 校验通过。
-- 真实 Tk 界面验证：查询 `SYN.01.ROOT` 返回 4 个文档，加载 PDF 第一页成功，
+- 真实 Tk 界面验证：查询 `SYN.01.ROOT` 返回 4 个文档，当时加载 PDF 第一页成功，
   端到端约 `0.157s`。
 - 定向回归：`test_query_feature` 10 项、`test_fixture_bridge` 1 项及
   `compileall` 通过；私有仓库内再次执行 11 项定向回归和离线 UI 探针通过。
@@ -811,6 +812,18 @@
   - `python -m compileall -q app tests`：通过；
   - 定向回归（`test_upload_design_tree_regressions` `10` 项 + `test_qt_linkage_features` + `test_theme_and_linkage` + `test_query_feature`）：沙箱 `58/59` 通过（仅 `test_file_clipboard_contains_real_file_drop` 受沙箱剪贴板权限限制）；
   - 宿主机全量离线单元测试 `python -m unittest discover -s tests -p "test_*.py" -q`：**`391` 项通过（`skipped=2`）**。
+
+### 2.37 2026-12-10 文档与当前实现一致性校准
+
+- PDF 预览已从早期“仅第一页”升级为逐页渲染：Tk 使用 Canvas +
+  `PhotoImage`，Qt 使用 `QGraphicsView/QPixmap`；两边均支持前后翻页、
+  `PgUp/PgDn`、左右旋转 90°、适应窗口、100%/加减缩放、`Ctrl+滚轮` 和拖拽。
+- 文档已同步当前模块地图、上传页右侧设计树、`document_states` 变更分类、
+  脱敏诊断包、图号清单批量导出、ZIP/CSV 导出和设计树排序。
+- GitHub 发布状态已按 API 核实：`v1.4.0` 和
+  `v1.4.0-qt6-preview.32` 均为 prerelease，正式最新仍为 `v1.3.3`。
+- 预览分支可创建测试 prerelease；实际分发继续 onefile，onedir 仅用于本地测试。
+- 当前全量离线单元测试 `391` 项通过，`compileall` 通过。
 
 ## 3. 真机验证状态矩阵
 

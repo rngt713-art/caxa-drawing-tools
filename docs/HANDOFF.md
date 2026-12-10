@@ -19,8 +19,9 @@
 
 > 继续改代码、重构或处理外部评审前，请先读 [`BUSINESS_REQUIREMENTS.md`](BUSINESS_REQUIREMENTS.md)、[`IMPLEMENTATION.md`](IMPLEMENTATION.md)，涉及 helper/CAXA 接口时加读 [`CAXA_INTERNALS.md`](CAXA_INTERNALS.md)。
 
-## 当前 Qt6 预览分支（2026-12-09 文件代号回退交接与设计树定位修复）
+## 当前 Qt6 预览分支（2026-12-10 设计树定位修复与文档校准）
 
+- **当前远端 head：`51922f4`。**
 - **最近补充修复（基于 `09e6b7b`）**：
   - 修复 [`app/qt_ui/upload_design_tree.py`](../app/qt_ui/upload_design_tree.py) `_locate_and_select` 后台定位未缓存零件/图纸时在 `chain` 赋值前读取 `chain[0][0]` 触发的 `UnboundLocalError`，改为先拉取并写入产品根零件缓存再计算归属父链。
   - [`tests/test_upload_design_tree_regressions.py`](../tests/test_upload_design_tree_regressions.py) 新增冷缓存零件远端定位回归（`10` 项全部通过）；全量离线单元测试 **`391` 项通过**（`skipped=2`）。
@@ -38,8 +39,10 @@
 - 上传页右侧设计树已标记全部受影响文档：`新增`、`图纸新增`、`图纸升版`、
   `工艺文档新增`、`工艺文档升版`。预检按宿主 Part 当前文档页签与同图号匹配
   结果分类，既有文档节点挂在真实归属 Part 下。
-- 最新离线验证：`compileall` 通过；全量单测 **`390` 项通过**；4 套外部验收
+- 最新离线验证：`compileall` 通过；全量单测 **`391` 项通过**；4 套外部验收
   **`79` 项全部通过**（独立 `19`、纯工艺 `2`、UI `49`、边界/C# `9`）。
+- Tk 与 Qt 查询页、单图升版预览均已支持 PDF 多页翻页、左右旋转 90°、
+  适应窗口、100%/加减缩放、`Ctrl+滚轮` 和拖拽，不再只显示第一页。
 - preview.32 已重建并通过 12 秒启动冒烟：
   `outputs/release-v1.4.0-qt6-preview.32/CAXA-Drawing-Uploader-Qt6-Preview.exe`
   SHA-256 `2c3ebf4d453f599a33445f3b8835aa78469b33931cb82324f944086627fcd8fe`。
@@ -53,8 +56,12 @@
 - GitHub prerelease：
   `https://github.com/rngt713-art/caxa-drawing-tools/releases/tag/v1.4.0-qt6-preview.32`
   目标提交 `5128923`；上传 EXE、ZIP 和 `SHA256SUMS.txt`。该版本仍为预览
-  prerelease，不代表正式 `v1.4.0` Release。
-- `agent-mcp/requirements.txt` 的用户原有差异保持未提交。
+  prerelease，不代表正式 `v1.4.0` Release；后续 `521f0a6`、`51922f4`
+  不在该预览资产内。
+- 本地 onedir 测试目录：
+  `outputs/release-v1.4.0-qt6-preview.32-onedir-test`，仅用于验证；
+  实际分发继续使用 onefile。
+- `agent-mcp/requirements.txt` 已按 `.gitattributes` 统一为 LF，工作树干净。
 
 ### 远端新增修复 `22a2c30`
 
@@ -205,7 +212,7 @@
 5. **2026-11-30 图纸查询页**：
    - 已新增 helper 只读聚合、完整文档属性、显式版本下载、流程反查和
      ProductPartLink 兜底命令；
-   - 已新增独立 `CaxaQueryService`、有限关系树、分类文档表、PDF 第一页预览、
+   - 已新增独立 `CaxaQueryService`、有限关系树、分类文档表、PDF 预览、
      工作版本、流程表和 Windows 文件关联查看；
    - 查询使用独立 helper 会话，不需要上传任务锁或 journal；
    - 现场只读验证了 `04.22.HX18E20H-01`、`03.HT.HGB05-05025B`、
@@ -245,7 +252,8 @@
   ProductFolder → Product → 归属上级 → 原件 → 全部直接子级。
 - 初版不显示原件借用上级；子级同时显示归属与借用。
 - 文档只显示右侧分类表，不进入左树。
-- PDF 第一页嵌入预览；EXB/DWG 及其它文件不嵌入预览，提示右键查看。
+- PDF 当时先支持第一页嵌入预览，后续已扩展为多页翻页、旋转与缩放；
+  EXB/DWG 及其它文件不嵌入预览，提示右键查看。
 - 文档右键固定“查看 / 工作版本 / 流程”。
 - 查看全部遵循 Windows 文件关联；文件先由 helper 下载到应用缓存。
 - 工作版本、流程列按 CAXA 截图显示；图号反查流程使用

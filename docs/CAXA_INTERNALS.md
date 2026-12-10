@@ -234,9 +234,10 @@ Python 再以 `document_id + version_object_id + size + extension` 命名移动�
 外部 EXE。Windows Shell `IShellItemImageFactory` 对 PDF/EXB/DWG 实测都只
 返回文件类型图标，不是图纸内容缩略图。
 
-因此查询页首版：
+因此查询页的 PDF 预览采用：
 
-- 只嵌入预览 PDF 第一页；
+- 读取 PDF 总页数并按当前页后台渲染 PNG；支持逐页翻页、旋转和缩放；
+- Tk 使用 Canvas + `PhotoImage`，Qt 使用 `QGraphicsView/QPixmap`；
 - EXB/DWG 及其它文件提示右键“查看”；
 - “查看”遵循 Windows 文件关联。
 

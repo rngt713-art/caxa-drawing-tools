@@ -17,7 +17,9 @@ app/
 ├── upload_main.py            # Tk 正式端入口、事件循环、busy 冻结、拖放与右键菜单
 ├── qt_main.py                # PySide6/Qt6 预览端入口
 ├── query_view.py             # Tk 独立只读查询页、文档表、预览/版本/流程视图
-├── query_service.py          # 独立 CAXA 查询会话、版本缓存与 PDF 第一页渲染
+├── query_service.py          # 独立 CAXA 查询会话、版本下载、逐页 PDF 渲染与打包导出
+├── clipboard_files.py        # Windows CF_HDROP 真实文件剪贴板
+├── diagnostics.py            # 脱敏诊断包、日志/SQLite 快照与清单
 ├── design_tree.py            # 只读 ProductFolder/Product/Part 设计树 SQLite 缓存
 ├── query_logic.py            # 查询树、文档分类、版本/流程展示的纯逻辑
 ├── upload_ui_logic.py        # 冻结快照、层级树展示模型、图号迁移、待核实业务文案格式化
@@ -33,6 +35,7 @@ app/
 ├── version.py                # 版本读取与比较（对应仓库根 VERSION）
 ├── qt_ui/
 │   ├── upload_page.py        # Qt6 上传页
+│   ├── upload_design_tree.py # Qt6 上传页右侧设计树、计划变更覆盖层与定位
 │   ├── upload_tree.py        # Qt6 层级树、拖放和关系编辑
 │   ├── query_page.py         # Qt6 设计树、查询、取消、定位、文档与预览
 │   ├── query_preview.py      # Qt6 PDF 预览控件
@@ -284,8 +287,17 @@ app/
 
 ### 9.3 PDF 预览
 
-- 只渲染 PDF 第一页；`CaxaQueryService.render_pdf_preview()` 在后台 worker
-  使用 `pypdfium2 + Pillow` 生成 PNG，Tk 主线程只创建 `PhotoImage`。
+- `CaxaQueryService.pdf_page_count()` 读取总页数，
+  `render_pdf_page()` 将页码限制在有效范围后调用
+  `render_pdf_preview(page_index=...)`。每页由后台 worker 使用
+  `pypdfium2 + Pillow` 渲染 PNG，并按 PDF 路径、大小、修改时间、目标尺寸和
+  页码生成缓存键。
+- Tk 预览在后台线程下载/渲染，主线程用 Canvas + `PhotoImage` 显示，支持
+  上一页/下一页、`PgUp/PgDn`、左右旋转 90°、适应窗口、100%/加减缩放、
+  `Ctrl+滚轮` 和拖拽。
+- Qt 预览使用 `QtPdfPreviewWidget`：`QGraphicsView` + `QPixmap` 显示当前页，
+  工具栏与快捷键提供同样的翻页、旋转、缩放和拖拽；单图升版对话框的本地 PDF
+  与 CAXA 对照区均复用该控件。
 - 查询页先显式下载到 `%LOCALAPPDATA%\caxa_query_cache`，再渲染；CAXA 临时
   目录只作 SDK 内部中间路径。
 - EXB/DWG 及其它类型不进入嵌入预览；选择后显示“右键查看”，避免引入
@@ -315,6 +327,9 @@ app/
 
 ## 10. Qt 预览版查询、设计树与定位
 
+- 查询页 PDF 预览和单图升版对照均使用 `QtPdfPreviewWidget`。翻页时只请求目标
+  页 PNG，旋转和缩放优先作用于已加载页面图；切换文档或版本时旧请求编号失效，
+  防止迟到页图覆盖当前文档。
 - 查询页左侧使用 `QTabWidget`，包含“设计树”和“查询结果”两个标签页。
 - `app/design_tree.py::DesignTreeCache` 按服务器、端口和用户名隔离 SQLite
   缓存；不同账号不共享设计树。
@@ -438,7 +453,7 @@ app/
 - 写入返回 false、关系回读不到或抛异常后是否已写入无法确认时，界面提示刷新
   目标整机文档并人工核实，不提供自动重试。
 
-## 14. 打包导出路径与最新版本
+## 14. 打包导出、诊断包与设计树排序
 
 - `config.DEFAULTS` 新增 `last_export_dir`；`QtExportDrawingsDialog` 初始化时
   读取该目录，存在则作为默认输出目录。
@@ -451,3 +466,15 @@ app/
   Object ID 依次排序，仅保留最新记录；被去除数量写入
   `version_duplicates_skipped` 并计入过滤跳过。
 - 关闭选项时维持原行为：所有记录都导出，同名目标继续添加 `_(2)` 等唯一后缀。
+- 导出范围支持当前零件、当前零件加全部直接子项、递归全部下级，或粘贴
+  ERP/Excel/文本图号清单按图号批量导出；可按文档类别、PDF/CAD/全部文件类型和
+  全部/仅发布状态过滤，支持平面目录或按零件分目录、CSV 清单和可选 ZIP，
+  并可在运行中取消。
+- `diagnostics.py::export_diagnostic_bundle()` 生成脱敏 ZIP：配置中的
+  password/token/cookie/auth/DPAPI 字段替换为占位符，最近任务和待核实操作生成
+  摘要，SQLite 通过只读备份合并 WAL；日志单文件最多保留末尾 5 MiB，设计树
+  SQLite 超过 50 MiB 时不直接打包并记录跳过原因。包内 `manifest.json`
+  记录每个包含项的大小、总大小及跳过项。
+- 设计树排序支持图号/名称各自升序或降序，选择写入
+  `design_tree_sort_mode`；产品按显示名称排序，Part/根零件按图号排序。上传页
+  保存配置时会重新读取最新配置，不能覆盖查询页刚写入的排序模式。
