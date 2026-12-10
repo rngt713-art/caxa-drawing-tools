@@ -50,6 +50,7 @@ if HAS_PYSIDE6:
             self.basics_by_id: dict[int, PartBasic] = {}
             self.parents_by_id: dict[int, list[PathEdge]] = {}
             self.products_by_part: dict[int, list[ProductRef]] = {}
+            self.query_products_by_keyword: dict[str, list[ProductRef]] = {}
             self.children_by_id: dict[int, list[PathEdge]] = {}
             self.children_error_by_id: dict[int, Exception | ReadResult] = {}
             self.search_handler = None
@@ -206,7 +207,9 @@ if HAS_PYSIDE6:
             return self._ok((), state=ReadState.EMPTY)
 
         def query_product_read(self, keyword: str, *, token=None, priority=None):
-            return self._ok((), state=ReadState.EMPTY)
+            self.calls.append(("query_product_read", keyword))
+            prods = tuple(self.query_products_by_keyword.get(keyword, ()))
+            return self._ok(prods, state=ReadState.LOADED if prods else ReadState.EMPTY)
 
         def document_sizes_read(self, documents, *, token=None, priority=None):
             return self._ok({}, state=ReadState.EMPTY)
@@ -988,6 +991,38 @@ class UploadDesignTreeRegressionTests(unittest.TestCase):
         self.assertTrue(machine_nodes)
         self.assertEqual(machine_nodes[0]["freshness"], "stale")
         self.assertIn("已同步 CAXA 变更", self.panel.status_label.text())
+
+    def test_upload_panel_product_locate_without_hint_returns_ambiguous_never_picks_first_folder(self):
+        # Product exists under BOTH self.folder and self.other_folder; without folder hint,
+        # the full UploadDesignTreePanel flow must return AMBIGUOUS rather than auto-picking folder_paths[0].
+        multi_prod = ProductRef(
+            205,
+            "03.MULTI.01",
+            "多目录产品",
+            folder_paths=(self.folder, self.other_folder),
+        )
+        self.service.query_products_by_keyword["03.MULTI.01"] = [multi_prod]
+        self.service.folder_paths_by_product[205] = (self.folder, self.other_folder)
+        self.service.products_by_folder[self.folder] = [multi_prod]
+        self.service.products_by_folder[self.other_folder] = [multi_prod]
+
+        item = {
+            "code": "03.MULTI.01",
+            "kind": "machine_drawing",
+            "prechecked": True,
+            "series_product_exists": True,
+            "series_product_part_exists": False,
+        }
+        with patch.object(upload_design_tree, "run_in_daemon", side_effect=self._run_inline):
+            res = self.panel.locate_upload_target("03.MULTI.01", [item], [], {}, None)
+
+        self.assertEqual(res["intent"].value, "product")
+        self.assertIn("多个", self.panel.locate_status_label.text())
+        self.assertIsNone(
+            self.panel._planned_items_by_id.get(
+                upload_design_tree.planned_node_id("03.MULTI.01")
+            )
+        )
 
 
 if __name__ == "__main__":

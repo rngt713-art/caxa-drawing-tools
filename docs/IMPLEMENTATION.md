@@ -485,7 +485,7 @@ app/
 
 ## 15. 统一 Part 上下文、设计树定位与查询解析（直接重构方案）
 
-> **落地状态（2026-12-10，`feat/qt6-frontend` 提交 `06bb619`）**：目标架构已按本节契约完整落地并完成双页切换、`FixtureBridge` 对齐、Tk 同名 API 保留与全量离线验收；当前仍保留 3 项有意设计的保守边界——① helper `EnsureProductFolderPaths` 遇到任意局部目录异常时保守不固化整份索引，② Schema `v3` `freshness` / TTL 动态后台再验证策略待真机耗时统计后按需调优，③ 固定只读 `WITH (NOLOCK)` SQL 继续严格排除在上传写前查重/写后回读之外。
+> **落地状态（2026-12-10，`feat/qt6-frontend`，基础重构提交 `06bb619` 并完成交叉审核收口）**：目标架构已按本节契约完整落地并完成双页切换、`FixtureBridge` 对齐、Tk 同名公共接口与 `CaxaQueryService.navigate()` 内部委托 `PartContextResolver`、目录局部刷新旧快照保留、分页跨源切换阻断、Product 唯一性 `AMBIGUOUS`/`INCOMPLETE` 门禁与内存 section TTL/LRU 淘汰等收口；当前仍保留 3 项有意设计的保守边界——① helper `EnsureProductFolderPaths` 遇到任意局部目录异常时保守不固化整份索引，② Schema `v3` 与内存 `freshness` / TTL 参数待真机耗时统计后按需微调，③ 固定只读 `WITH (NOLOCK)` SQL 继续严格排除在上传写前查重/写后回读之外。
 
 本节受 [`CORE_CONSTRAINTS.md`](CORE_CONSTRAINTS.md) 约束：目标架构优先和旧实现
 非约束只适用于尚未正式发版、尚未合并的 Qt6 预览分支；合并/正式发布后该声明

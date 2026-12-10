@@ -2234,36 +2234,6 @@ class UploadDesignTreePanel(QFrame):
                     )
                 target_part_id = chosen.part_id
 
-            if (
-                resolved_intent == PathIntent.PRODUCT
-                and target_prod_id <= 0
-                and code
-            ):
-                qprod_res = resolver.port.query_product_read(
-                    code, token=token, priority=RequestPriority.INTERACTIVE
-                )
-                if qprod_res.state == ReadState.CANCELLED:
-                    return LocateResult(
-                        state=PathState.CANCELLED,
-                        intent=resolved_intent,
-                        errors=("请求已取消",),
-                    )
-                exact_prods = [
-                    p
-                    for p in (qprod_res.value or ())
-                    if p.identity.strip().casefold() == code.strip().casefold()
-                ]
-                if len(exact_prods) == 1:
-                    target_prod_id = exact_prods[0].product_id
-                    if not target_folder and exact_prods[0].folder_paths:
-                        target_folder = exact_prods[0].folder_paths[0]
-                elif len(exact_prods) > 1:
-                    return LocateResult(
-                        state=PathState.AMBIGUOUS,
-                        intent=resolved_intent,
-                        warnings=("存在多个同名或同代号产品：%s" % code,),
-                    )
-
             return locator.locate(
                 intent=resolved_intent,
                 part_id=target_part_id,

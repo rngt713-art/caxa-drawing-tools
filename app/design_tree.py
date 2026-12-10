@@ -213,7 +213,15 @@ class DesignTreeStore(Protocol):
         preserve_products: bool | None = None,
         source: str = "",
         session_generation: int = 0,
+        complete: bool = True,
     ) -> dict: ...
+    def mark_folders_stale(
+        self,
+        *,
+        error: str = "",
+        source: str = "",
+        session_generation: int = 0,
+    ) -> None: ...
     def replace_folder_products(
         self,
         folder_node_id_value: str,
@@ -837,6 +845,70 @@ class DesignTreeCache:
                 connection.rollback()
                 raise
 
+    def mark_folders_stale(
+        self,
+        *,
+        error: str = "",
+        source: str = "",
+        session_generation: int = 0,
+    ) -> None:
+        now = int(time.time())
+        err_text = _text(error)
+        with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                root = connection.execute(
+                    "SELECT children_total, children_state, children_updated_at "
+                    "FROM nodes WHERE node_id=?",
+                    (ROOT_NODE_ID,),
+                ).fetchone()
+                if root is None:
+                    self._upsert_node(
+                        connection,
+                        node_id=ROOT_NODE_ID,
+                        parent_id=None,
+                        kind="root",
+                        object_id=0,
+                        identity="",
+                        name=ROOT_NODE_LABEL,
+                        display_path="",
+                        sort_key="",
+                        data={"kind": "root"},
+                        now=now,
+                        source=source,
+                        freshness=FreshnessState.STALE,
+                        session_generation=session_generation,
+                        children_state="unknown",
+                        children_total=0,
+                        children_updated_at=0,
+                        preserve_children_meta=False,
+                    )
+                else:
+                    connection.execute(
+                        "UPDATE nodes SET freshness='stale', updated_at=?, "
+                        "source=CASE WHEN ?!='' THEN ? ELSE source END, "
+                        "session_generation=CASE WHEN ?>0 THEN ? ELSE session_generation END "
+                        "WHERE node_id=?",
+                        (
+                            now,
+                            source,
+                            source,
+                            int(session_generation or 0),
+                            int(session_generation or 0),
+                            ROOT_NODE_ID,
+                        ),
+                    )
+                if err_text:
+                    connection.execute(
+                        "INSERT OR REPLACE INTO meta(key, value) "
+                        "VALUES('last_error', ?)",
+                        (err_text,),
+                    )
+                connection.commit()
+            except Exception:
+                connection.rollback()
+                raise
+
     def replace_skeleton(
         self,
         folders: Iterable[dict],
@@ -846,7 +918,20 @@ class DesignTreeCache:
         preserve_products: bool | None = None,
         source: str = "",
         session_generation: int = 0,
+        complete: bool = True,
     ) -> dict:
+        if not complete:
+            self.mark_folders_stale(
+                error=error or "目录索引读取不完整",
+                source=source,
+                session_generation=session_generation,
+            )
+            return {
+                "folders": len(self.all_folders()),
+                "products": 0,
+                "last_sync": int(time.time()),
+                "stale": True,
+            }
         now = int(time.time())
         folder_rows = [dict(value) for value in folders if isinstance(value, dict)]
         product_rows = (

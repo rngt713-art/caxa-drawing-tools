@@ -961,77 +961,7 @@ class QtQueryPage(QWidget):
     @staticmethod
     def _context_to_navigation(ctx: PartContext) -> dict[str, Any]:
         """Build the UI navigation view-model from PartContext."""
-        basic = ctx.basic.value
-        part_dict: dict[str, Any] = (
-            basic.to_legacy_dict()
-            if basic is not None
-            else {
-                "object_id": ctx.ref.part_id,
-                "class_id": 1019,
-                "identity": ctx.ref.identity,
-                "name": ctx.ref.name,
-                "MaterialNo": "",
-                "description": "",
-                "creator": "",
-                "creationdate": "",
-                "lastmodifier": "",
-                "lastmodifydate": "",
-            }
-        )
-        oc: OwnerChainEvidence | None = (
-            ctx.owner_chain.value
-            if ctx.owner_chain.value is not None
-            else None
-        )
-        raw_products = tuple(ctx.products.value or ())
-        if not raw_products and oc is not None:
-            raw_products = tuple(oc.products or ())
-        products = [p.to_legacy_dict() for p in raw_products]
-
-        own_parents: list[dict[str, Any]] = []
-        if oc is not None and oc.edges:
-            last_edge = oc.edges[-1]
-            own_parents.append(
-                {
-                    "parent_id": last_edge.parent_id,
-                    "parent_identity": last_edge.parent_identity,
-                    "parent_name": last_edge.parent_name,
-                    "reference": False,
-                    "reference_state": ReferenceState.OWNER.value,
-                    "link_id": last_edge.link_id,
-                    "link_class_id": last_edge.link_class_id,
-                }
-            )
-
-        children: list[dict[str, Any]] = []
-        for edge in ctx.children.value or ():
-            children.append(
-                {
-                    "child_id": edge.child_id,
-                    "child_identity": edge.child_identity,
-                    "child_name": edge.child_name,
-                    "reference": parse_optional_bool(edge.reference_state),
-                    "reference_state": edge.reference_state.value,
-                    "link_id": edge.link_id,
-                    "link_class_id": edge.link_class_id,
-                    "serial_no": edge.serial_no,
-                }
-            )
-
-        warnings: list[str] = []
-        for sec in (ctx.basic, ctx.products, ctx.owner_chain, ctx.children):
-            for w in sec.warnings:
-                if w and w not in warnings:
-                    warnings.append(w)
-
-        return {
-            "part": part_dict,
-            "own_parents": own_parents,
-            "children": children,
-            "products": products,
-            "warnings": warnings,
-            "children_summary": dict(ctx.children_summary.value or {}),
-        }
+        return ctx.to_legacy_navigation()
 
     def _update_design_busy_ui(self) -> None:
         busy_any = (

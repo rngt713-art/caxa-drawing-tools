@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from dataclasses import dataclass, field, replace
 from enum import Enum, IntEnum
 import math
@@ -16,6 +17,16 @@ import uuid
 T = TypeVar("T")
 
 PROTOCOL_VERSION = 2
+
+DEFAULT_SECTION_TTLS: dict[str, float] = {
+    "basic": 300.0,
+    "products": 180.0,
+    "owner_chain": 180.0,
+    "children_summary": 120.0,
+    "children": 120.0,
+    "documents": 60.0,
+    "sizes": 600.0,
+}
 
 _QUERY_CODE_RE = re.compile(r"^([0-9A-Za-z][0-9A-Za-z._-]*)")
 _DRAWING_EXTENSION_RE = re.compile(
@@ -541,6 +552,80 @@ class PartContext:
     def section_result(self, name: str) -> ReadResult[Any]:
         return getattr(self, name)
 
+    def to_legacy_navigation(self) -> dict[str, Any]:
+        """Build legacy dict representation for Tk/Qt callers."""
+        basic = self.basic.value
+        part_dict: dict[str, Any] = (
+            basic.to_legacy_dict()
+            if basic is not None
+            else {
+                "object_id": self.ref.part_id,
+                "class_id": 1019,
+                "identity": self.ref.identity,
+                "name": self.ref.name,
+                "MaterialNo": "",
+                "description": "",
+                "creator": "",
+                "creationdate": "",
+                "lastmodifier": "",
+                "lastmodifydate": "",
+            }
+        )
+        oc: OwnerChainEvidence | None = (
+            self.owner_chain.value
+            if self.owner_chain.value is not None
+            else None
+        )
+        raw_products = tuple(self.products.value or ())
+        if not raw_products and oc is not None:
+            raw_products = tuple(oc.products or ())
+        products = [p.to_legacy_dict() for p in raw_products]
+
+        own_parents: list[dict[str, Any]] = []
+        if oc is not None and oc.edges:
+            last_edge = oc.edges[-1]
+            own_parents.append(
+                {
+                    "parent_id": last_edge.parent_id,
+                    "parent_identity": last_edge.parent_identity,
+                    "parent_name": last_edge.parent_name,
+                    "reference": False,
+                    "reference_state": ReferenceState.OWNER.value,
+                    "link_id": last_edge.link_id,
+                    "link_class_id": last_edge.link_class_id,
+                }
+            )
+
+        children: list[dict[str, Any]] = []
+        for edge in self.children.value or ():
+            children.append(
+                {
+                    "child_id": edge.child_id,
+                    "child_identity": edge.child_identity,
+                    "child_name": edge.child_name,
+                    "reference": parse_optional_bool(edge.reference_state),
+                    "reference_state": edge.reference_state.value,
+                    "link_id": edge.link_id,
+                    "link_class_id": edge.link_class_id,
+                    "serial_no": edge.serial_no,
+                }
+            )
+
+        warnings: list[str] = []
+        for sec in (self.basic, self.products, self.owner_chain, self.children):
+            for w in sec.warnings:
+                if w and w not in warnings:
+                    warnings.append(w)
+
+        return {
+            "part": part_dict,
+            "own_parents": own_parents,
+            "children": children,
+            "products": products,
+            "warnings": warnings,
+            "children_summary": dict(self.children_summary.value or {}),
+        }
+
 
 @dataclass(frozen=True)
 class LocateResult:
@@ -728,11 +813,57 @@ class PartContextResolver:
         }
     )
 
-    def __init__(self, port: PartReadPort) -> None:
+    def __init__(
+        self,
+        port: PartReadPort,
+        *,
+        section_ttls: dict[str, float] | None = None,
+        max_cache_entries: int = 512,
+    ) -> None:
         self._port = port
         self._lock = threading.Lock()
         self._inflight: dict[tuple[Any, ...], _SingleFlightEntry] = {}
-        self._section_cache: dict[tuple[Any, ...], ReadResult[Any]] = {}
+        self._section_cache: OrderedDict[tuple[Any, ...], ReadResult[Any]] = OrderedDict()
+        merged_ttls = dict(DEFAULT_SECTION_TTLS)
+        if section_ttls:
+            for k, v in section_ttls.items():
+                merged_ttls[str(k)] = float(v)
+        self._section_ttls = merged_ttls
+        self._max_cache_entries = max(16, int(max_cache_entries))
+
+    def _is_cache_entry_fresh(
+        self, section_name: str, entry: ReadResult[Any]
+    ) -> bool:
+        if entry.state not in (ReadState.LOADED, ReadState.EMPTY):
+            return False
+        if entry.freshness == FreshnessState.STALE:
+            return False
+        if entry.observed_at <= 0:
+            return False
+        ttl = self._section_ttls.get(section_name, 180.0)
+        if ttl <= 0:
+            return False
+        return (time.time() - entry.observed_at) <= ttl
+
+    def _store_section_cache_locked(
+        self,
+        cache_key: tuple[Any, ...],
+        result: ReadResult[Any],
+    ) -> None:
+        if result.freshness == FreshnessState.STALE:
+            return
+        stored = result
+        updates: dict[str, Any] = {}
+        if stored.observed_at <= 0:
+            updates["observed_at"] = time.time()
+        if stored.freshness == FreshnessState.UNKNOWN:
+            updates["freshness"] = FreshnessState.FRESH
+        if updates:
+            stored = replace(stored, **updates)
+        self._section_cache[cache_key] = stored
+        self._section_cache.move_to_end(cache_key)
+        while len(self._section_cache) > self._max_cache_entries:
+            self._section_cache.popitem(last=False)
 
     @property
     def port(self) -> PartReadPort:
@@ -759,7 +890,7 @@ class PartContextResolver:
         with self._lock:
             keys_to_drop = []
             for key in self._section_cache:
-                key_acct, key_part_id, _key_gen, key_section = key
+                key_acct, key_part_id, _key_gen, key_section = key[:4]
                 if target_account is not None and key_acct != target_account:
                     continue
                 if part_id is not None and key_part_id != int(part_id):
@@ -1003,11 +1134,11 @@ class PartContextResolver:
         if not force_refresh:
             with self._lock:
                 cached = self._section_cache.get(cache_key)
-                if cached is not None and cached.state in (
-                    ReadState.LOADED,
-                    ReadState.EMPTY,
-                ):
-                    return cached
+                if cached is not None:
+                    if self._is_cache_entry_fresh(section_name, cached):
+                        self._section_cache.move_to_end(cache_key)
+                        return cached
+                    self._section_cache.pop(cache_key, None)
 
         if token is not None and token.is_cancelled:
             return ReadResult(
@@ -1070,11 +1201,12 @@ class PartContextResolver:
                     if (
                         result.state in (ReadState.LOADED, ReadState.EMPTY)
                         and result.complete
+                        and result.freshness != FreshnessState.STALE
                         and now_acct == acct
                         and now_gen == sess_gen
                     ):
                         with self._lock:
-                            self._section_cache[cache_key] = result
+                            self._store_section_cache_locked(cache_key, result)
             except Exception as exc:
                 entry.result = ReadResult(
                     state=ReadState.ERROR,

@@ -82,13 +82,21 @@ class DesignTreeLoader:
                 errors=("请求已取消",),
                 session_generation=self._port.session_generation,
             )
-        if res.is_usable() and res.value is not None:
+        if res.state in (ReadState.LOADED, ReadState.EMPTY) and res.complete and res.value is not None:
             folders = tuple(dict(r) for r in res.value)
             err_text = "; ".join(res.errors)
             self._store.replace_skeleton(
                 folders,
                 error=err_text,
                 preserve_products=True,
+                source=res.source,
+                session_generation=res.session_generation,
+                complete=True,
+            )
+        else:
+            err_text = "; ".join(res.errors) or "; ".join(res.warnings) or "目录索引读取不完整"
+            self._store.mark_folders_stale(
+                error=err_text,
                 source=res.source,
                 session_generation=res.session_generation,
             )
@@ -205,6 +213,7 @@ class DesignTreeLoader:
         warnings: list[str] = []
         errors: list[str] = []
         sources: list[str] = []
+        first_source = ""
         cursor = PageCursor(limit=max(1, int(page_limit)))
         total_count: int | None = None
         last_gen = sess_gen
@@ -224,6 +233,16 @@ class DesignTreeLoader:
             )
             last_gen = res.session_generation or last_gen
             if res.source:
+                if not first_source:
+                    first_source = res.source
+                elif res.source != first_source:
+                    sources.append(res.source)
+                    warnings.append(
+                        "children 分页中途数据源从 %s 切换为 %s，无法证明集合完整"
+                        % (first_source, res.source)
+                    )
+                    incomplete = True
+                    break
                 sources.append(res.source)
             warnings.extend(res.warnings)
             errors.extend(res.errors)

@@ -55,6 +55,7 @@ class FakePort:
         self.folder_paths: dict[int, ReadResult[tuple[str, ...]]] = {}
         self.root_parts: dict[int, ReadResult[tuple[PathEdge, ...]]] = {}
         self.part_products: dict[int, ReadResult[tuple[ProductRef, ...]]] = {}
+        self.query_products: dict[str, ReadResult[tuple[ProductRef, ...]]] = {}
         self.documents: dict[int, ReadResult[tuple[dict, ...]]] = {}
         self.sizes: ReadResult[dict[tuple[int, int], int]] = ReadResult(
             value={}, state=ReadState.EMPTY, source="fake", complete=True
@@ -156,7 +157,11 @@ class FakePort:
         )
 
     def query_product_read(self, keyword, *, token=None, priority=RequestPriority.INTERACTIVE):
-        return ReadResult(value=(), state=ReadState.EMPTY, source="sql", complete=True, session_generation=self._session_generation)
+        self._rec("query_product", keyword)
+        return self.query_products.get(
+            keyword,
+            ReadResult(value=(), state=ReadState.EMPTY, source="sql", complete=True, session_generation=self._session_generation),
+        )
 
     def document_sizes_read(self, documents, *, token=None, priority=RequestPriority.BACKGROUND):
         self._rec("sizes", len(list(documents)))
@@ -474,6 +479,347 @@ class PartContextRefactorTests(unittest.TestCase):
             cache = design_tree.DesignTreeCache(db, account_key="user")
             self.assertEqual(cache.meta("schema"), "3")
             self.assertEqual(cache.count(), 0)
+
+    def test_partial_folders_preserve_existing_cache_and_force_recheck(self):
+        with _support.temp_dir("dt_partial_folders_") as root:
+            store = design_tree.DesignTreeCache(
+                os.path.join(root, "tree.sqlite3"),
+                account_key="192.0.2.1|8900|user1",
+            )
+            port = FakePort()
+            port.folders_result = ReadResult(
+                value=(
+                    {"object_id": 1, "path": "S1", "name": "S1"},
+                    {"object_id": 2, "path": "S2", "name": "S2"},
+                ),
+                state=ReadState.LOADED,
+                source="eap",
+                complete=True,
+                freshness=FreshnessState.FRESH,
+                observed_at=time.time(),
+            )
+            resolver = PartContextResolver(port)
+            loader = DesignTreeLoader(port, store)
+            locator = DesignTreeLocator(resolver, loader, store)
+
+            first = loader.load_folders()
+            self.assertEqual(first.state, ReadState.LOADED)
+            self.assertEqual(len(store.all_folders()), 2)
+
+            # Simulate a partial folder refresh missing S2 -> must NOT delete S2
+            port.folders_result = ReadResult(
+                value=({"object_id": 1, "path": "S1", "name": "S1"},),
+                state=ReadState.PARTIAL,
+                source="eap",
+                complete=False,
+                warnings=("部分目录异常",),
+            )
+            partial_res = loader.load_folders(force_refresh=True)
+            self.assertEqual(partial_res.state, ReadState.PARTIAL)
+            folder_paths = {row["path"] for row in store.all_folders()}
+            self.assertEqual(folder_paths, {"S1", "S2"})
+            self.assertEqual(store.node(design_tree.ROOT_NODE_ID)["freshness"], "stale")
+
+            # Next locator check with force=False must NOT trust the stale root
+            port.calls.clear()
+            port.folders_result = ReadResult(
+                value=(
+                    {"object_id": 1, "path": "S1", "name": "S1"},
+                    {"object_id": 2, "path": "S2", "name": "S2"},
+                ),
+                state=ReadState.LOADED,
+                source="eap",
+                complete=True,
+                freshness=FreshnessState.FRESH,
+                observed_at=time.time(),
+            )
+            res = locator.locate(intent=PathIntent.FOLDER, folder_path="S2", prefer_cache=True)
+            self.assertEqual(res.state, PathState.RESOLVED)
+            self.assertTrue(any(name == "folders" for name, _ in port.calls))
+
+    def test_incomplete_index_or_root_verification_refuses_resolved_without_explicit_hint(self):
+        with _support.temp_dir("dt_incomplete_") as root:
+            store = design_tree.DesignTreeCache(
+                os.path.join(root, "tree.sqlite3"),
+                account_key="192.0.2.1|8900|user1",
+            )
+            port = FakePort()
+            port.folders_result = ReadResult(
+                value=(
+                    {"object_id": 1, "path": "S1", "name": "S1"},
+                    {"object_id": 2, "path": "S2", "name": "S2"},
+                ),
+                state=ReadState.LOADED,
+                source="eap",
+                complete=True,
+                freshness=FreshnessState.FRESH,
+                observed_at=time.time(),
+            )
+            p20 = ProductRef(20, "03.P20", "Prod20", ("S1", "S2"))
+            p21 = ProductRef(21, "03.P21", "Prod21", ("S2",))
+            port.folder_products["S1"] = ReadResult(value=(p20,), state=ReadState.LOADED, complete=True)
+            port.folder_products["S2"] = ReadResult(state=ReadState.ERROR, complete=False, errors=("S2 timeout",))
+            port.folder_paths[20] = ReadResult(value=("S1", "S2"), state=ReadState.LOADED, complete=True)
+            port.root_parts[20] = ReadResult(
+                value=(PathEdge("product", 20, "part", 200, ReferenceState.OWNER, 1012, 901, child_identity="03.20", child_name="M20"),),
+                state=ReadState.LOADED,
+                source="sql",
+                complete=True,
+            )
+            port.root_parts[21] = ReadResult(state=ReadState.ERROR, source="sql", complete=False, errors=("root fail",))
+            port.part_products[200] = ReadResult(value=(p20,), state=ReadState.LOADED, complete=True)
+            port.basics[200] = ReadResult(
+                value=PartBasic(part_id=200, identity="03.20", name="M20"),
+                state=ReadState.LOADED,
+                complete=True,
+                freshness=FreshnessState.FRESH,
+            )
+
+            resolver = PartContextResolver(port)
+            loader = DesignTreeLoader(port, store)
+            locator = DesignTreeLocator(resolver, loader, store)
+
+            # Product intent: S1 verified, S2 failed -> INCOMPLETE (not RESOLVED)
+            prod_res = locator.locate(
+                intent=PathIntent.PRODUCT,
+                product_id=20,
+                prefer_cache=False,
+            )
+            self.assertEqual(prod_res.state, PathState.INCOMPLETE)
+            self.assertEqual(len(prod_res.candidates), 1)
+
+            # Owner intent: p20/S1 verified, p21 root check failed -> INCOMPLETE (not RESOLVED)
+            owner_res = locator.locate(
+                intent=PathIntent.OWNER,
+                part_id=200,
+                expected_identity="03.20",
+                prefer_cache=False,
+            )
+            self.assertEqual(owner_res.state, PathState.INCOMPLETE)
+            self.assertEqual(len(owner_res.candidates), 1)
+
+            # With explicit folder hint on S1, Product locate CAN resolve
+            hinted_prod = locator.locate(
+                intent=PathIntent.PRODUCT,
+                product_id=20,
+                folder_path="S1",
+                prefer_cache=False,
+            )
+            self.assertEqual(hinted_prod.state, PathState.RESOLVED)
+            self.assertEqual(hinted_prod.design_path.folder_path, "S1")
+
+    def test_section_cache_ttl_expiration_lru_eviction_and_5tuple_invalidate(self):
+        port = FakePort()
+        for pid in range(1, 22):
+            port.basics[pid] = ReadResult(
+                value=PartBasic(part_id=pid, identity="01.%02d" % pid, name="N%d" % pid),
+                state=ReadState.LOADED,
+                source="eap",
+                complete=True,
+                freshness=FreshnessState.FRESH,
+                observed_at=time.time(),
+            )
+            port.documents[pid] = ReadResult(
+                value=({"object_id": 500 + pid, "name": "D%d.pdf" % pid},),
+                state=ReadState.LOADED,
+                source="eap",
+                complete=True,
+                freshness=FreshnessState.FRESH,
+                observed_at=time.time() - 5.0,
+            )
+            port.root_parts[pid] = ReadResult(value=(), state=ReadState.EMPTY, complete=True)
+
+        resolver = PartContextResolver(
+            port,
+            section_ttls={"basic": 300.0, "documents": 2.0},
+            max_cache_entries=16,
+        )
+        # documents observed 5s ago (> 2s TTL) misses on next resolve, while basic hits
+        resolver.resolve(1, sections=("basic", "documents"))
+        port.documents[1] = ReadResult(
+            value=({"object_id": 999, "name": "D1-new.pdf"},),
+            state=ReadState.LOADED,
+            source="eap",
+            complete=True,
+            freshness=FreshnessState.FRESH,
+            observed_at=time.time(),
+        )
+        ctx2 = resolver.resolve(1, sections=("basic", "documents"))
+        self.assertEqual(ctx2.documents.value[0]["object_id"], 999)
+        basic_calls = [c for c in port.calls if c == ("basic", (1,))]
+        doc_calls = [c for c in port.calls if c == ("documents", (1,))]
+        self.assertEqual(len(basic_calls), 1)
+        self.assertEqual(len(doc_calls), 2)
+
+        # LRU eviction keeps cache size <= max_cache_entries (16)
+        for pid in range(2, 21):
+            resolver.resolve(pid, sections=("basic",))
+        self.assertLessEqual(len(resolver._section_cache), 16)
+
+        # 5-tuple owner_chain cache key (with root_ids) must not crash invalidate()
+        resolver.resolve(1, sections=("owner_chain",), hints={"root_ids": [10]})
+        resolver.invalidate(part_id=1)
+
+    def test_children_pagination_mid_source_switch_refuses_complete_and_preserves_snapshot(self):
+        with _support.temp_dir("dt_src_switch_") as root:
+            store = design_tree.DesignTreeCache(
+                os.path.join(root, "tree.sqlite3"),
+                account_key="192.0.2.1|8900|user1",
+            )
+            parent_nid = store.upsert_path_skeleton(
+                folder_path="S1",
+                product={"object_id": 1, "identity": "P1", "name": "P1"},
+                chain_nodes=[{"object_id": 100, "identity": "01.100", "name": "Root"}],
+                edges=(PathEdge("product", 1, "part", 100, ReferenceState.OWNER, 1012, 1),),
+                account_key="192.0.2.1|8900|user1",
+                cache_path=store.path,
+                session_generation=1,
+            )
+            old_edge = PathEdge("part", 100, "part", 101, ReferenceState.OWNER, 1037, 11, serial_no=1, child_identity="01.101")
+            port = FakePort()
+            cur0 = PageCursor(limit=1)
+            port.children_pages[(100, cur0.cursor_key())] = ReadResult(
+                value=(old_edge,), state=ReadState.LOADED, source="caxa_dal_readonly", complete=True, has_more=False
+            )
+            loader = DesignTreeLoader(port, store)
+            ok = loader.load_part_children(parent_nid, 100, page_limit=1)
+            self.assertEqual(ok.state, ReadState.LOADED)
+
+            # Now simulate SQL on page 1 switching to EAP mid-pagination on page 2
+            cur1 = PageCursor(limit=1, after_serial=1, after_link_id=11, start=1)
+            new_e1 = PathEdge("part", 100, "part", 201, ReferenceState.OWNER, 1037, 21, serial_no=1, child_identity="01.201")
+            new_e2 = PathEdge("part", 100, "part", 202, ReferenceState.OWNER, 1037, 22, serial_no=2, child_identity="01.202")
+            port.children_pages[(100, cur0.cursor_key())] = ReadResult(
+                value=(new_e1,),
+                state=ReadState.LOADED,
+                source="caxa_dal_readonly",
+                complete=True,
+                has_more=True,
+                next_serial=1,
+                next_link_id=21,
+            )
+            port.children_pages[(100, cur1.cursor_key())] = ReadResult(
+                value=(new_e2,),
+                state=ReadState.LOADED,
+                source="caxa_eap",
+                complete=True,
+                has_more=False,
+            )
+            mixed = loader.load_part_children(parent_nid, 100, page_limit=1)
+            self.assertFalse(mixed.complete)
+            self.assertNotEqual(mixed.state, ReadState.LOADED)
+            self.assertTrue(any("数据源" in w for w in mixed.warnings))
+            # Prior active snapshot (101) remains intact
+            rows = store.children(parent_nid)
+            self.assertEqual([r["object_id"] for r in rows], [101])
+
+    def test_query_service_navigate_delegates_to_part_context_resolver(self):
+        from query_service import CaxaQueryService
+
+        seen_cmds: list[str] = []
+
+        class ResolverOnlyBridge:
+            session_generation = 1
+
+            def login(self, ip, port, user, password):
+                return {"ok": True}
+
+            def stop(self):
+                pass
+
+            def call(self, command, timeout=0, idempotent=None):
+                cmd = command["cmd"]
+                seen_cmds.append(cmd)
+                if cmd == "query_part_navigation":
+                    raise AssertionError("navigate() must NOT call legacy query_part_navigation")
+                if cmd == "search_parts_sql":
+                    return {
+                        "ok": True,
+                        "source": "caxa_dal_readonly",
+                        "items": [{"object_id": 500, "identity": "01.NAV.1", "name": "底座"}],
+                    }
+                if cmd == "part_basic_by_id":
+                    return {
+                        "ok": True,
+                        "source": "caxa_eap",
+                        "part": {
+                            "object_id": 500,
+                            "class_id": 1019,
+                            "identity": "01.NAV.1",
+                            "name": "底座",
+                            "MaterialNo": "01.NAV.1",
+                        },
+                    }
+                if cmd == "part_parents_sql":
+                    pid = int(command["part_id"])
+                    if pid == 500:
+                        return {
+                            "ok": True,
+                            "source": "caxa_dal_readonly",
+                            "parents": [
+                                {
+                                    "parent_id": 400,
+                                    "parent_identity": "03.NAV",
+                                    "parent_name": "整机",
+                                    "reference": False,
+                                    "link_id": 77,
+                                    "link_class_id": 1037,
+                                }
+                            ],
+                        }
+                    return {"ok": True, "source": "caxa_dal_readonly", "parents": []}
+                if cmd == "find_products_by_part":
+                    return {
+                        "ok": True,
+                        "source": "caxa_dal_readonly",
+                        "products": [
+                            {
+                                "product_id": 9,
+                                "identity": "P9",
+                                "name": "测试整机",
+                                "folder_paths": ["系列/标准"],
+                            }
+                        ],
+                    }
+                if cmd == "related_objects":
+                    oid = int(command.get("object_id") or 0)
+                    if oid == 400:
+                        return {
+                            "ok": True,
+                            "source": "caxa_eap",
+                            "items": [
+                                {
+                                    "object_id": 9,
+                                    "class_id": 1012,
+                                    "class_name": "Product",
+                                    "IdentityNo": "P9",
+                                    "name": "测试整机",
+                                    "folder_paths": ["系列/标准"],
+                                }
+                            ],
+                        }
+                    return {"ok": True, "source": "caxa_eap", "items": []}
+                if cmd == "product_root_parts_sql":
+                    return {
+                        "ok": True,
+                        "source": "caxa_dal_readonly",
+                        "items": [{"object_id": 400, "identity": "03.NAV", "name": "整机", "link_id": 12, "link_class_id": 1036}],
+                    }
+                if cmd == "part_children_sql":
+                    return {"ok": True, "source": "caxa_dal_readonly", "items": [], "has_more": False}
+                raise AssertionError("Unexpected bridge command: %r" % command)
+
+        with _support.temp_dir("qs_nav_delegate_") as root:
+            svc = CaxaQueryService(bridge_factory=ResolverOnlyBridge, cache_root=root)
+            svc.connect({"server_ip": "127.0.0.1", "server_port": 8900, "user": "tester"})
+            nav = svc.navigate("01.NAV.1")
+            self.assertEqual(nav["part"]["object_id"], 500)
+            self.assertEqual(nav["own_parents"][0]["parent_id"], 400)
+            self.assertEqual(nav["products"][0]["product_id"], 9)
+            self.assertEqual(nav["products"][0]["folder_paths"], ["系列/标准"])
+            self.assertIn("search_parts_sql", seen_cmds)
+            self.assertIn("part_basic_by_id", seen_cmds)
+            self.assertNotIn("query_part_navigation", seen_cmds)
 
 
 if __name__ == "__main__":

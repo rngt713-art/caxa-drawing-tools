@@ -973,6 +973,21 @@
 - **`BUILD_AND_TEST.md` §4.4 `U0–U22` 状态**：
   - 上述离线与夹具/Qt/C# helper 编译契约覆盖 `U0–U22` 的核心离线场景（单飞取消、严格三态 `reference`、稳定 `link_id` 分页、generation 并发隔离、`AMBIGUOUS` 保护、Tk 兼容与 `FixtureBridge` 离线对齐、`session_generation` 重建等）；真实 CAXA 客户端 SQL/EAP 与 `"行为传播执行被终止"` 现场复现仍待工作机实测。
 
+### 2.45 2026-12-10 GPT 交叉审核闭环收口（目录快照保护、唯一性门禁、Section TTL/LRU 与 `navigate()` 委托）
+
+- 基于对照 `feat/qt6-frontend`（`06bb619` / `5f6b9a4`）开展的交叉审核与源码核查，在保留 `main`（`0a26bd2`）未改动与权威 EAP 写边界的前提下，完成 6 项审核修复与 2 项同源死角补强：
+  1. **部分目录刷新不破坏既有缓存**：[`app/design_tree.py`](../app/design_tree.py) 新增 `DesignTreeStore.mark_folders_stale()` 与 `replace_skeleton(..., complete=...)` 守卫；[`app/design_tree_loader.py`](../app/design_tree_loader.py) `load_folders()` 仅在 `LOADED / EMPTY` 且 `complete=True` 时替换活跃目录集合，否则仅将根标记为 `stale` 而保留全部旧目录；[`app/design_tree_locator.py`](../app/design_tree_locator.py) 的 `_ensure_folders_loaded()` 与 `_locate_folder()` 缓存快速路径改为同步校验根节点 `children_state='complete'` 与 `freshness='fresh'`。
+  2. **children 分页中途切源阻断**：`DesignTreeLoader.load_part_children()` 检测同一刷新代次内前后页 `res.source` 切换（如 SQL 回退到 EAP）时中止并拒绝标记 `complete`，避免异源游标拼出伪完整快照并保留旧活跃快照。
+  3. **取消自动挑选 `folder_paths[0]` 并收回页面直调 `Port`**：移除 [`app/qt_ui/upload_design_tree.py`](../app/qt_ui/upload_design_tree.py) 中直接调用 `resolver.port.query_product_read()` 及 `folder_paths[0]` 默认赋值；Product 代号解析与目录候选展开统一收归 `DesignTreeLocator._locate_product()`，多目录无显式 hint 时严格返回 `PathState.AMBIGUOUS`。
+  4. **不完整目录/根校验严禁误判为 `PathState.RESOLVED`**：`DesignTreeLocator._locate_product()` 与 `_locate_owner()` 在 `index_incomplete` / `any_incomplete` 为真且无显式目录 hint 精确锁定时，即使仅剩 1 条已验证候选也返回 `PathState.INCOMPLETE` 并保留 `candidates`。
+  5. **内存 section cache 增加分项 TTL、LRU 上限与 5 元组失效修复**：[`app/part_context.py`](../app/part_context.py) 为 `PartContextResolver._section_cache` 增加按 section 的默认 TTL（`documents: 60s`、`children/children_summary: 120s`、`products/owner_chain: 180s`、`basic: 300s`、`sizes: 600s`）、`OrderedDict` LRU 上限淘汰（默认 `512` 条）及 `invalidate()` 对含 `root_ids` 的 5 元组缓存键兼容拆包。
+  6. **`CaxaQueryService.navigate()` 内部改为委托 `PartContextResolver`**：[`app/query_service.py`](../app/query_service.py) 中的 `navigate()` 不再直发 `query_part_navigation`，改为在保留同名同返回契约下通过 `PartContextResolver.search()` + `resolve()`（结合必要目录路径与直接归属父级兜底）组装结果，并在 [`app/part_context.py`](../app/part_context.py) 抽出 `PartContext.to_legacy_navigation()` 供 `QtQueryPage` 与 `CaxaQueryService` 共用。
+- **本轮全量离线验证（最终代码改动后实测）**：
+  - `python -m compileall -q app`：通过（exit 0）。
+  - `python -m unittest discover -s tests -q`：**`423` 项通过**（`skipped=2`，含 [`tests/test_part_context_refactor.py`](../tests/test_part_context_refactor.py) 新增至 `12` 项与 [`tests/test_upload_design_tree_regressions.py`](../tests/test_upload_design_tree_regressions.py) 新增至 `16` 项，涵盖上述全部修复与同源死角）。
+  - 外部验收脚本（通过 `tests/run_external_acceptance.py`）：`independent_acceptance.py` **`19`** 项、`boundary_acceptance.py` **`9`** 项、`ui_acceptance.py` **`49`** 项、`process_only_ui_acceptance.py` **`2`** 项，共 **`79` 项全部通过**。
+  - Qt6 离屏启动冒烟（`QT_QPA_PLATFORM=offscreen`）：`MainWindow` 正常实例化并加载 `['上传', '图纸查询']` 后退出（`SMOKE_OK`）。
+
 ## 3. 真机验证状态矩阵
 
 下表区分**历史版本已在工作机/抓包验证过的功能**与**在 `79e5c28` 修改后仍待工作机小批验证的内容**：
@@ -988,7 +1003,7 @@
 | 自动覆盖更新器（`update_checker.py`） | 已在 `v1.2.0+` Release 链验证思路 | **待回归确认** | 本轮加固了 HTTPS 校验与替换失败回滚；待下一正式 Release 实测 |
 | **Qt6 设计树、名称搜索与取消** | 2026-12-01 已在公司 CAXA 客户端完成只读验证 | **功能完成，待业务现场小批验收** | 名称搜索、`01.10` 子项加载和取消已现场验证；仍需按 [`BUILD_AND_TEST.md`](BUILD_AND_TEST.md) §4.3 完成目录、回退、缓存和反向定位验收 |
 | **重复 Drawing 文件代号回退与名称归一化** | 2026-12-09 已用现场只读数据确认 `drawno` 有值、汇总 `DrawNo` 为空 | **离线夹具完成，待真机升版复测** | 必须用新包验证已有 Drawing 先命中文件代号，再进入“追加新的版次”；取消任务保持待核实且禁止重传 |
-| **PartContext + DesignPath + DesignTreeStore 统一查询架构与重构后 helper** | 尚未真机执行重编后 `caxa_helper.exe`（`06bb619`） | **离线全量通过，待真机首次验证** | 离线 `417` 项单测 + `79` 项外部验收 + Qt6 离屏冒烟全通；须按 [`BUILD_AND_TEST.md`](BUILD_AND_TEST.md) §4.4 `U0–U22` 在工作机实测 `part_basic_by_id`、三态 `reference`、`AMBIGUOUS` 保护与瞬态重建 `session_generation` 递增 |
+| **PartContext + DesignPath + DesignTreeStore 统一查询架构与重构后 helper** | 尚未真机执行重编后 `caxa_helper.exe`（`06bb619`） | **离线全量通过，待真机首次验证** | 离线 `423` 项单测 + `79` 项外部验收 + Qt6 离屏冒烟全通（已收口目录快照保留、`AMBIGUOUS`/`INCOMPLETE`、section TTL/LRU 与 `navigate()` 委托）；须按 [`BUILD_AND_TEST.md`](BUILD_AND_TEST.md) §4.4 `U0–U22` 在工作机实测 `part_basic_by_id`、三态 `reference`、`AMBIGUOUS` 保护与瞬态重建 `session_generation` 递增 |
 
 ---
 

@@ -102,6 +102,7 @@ class DesignTreeLocator:
         if intent == PathIntent.PRODUCT:
             return self._locate_product(
                 _int_id(product_id or hint_map.get("product_id")),
+                expected_identity=expected_identity,
                 folder_hint=folder_path or hint_map.get("folder_path") or "",
                 hints=hint_map,
                 prefer_cache=prefer_cache,
@@ -146,10 +147,18 @@ class DesignTreeLocator:
         priority: RequestPriority = RequestPriority.INTERACTIVE,
     ) -> tuple[bool, tuple[str, ...], tuple[str, ...]]:
         existing = self._store.all_folders()
-        if existing and not force:
+        root_node = self._store.node(ROOT_NODE_ID)
+        root_ready = (
+            root_node is not None
+            and root_node.get("children_state") == "complete"
+            and root_node.get("freshness") == FreshnessState.FRESH.value
+        )
+        if existing and not force and root_ready:
             return (True, (), ())
         res = self._loader.load_folders(
-            force_refresh=force, token=token, priority=priority
+            force_refresh=force or (bool(existing) and not root_ready),
+            token=token,
+            priority=priority,
         )
         if res.state == ReadState.CANCELLED:
             return (False, res.warnings, ("__CANCELLED__", *res.errors))
@@ -251,7 +260,13 @@ class DesignTreeLocator:
                 intent=PathIntent.FOLDER,
                 errors=("缺少目录路径",),
             )
-        if prefer_cache and self._store.folder_path_exists(norm):
+        root_node = self._store.node(ROOT_NODE_ID)
+        root_ready = (
+            root_node is not None
+            and root_node.get("children_state") == "complete"
+            and root_node.get("freshness") == FreshnessState.FRESH.value
+        )
+        if prefer_cache and root_ready and self._store.folder_path_exists(norm):
             disp = self._canonical_display_for_folder(norm)
             fid = folder_node_id(disp)
             return LocateResult(
@@ -308,18 +323,78 @@ class DesignTreeLocator:
         self,
         product_id: int,
         *,
+        expected_identity: str = "",
         folder_hint: str,
         hints: dict[str, Any],
         prefer_cache: bool,
         token: CancellationToken | None,
         priority: RequestPriority,
     ) -> LocateResult:
+        hint_map = dict(hints or {})
+        extra_folder_paths: list[str] = []
+        query_warnings: list[str] = []
+        query_errors: list[str] = []
         if product_id <= 0:
-            return LocateResult(
-                state=PathState.NOT_FOUND,
-                intent=PathIntent.PRODUCT,
-                errors=("缺少有效 product_id",),
+            code = _text(
+                expected_identity
+                or hint_map.get("product_identity")
+                or hint_map.get("code")
             )
+            if not code:
+                return LocateResult(
+                    state=PathState.NOT_FOUND,
+                    intent=PathIntent.PRODUCT,
+                    errors=("缺少有效 product_id",),
+                )
+            qprod_res = self._resolver.port.query_product_read(
+                code, token=token, priority=priority
+            )
+            query_warnings.extend(qprod_res.warnings)
+            query_errors.extend(qprod_res.errors)
+            if qprod_res.state == ReadState.CANCELLED:
+                return LocateResult(
+                    state=PathState.CANCELLED,
+                    intent=PathIntent.PRODUCT,
+                    errors=("请求已取消",),
+                )
+            if qprod_res.state == ReadState.ERROR or not qprod_res.complete:
+                return LocateResult(
+                    state=PathState.INCOMPLETE,
+                    intent=PathIntent.PRODUCT,
+                    warnings=tuple(dict.fromkeys(query_warnings)),
+                    errors=tuple(
+                        dict.fromkeys(query_errors or ["产品查询失败或结果不完整"])
+                    ),
+                )
+            exact_prods = [
+                p
+                for p in (qprod_res.value or ())
+                if _text(p.identity).casefold() == code.casefold()
+            ]
+            if len(exact_prods) > 1:
+                return LocateResult(
+                    state=PathState.AMBIGUOUS,
+                    intent=PathIntent.PRODUCT,
+                    warnings=("存在多个同名或同代号产品：%s" % code,),
+                )
+            if len(exact_prods) == 0:
+                return LocateResult(
+                    state=PathState.NOT_FOUND,
+                    intent=PathIntent.PRODUCT,
+                    warnings=tuple(dict.fromkeys(query_warnings)),
+                    errors=("未找到产品：%s" % code,),
+                )
+            chosen_prod = exact_prods[0]
+            product_id = chosen_prod.product_id
+            if not hint_map.get("product_identity") and chosen_prod.identity:
+                hint_map["product_identity"] = chosen_prod.identity
+            if not hint_map.get("product_name") and chosen_prod.name:
+                hint_map["product_name"] = chosen_prod.name
+            for fp in chosen_prod.folder_paths:
+                nfp = normalize_folder_path(fp)
+                if nfp and nfp not in extra_folder_paths:
+                    extra_folder_paths.append(nfp)
+
         norm_hint = normalize_folder_path(folder_hint)
         if prefer_cache and norm_hint and self._store.folder_path_exists(norm_hint):
             pnid = product_node_id(product_id, norm_hint)
@@ -361,7 +436,7 @@ class DesignTreeLocator:
         raw_paths: list[str] = []
         if norm_hint:
             raw_paths.append(norm_hint)
-        for p in hints.get("folder_paths") or ():
+        for p in (*(hint_map.get("folder_paths") or ()), *extra_folder_paths):
             np = normalize_folder_path(p)
             if np and np not in raw_paths:
                 raw_paths.append(np)
@@ -378,8 +453,8 @@ class DesignTreeLocator:
                 intent=PathIntent.PRODUCT,
                 errors=("请求已取消",),
             )
-        all_warnings = [*warnings, *paths_res.warnings]
-        all_errors = [*errors, *paths_res.errors]
+        all_warnings = [*query_warnings, *warnings, *paths_res.warnings]
+        all_errors = [*query_errors, *errors, *paths_res.errors]
         index_incomplete = not paths_res.complete or paths_res.state in (
             ReadState.ERROR,
             ReadState.PARTIAL,
@@ -442,16 +517,17 @@ class DesignTreeLocator:
                     kind=PathIntent.PRODUCT,
                     product_identity=_text(
                         (pnode or {}).get("identity")
-                        or hints.get("product_identity")
+                        or hint_map.get("product_identity")
                     ),
                     product_name=_text(
-                        (pnode or {}).get("name") or hints.get("product_name")
+                        (pnode or {}).get("name") or hint_map.get("product_name")
                     ),
                     folder_node_id=folder_node_id(resolved_p),
                     product_node_id=pnid,
                 )
             )
 
+        explicit_hint_matched = False
         if norm_hint and valid_paths:
             hint_key = folder_path_key(norm_hint)
             exact = [
@@ -461,8 +537,18 @@ class DesignTreeLocator:
             ]
             if len(exact) == 1:
                 valid_paths = exact
+                explicit_hint_matched = True
 
         if len(valid_paths) == 1:
+            if index_incomplete and not explicit_hint_matched:
+                all_warnings.append("目录索引或校验不完整，无法证明产品路径唯一")
+                return LocateResult(
+                    state=PathState.INCOMPLETE,
+                    intent=PathIntent.PRODUCT,
+                    candidates=tuple(valid_paths),
+                    warnings=tuple(dict.fromkeys(all_warnings)),
+                    errors=tuple(dict.fromkeys(all_errors)),
+                )
             chosen = valid_paths[0]
             return LocateResult(
                 state=PathState.RESOLVED,
@@ -1035,6 +1121,7 @@ class DesignTreeLocator:
                     )
                 )
 
+        explicit_hint_matched = False
         if norm_folder_hint and valid_paths:
             hkey = folder_path_key(norm_folder_hint)
             exact = [
@@ -1044,8 +1131,19 @@ class DesignTreeLocator:
             ]
             if len(exact) == 1:
                 valid_paths = exact
+                explicit_hint_matched = True
 
         if len(valid_paths) == 1:
+            if any_incomplete and not explicit_hint_matched:
+                all_warnings.append("目录或产品根零件校验不完整，无法证明归属路径唯一")
+                return LocateResult(
+                    state=PathState.INCOMPLETE,
+                    intent=PathIntent.OWNER,
+                    candidates=tuple(valid_paths),
+                    context=ctx,
+                    warnings=tuple(dict.fromkeys(all_warnings)),
+                    errors=tuple(dict.fromkeys(all_errors)),
+                )
             dp = valid_paths[0]
             prod_obj = next(
                 (p for p in candidate_products if p.product_id == dp.product_id),

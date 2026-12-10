@@ -25,6 +25,7 @@ from part_context import (
     PROTOCOL_VERSION,
     PageCursor,
     PartBasic,
+    PartContextResolver,
     PartSearchCandidate,
     PartSearchResult,
     PathEdge,
@@ -245,6 +246,7 @@ class CaxaQueryService:
         self._lock = threading.RLock()
         self._state_lock = threading.RLock()
         self._cache_lock = threading.Lock()
+        self._context_resolver: PartContextResolver | None = None
         self._gate = _PriorityCommandGate(
             max_consecutive_foreground=max_consecutive_foreground,
             background_aging_seconds=background_aging_seconds,
@@ -378,6 +380,9 @@ class CaxaQueryService:
             self._account_key = None
             self._canonical_account_key = ""
             self._last_bridge_gen = 0
+            resolver = self._context_resolver
+        if resolver is not None:
+            resolver.invalidate()
         for target in (bridge, connecting):
             if target is None:
                 continue
@@ -400,6 +405,9 @@ class CaxaQueryService:
             self._last_bridge_gen = 0
             if bridge is not None:
                 self._session_generation += 1
+            resolver = self._context_resolver
+        if resolver is not None:
+            resolver.invalidate()
         if bridge is None:
             return
         try:
@@ -687,23 +695,90 @@ class CaxaQueryService:
             metadata=dict(metadata or {}),
         )
 
+    def _get_resolver(self) -> PartContextResolver:
+        with self._state_lock:
+            if self._context_resolver is None:
+                self._context_resolver = PartContextResolver(self)
+            return self._context_resolver
+
     def navigate(self, identity: str) -> dict:
         identity = str(identity or "").strip().upper()
         if not identity:
             raise QueryServiceError("请输入完整图号")
-        response = self._call(
-            {"cmd": "query_part_navigation", "identity": identity},
-            timeout=180.0,
+        resolver = self._get_resolver()
+        search_res = resolver.search(
+            identity,
+            limit=100,
+            priority=RequestPriority.INTERACTIVE,
         )
-        navigation = query_logic.normalize_navigation(response)
-        part = navigation["part"]
-        if not part["object_id"]:
-            raise QueryServiceError("CAXA 未返回查询到的原件")
-        if part["identity"].casefold() != identity.casefold():
+        if search_res.state == ReadState.CANCELLED:
+            raise QueryCancelledError("查询已取消")
+        if search_res.state == ReadState.ERROR and not search_res.candidates:
             raise QueryServiceError(
-                "CAXA 返回的原件图号与查询图号不一致：%s" % part["identity"]
+                "; ".join(search_res.errors) or "CAXA 未返回查询到的原件"
             )
-        return navigation
+        exact = search_res.exact_identity_matches()
+        if not exact:
+            exact = tuple(
+                cand
+                for cand in search_res.candidates
+                if cand.identity.strip().casefold() == identity.casefold()
+            )
+        if not exact:
+            raise QueryServiceError("CAXA 未返回查询到的原件")
+        if len(exact) > 1:
+            raise QueryServiceError(
+                "CAXA 返回多个同图号原件：%s" % identity
+            )
+        part_id = int(exact[0].part_id)
+        ctx = resolver.resolve(
+            part_id,
+            expected_identity=identity,
+            sections=("basic", "products", "owner_chain", "children"),
+            priority=RequestPriority.INTERACTIVE,
+        )
+        if ctx.basic.state == ReadState.CANCELLED:
+            raise QueryCancelledError("查询已取消")
+        basic = ctx.basic.value
+        if ctx.basic.state != ReadState.LOADED or basic is None or not basic.part_id:
+            raise QueryServiceError(
+                "; ".join(ctx.basic.errors) or "CAXA 未返回查询到的原件"
+            )
+        if basic.identity.casefold() != identity.casefold():
+            raise QueryServiceError(
+                "CAXA 返回的原件图号与查询图号不一致：%s" % basic.identity
+            )
+        nav_raw = ctx.to_legacy_navigation()
+        for prod in nav_raw.get("products") or ():
+            pid = int(prod.get("product_id") or 0)
+            if pid > 0 and not prod.get("folder_paths"):
+                fp_res = self.product_folder_paths_read(
+                    pid, priority=RequestPriority.INTERACTIVE
+                )
+                if fp_res.value:
+                    prod["folder_paths"] = list(fp_res.value)
+        if not nav_raw.get("own_parents"):
+            par_res = self.part_parents_read(
+                part_id,
+                expected_identity=identity,
+                allow_navigation_fallback=False,
+                priority=RequestPriority.INTERACTIVE,
+            )
+            for edge in par_res.value or ():
+                if edge.reference_state == ReferenceState.OWNER and edge.parent_id > 0:
+                    nav_raw["own_parents"] = [
+                        {
+                            "parent_id": edge.parent_id,
+                            "parent_identity": edge.parent_identity,
+                            "parent_name": edge.parent_name,
+                            "reference": False,
+                            "reference_state": ReferenceState.OWNER.value,
+                            "link_id": edge.link_id,
+                            "link_class_id": edge.link_class_id,
+                        }
+                    ]
+                    break
+        return query_logic.normalize_navigation(nav_raw)
 
     def search_parts(self, query_text: str, *, limit: int = 100) -> dict:
         parsed = query_logic.normalize_query_input(query_text)
