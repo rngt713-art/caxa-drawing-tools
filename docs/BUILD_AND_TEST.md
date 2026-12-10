@@ -212,6 +212,14 @@ Qt6 预览版在 T7 基础上追加以下检查：
 | **U10** | 从借用子项定位，或同一 Part 同时有 owner/borrow 节点 | `borrow_display` 必须匹配指定 parent/link 且为 `reference=True`；owner 路径不经过借用边 |
 | **U11** | SQL 成功返回空、SQL/EAP 全部失败、分页中断 | 分别得到 `EMPTY`、`ERROR`、`PARTIAL`；空列表不能覆盖失败语义 |
 | **U12** | 旧请求在新请求之后完成并尝试写缓存 | cache `write_seq` 拒绝旧写入；旧 UI 回包不能覆盖当前选择 |
+| **U13** | helper `ok=false`、`ok=true+errors`、complete=false | 分别映射为 `ERROR`、`PARTIAL/ERROR`、`PARTIAL`；不能退化成空列表 |
+| **U14** | `reference` 输入 false/true、0/1、字符串、null、DBNull、未知值 | 三态严格解析；UNKNOWN 具 warning 且使路径 INCOMPLETE |
+| **U15** | 同一 parent-child 有两条不同 link，分页顺序互换或同页重放 | 每条边始终映射到相同稳定 node ID，重放不覆盖另一条关系 |
+| **U16** | children generation A 先开始、B 后开始并在 A 前完成 | A 的页提交被拒绝；不同 generation 的页不能拼接，失败刷新保留旧 active snapshot |
+| **U17** | basic 与 basic+documents 并发，其中一个 waiter 取消 | basic 只读取一次；取消只解除自己的 waiter，不影响另一个订阅者 |
+| **U18** | fresh 命中、stale 展示后刷新失败、账号切换 | stale 可展示但明确标记；刷新失败保留旧快照；账号切换后旧结果不能写入 |
+| **U19** | 上传锚点仅由 stale 缓存构成或 scope 不匹配 | 必须当前会话重新验证 Part/Folder/owner 证据；失败时阻止生成可执行锚点 |
+| **U20** | helper 内部 ProductFolder 索引局部失败或会话重建 | 索引返回 build time/errors/session generation；无法证明目标未受影响时返回 INCOMPLETE |
 
 ---
 

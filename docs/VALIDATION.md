@@ -823,7 +823,7 @@
 - GitHub 发布状态已按 API 核实：`v1.4.0` 和
   `v1.4.0-qt6-preview.32` 均为 prerelease，正式最新仍为 `v1.3.3`。
 - 预览分支可创建测试 prerelease；实际分发继续 onefile，onedir 仅用于本地测试。
-- 当前全量离线单元测试 `391` 项通过，`compileall` 通过。
+- 当前全量离线单元测试 `394` 项通过，`compileall` 通过。
 
 ### 2.38 2026-12-10 无缓存 Part 点击性能诊断（重构前）
 
@@ -840,7 +840,7 @@
   时会产生额外排队。
 - 统一 `PartContext/design_path` 重构方案已写入
   [`IMPLEMENTATION.md`](IMPLEMENTATION.md) §15；本轮未修改运行代码，待重构后
-  用 §4.4 U0–U12 做性能和一致性验收。
+  用 §4.4 U0–U20 做性能和一致性验收。
 
 ### 2.39 2026-12-10 外部全面评审复核与重构基线
 
@@ -885,6 +885,21 @@
   `outputs/release-v1.4.0-qt6-preview.33/CAXA-Drawing-Uploader-Qt6-Preview.exe`，
   SHA-256 `2a4bc352ee50aba6f6fc07d558463a5c2f6ed5b9ac963f17a595f8e22de36d65`；
   12 秒启动冒烟通过。
+
+### 2.41 2026-12-10 PartContext 最终施工规范二次复核
+
+- 已通读整合版施工规范和第十五节二次深入评审。两份文档确认继续采用“目标架构
+  一次定稿、旧路径整体退场、按依赖分阶段实现和验收”，不恢复兼容双轨。
+- 已把二次评审的关键修订并入主方案：类型化 `ReadResult`、`reference` 三态、
+  稳定 relation node ID、node write seq 与 children generation 分离、
+  staging/finalize、freshness 与 complete 分离、三层取消语义、section 级
+  single-flight waiter 隔离、调度 aging、stale-while-revalidate、上传锚点复核。
+- 对“现有包装函数会把 `ok=false` 变成空列表”的表述做了边界校准：
+  `CaxaBridge.call()` 当前会对 `ok=false` 抛错，真实调用不会直接得到空集合；
+  仍必须在新 `PartReadPort` 边界显式保留状态，尤其处理 `ok=true + errors` 的
+  部分成功，不能把正确性依赖于某个调用者恰好经过 bridge 异常分支。
+- 本轮继续只更新文档；当前运行代码仍是修复瞬态只读错误后的 `preview.33`，
+  PartContext/DesignTree 直接重构尚未开始。
 
 ## 3. 真机验证状态矩阵
 

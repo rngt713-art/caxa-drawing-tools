@@ -526,6 +526,18 @@ Qt6 预览分支没有需要长期兼容的稳定 API，因此本次采用一次
    SQLite 结构的前提是它能满足新契约；不承诺旧 schema/API 不变，但也不引入
    ORM 或通用 Repository 框架。
 10. helper 只增加必要的固定只读命令；不提供任意 SQL、表名或连接参数。
+11. `reference` 使用 `OWNER / BORROW / UNKNOWN` 三态；UNKNOWN 不得进入 owner
+    或 borrow 路径。
+12. `PartReadPort` 返回带状态、来源、完整性和证据的类型化 `ReadResult`；成功
+    空、部分成功、失败、取消和未请求必须可区分。
+13. 节点事实版本与 children 集合 generation 分开；分页必须先写 staging，完整
+    结束后再原子切换 active snapshot。
+14. `complete` 只表示本次读取流程完成，不等于数据仍 fresh；缓存 freshness
+    单独记录并在 stale 时后台刷新。
+15. 请求取消分为排队前取消、命令边界取消和会话终止；普通页面切换不能调用
+    helper 级 `abort()`。
+16. `UPLOAD_ANCHOR` 在进入任何后续写操作前必须用当前账号会话重新验证身份、
+    Product membership 和必要关系。
 
 ### 15.3 目标模块
 
@@ -544,8 +556,8 @@ PartReadPort   <--- CaxaQueryService ---> caxa_helper
 
 | 模块 | 最终职责 |
 | --- | --- |
-| `PartReadPort` | Resolver/Locator 所需的最小只读 CAXA 接口，由 `CaxaQueryService` 实现 |
-| `DesignTreeStore` | 路径查询、节点定位和带版本缓存提交接口，由现有 `DesignTreeCache`/SQLite 实现 |
+| `PartReadPort` | 固定只读 CAXA 接口；每个方法返回 `ReadResult[T]`，由 `CaxaQueryService` 实现 |
+| `DesignTreeStore` | 节点/关系身份、freshness、children generation 和原子提交接口，由重建后的 SQLite 实现 |
 | `app/part_context.py` | 领域 DTO、section 状态、搜索候选、`PartContextResolver`、按 ID/按 query 解析和 section 编排 |
 | `app/design_tree_locator.py` | 调用 Resolver 获取必要事实，完成 ProductFolder canonical 校验、owner/borrow 路径选择、路径证据和缓存节点定位 |
 | `app/design_tree_loader.py` | 目录、Product roots、Part children 的读取、分页、SQL/EAP fallback 和 cache commit |
@@ -566,15 +578,20 @@ PartReadPort   <--- CaxaQueryService ---> caxa_helper
 ```python
 PartRef(account_key, part_id, identity, name)
 PartBasic(part_id, identity, name, material_no, description, creator, ...)
-PathEdge(parent_id, child_id, reference, link_id, link_class_id)
+ReferenceState(OWNER, BORROW, UNKNOWN)
+PathEdge(parent_kind, parent_id, child_kind, child_id,
+         reference_state, link_class_id, link_id, serial_no)
 DesignPath(folder_path, product_id, root_part_id, edges, kind)
-PartContext(ref, basic, products, owner_chain, children, documents, ...)
+ReadResult(value, state, source, complete, freshness,
+           warnings, errors, timing_ms, request_id, ...)
+PartContext(ref, basic: ReadResult, products: ReadResult,
+            owner_chain: ReadResult, children: ReadResult,
+            documents: ReadResult, ...)
 LocateResult(state, design_path, candidates, node_id, context, warnings)
-SectionValue(data, state, source, loaded_at, complete, warnings, timing_ms)
 ResolveContext(request_id, account_key, cache_path, generation, cancel_token)
 ```
 
-`SectionValue.state` 只使用
+`ReadResult.state` 只使用
 `NOT_REQUESTED / LOADED / EMPTY / PARTIAL / ERROR / CANCELLED`。
 `LOADING` 属于页面瞬时状态，`STALE` 属于缓存元数据，不混入 section 的最终结果。
 
@@ -587,6 +604,14 @@ ResolveContext(request_id, account_key, cache_path, generation, cancel_token)
 `timing_ms`。同一 Part 的 Product、owner chain、children 和 documents 可以来自
 不同数据源，不能只保留一个全局 `source="SQL"`。
 
+`reference` 的统一解析规则：
+
+- `False / 0 / "false" / "no" / "0"` → `OWNER`；
+- `True / 1 / "true" / "yes" / "1"` → `BORROW`；
+- null、DBNull、空值、越界数值、未知字符串和读取异常 → `UNKNOWN`；
+- C# helper 使用可空/TryParse 语义，Python 使用同一规则，禁止 `bool(value)`；
+- `UNKNOWN` 必须产生 warning，并使依赖该边的路径至少为 `INCOMPLETE`。
+
 ### 15.5 搜索与按 ID 解析
 
 `PartContextResolver` 提供两个公开入口：
@@ -598,6 +623,8 @@ resolve(part_id, expected_identity="", hints=None,
 ```
 
 - `search()` 只返回候选与匹配原因，不隐式加载导航树或文档。
+- 搜索结果必须标记是否达到 limit、是否 truncated、查询是否完整；达到 limit 且
+  无法确认总数时不能据此声明对象唯一。
 - 唯一候选后，页面使用候选自带的 `part_id` 调用 `resolve()`。
 - 同一图号多个 Part 继续阻止自动选择；多图号或多名称候选由操作员选择。
 - 已知 `part_id` 时禁止调用 `search_parts_sql()`、`query_parts()` 或
@@ -605,6 +632,9 @@ resolve(part_id, expected_identity="", hints=None,
 - `expected_identity` 存在时必须校验；不一致时明确失败，不能静默切换对象。
 - `hints` 可携带 `identity/name/product_id/folder_path/parent_id/link_id`，
   只能减少查询，不能替代真实关系和权限校验。
+- section single-flight 键为
+  `(account_key, part_id, session_generation, section_name)`；重叠集合共享已请求的
+  section，取消只解除当前 waiter，不取消其他订阅者仍需要的 section。
 
 section 按需加载：
 
@@ -646,6 +676,18 @@ Resolver 提供的 Product/owner 证据之上生成；`LocateResult` 可携带�
 - ProductFolder：继续使用受控目录接口并做 canonical/membership 校验；
 - 文档：`query_part_documents` 仅服务 `documents` section。
 
+`PartReadPort` 不返回裸 `list/dict`。每个只读结果必须使用统一 envelope，至少
+保留 `protocol_version/ok/request_id/data/completeness/source/observed_at/
+warnings/errors/timing`。`ok=false` 必须是 `ERROR`；`ok=true` 但存在未解决
+`errors` 或 `complete=false` 必须是 `PARTIAL/ERROR`；只有完整确认的空集合才是
+`EMPTY`。当前 `CaxaBridge.call()` 已会在 `ok=false` 时抛错，新适配层不能依赖
+某个调用者恰好经过该分支而丢失结构化状态。
+
+ProductFolder/Product path index、helper 会话级索引也必须暴露构建时间、
+complete/errors 和 session generation；Python 缓存重建不能自动假定 helper 内
+索引已经刷新。索引局部失败时，无法证明目标 Product 不受影响就必须返回
+`INCOMPLETE`。
+
 不在首版新增“大而全”的 PartContext helper 命令。先用现有窄命令组合并通过
 `timings` 观察瓶颈；只有现场证据表明固定 SQL 往返仍是主耗时，才评估增加专用
 只读组合命令。
@@ -671,23 +713,36 @@ Resolver 提供的 Product/owner 证据之上生成；`LocateResult` 可携带�
    `AMBIGUOUS`；回到已访问 Part 属于 `CYCLE`。
 5. `find_part_nodes(part_id)` 返回多个节点时按 intent、祖先边和 hint 筛选；筛完
    仍不唯一则返回候选，不取列表第一个。
-6. 定位只构造目标链需要的节点和边，可把祖先 `children_state` 保留为
+6. 有可靠 `link_id` 时，Part 边节点 ID 始终使用稳定关系身份，例如
+   `part-edge:{parent_node_id}:{link_class_id}:{link_id}`；不得让首条关系占用
+   基础 ID、后续关系才追加 link 后缀。link 缺失且无法证明唯一时必须返回
+   `INCOMPLETE/AMBIGUOUS`。
+7. Product-Part 根关系与 Part-Part 关系必须是不同边类型；若 DesignPath 要宣称
+   根 membership 可追溯，`product_root_parts_sql` 必须返回对应 Product-Part
+   link 身份。
+8. canonical folder 的 display path 与 casefold lookup key 分开保存；不能因为
+   查询 key 折叠大小写就覆盖真实显示值，也不能未经 CAXA 语义验证就假定仅
+   大小写不同的目录不存在。
+9. 定位只构造目标链需要的节点和边，可把祖先 `children_state` 保留为
    `unknown/partial`；在节点实际展开时再由 `DesignTreeLoader` 懒加载完整兄弟项。
-7. 计划节点永远不写入基础缓存，只在页面渲染阶段挂到确认锚点下。
+10. 计划节点永远不写入基础缓存，只在页面渲染阶段挂到确认锚点下。
 
 ### 15.8 缓存提交与并发
 
-`DesignTreeCache` 保持现有节点模型，schema 做一次加列式升级：
+缓存是派生数据，可按新领域模型重新设计 schema。若现有表无法同时表达对象、
+稳定关系边、DesignNode 路径实例和 children generation，应直接改表并从 CAXA
+重建；不为旧 schema 保留兼容读写分支。
 
-这里是实现选择：先验证现有 SQLite 表能否完整表达新契约；若一张节点表加
-`write_seq` 足够，就保留；若无法正确表达路径边、关系 ID 或完整性，则直接升级
-schema 并重建派生缓存，不为旧缓存格式增加兼容层。
-
-- 节点增加单调 `write_seq`，用于 compare-and-set；
-- 所有批量替换/追加接受 `CacheCommitContext`；
-- 写入前核对 `account_key`、`cache_path` 和目标节点属于当前缓存；
-- 旧 `write_seq` 不得覆盖新结果；
-- 分页中断、取消和部分读取只能写 `partial/unknown`，不能写 `complete`。
+- `node_write_seq` 保护节点字段事实；
+- `children_generation` 保护某父节点的直接关系集合；
+- 每页必须携带相同 generation、parent、cursor、account/cache scope；
+- children 先写 staging；只有最后一页 `has_more=false`、无取消/错误、cursor
+  严格前进且关系身份核对通过后，才能在事务内原子切换 active generation；
+- 新 generation 失败时保留旧 active snapshot 并标 stale，不能破坏旧缓存；
+- 相同 cursor/page 重放按稳定 link identity 幂等 upsert，不重复插入或覆盖不同边；
+- 账号、cache path、session generation 或 collection generation 不匹配的提交
+  返回 `REJECTED_STALE/ACCOUNT_MISMATCH`，不能静默成功；
+- 分页中断、取消和部分读取只能写 `partial/error`，不能写 `complete`。
 
 UI 结果有效性判断与缓存提交分开：
 
@@ -702,14 +757,31 @@ UI 结果有效性判断与缓存提交分开：
    PartContext section；
 3. 页面状态：当前选择、展开分支、文档选中、上传计划，不回写领域对象。
 
+`complete` 和 `fresh` 是两个维度。至少保存 `load_state/freshness/loaded_at/
+last_validated_at/source/account_key/session_generation/collection_generation`。
+允许 stale-while-revalidate：旧快照可先显示并标记 stale，后台刷新失败时继续保留
+旧 active snapshot。`UPLOAD_ANCHOR` 不受纯展示用 stale 放宽规则约束。
+
 ### 15.9 服务所有权、取消与优先级
 
 - QueryPage 和 UploadDesignTreePanel 各自持有 QueryService 与 Resolver 实例；
 - 两页可使用相同账号缓存文件，但不共享可终止的 helper 会话；
 - `CaxaQueryService.abort()` 只由当前会话所有者用于关闭或显式会话取消；
 - Resolver 使用请求级 `CancellationToken`，在 section 之间和分页之间检查；
-- Resolver 实例内可对同一 `(part_id, sections, generation)` 做 single-flight 去重；
+- Resolver 按 `(account_key, part_id, session_generation, section_name)` 做
+  section 级 single-flight；重叠 section 组合共享已请求部分；
 - 不跨两个页面合并底层 helper 请求。
+
+取消语义进一步固定为：
+
+- 排队前取消：直接从调度队列移除；
+- 命令边界取消：当前命令完成后停止后续 section/分页并丢弃 UI 回包；
+- 进行中命令取消：只有 bridge/helper 真正支持命令级中断时才能声称已停止，
+  否则等待当前命令结束；
+- `service.abort()` 只用于会话所有者关闭/重建会话，不用于普通切换 Part；
+- single-flight 使用 waiter/subscriber 计数，普通页面取消只解除自己的订阅；
+- section 一旦已经取得同账号完整只读结果，可按明确策略作为缓存预热提交，但
+  必须与该页面是否仍需要 UI 回包分开判断。
 
 `CaxaQueryService` 增加内部优先级调用闸门：
 
@@ -719,6 +791,10 @@ UI 结果有效性判断与缓存提交分开：
 同一 helper 仍在途命令完成后再切换下一条，但高优先级排队项必须先于剩余后台项；
 后台任务在每个文件/分页边界检查 token。它不能伪装成命令级硬取消，也不能靠再开
 一个同账号 helper 来解决优先级。
+
+调度以单条 helper 命令为单元，不按整个 PartContext 长时间占住 helper。优先级为
+`INTERACTIVE / VISIBLE_PREFETCH / BACKGROUND`，并加入等待时长 aging 或最大连续
+前台批次，避免后台任务永久饥饿。
 
 ### 15.10 Qt 页面直接切换
 
@@ -741,6 +817,10 @@ UploadDesignTreePanel：
 - 删除冷定位中的 `navigate → parents → roots → children` 重复编排。
 - 与 QueryPage 使用相同 Resolver/Locator/Loader 接口，只保留上传计划 overlay。
 
+上传锚点进入后续写操作前必须重新验证 `part_id/expected_identity`、Product
+membership 和必要关系；scope 不匹配、数据不完整或只存在 stale 缓存时必须阻止
+生成可执行锚点 DTO。
+
 查询页“为此图纸升版”改为明确的文档升级请求 DTO，发送给主窗口/上传页协调器；
 查询页不得直接修改上传控件或读取上传计划内部状态。
 
@@ -753,21 +833,26 @@ UploadDesignTreePanel：
 分支内的提交安排，不是运行时兼容阶段，也不代表分多次交付；合入预览版前所有
 Qt 调用点必须完成切换，旧路径必须删除。
 
-1. **基线与夹具**：记录 `e91a136`，保留当前 `394` 项单测基线；补充 canonical
-   目录、多 owner、borrow display、环、账号切换和旧写回包夹具。
-2. **领域契约**：新增 `part_context.py`，完成 DTO、状态机、搜索/解析接口和纯
-   单元测试；公共模块禁止导入 Qt 页面。
-3. **数据服务**：新增 `part_basic_by_id`、QueryService 优先级闸门、
-   `PartContextResolver`、`DesignTreeLoader` 和 cache commit。
-4. **路径服务**：新增 `DesignTreeLocator` 及 owner/borrow/product/folder 全部
-   路径测试；实现 canonical folder 和路径歧义处理。
-5. **查询页切换**：替换搜索、节点点击和设计树定位；删除 `_nav_cache` 与页面内
-   Product/父链/root/children 编排。
-6. **上传页切换**：替换搜索、冷定位、lazy children 和分页；保留计划 overlay。
-7. **清理与统一**：删除两页重复的路径扩展辅助函数和不再使用的 C# Python
-   包装；保留导出、预览等确实需要完整导航的非定位能力。
-8. **完整验收**：全量单测、compileall、4 套外部验收、helper x86 编译、Qt 启动
-   冒烟和只读现场对比；通过后整体切到下一预览版，不保留过渡开关。
+1. **基线与夹具**：记录当前 SHA 和 `394` 项单测基线；补充 canonical 目录、
+   多 owner、多 root、borrow 多 link、同父子多 link、环、legacy bool、分页重放、
+   账号切换和 SQL/EAP 部分成功夹具。
+2. **领域契约与严格解析器**：完成 `ReadResult`、`ReferenceState`、`PathState`、
+   `PartRef/PathEdge/DesignPath/PartContext`、分页 Cursor 和纯逻辑测试；公共
+   模块禁止导入 Qt 页面。
+3. **PartReadPort 与 helper**：新增 `part_basic_by_id`，统一 envelope、
+   `ok/complete/errors/source/timing`、link identity 和三态 reference；禁止完整
+   navigation 充当按 ID 父链 fallback。
+4. **缓存 schema**：实现稳定 relation node ID、node write seq、children
+   generation、staging/finalize、freshness、schema version 和账号 scope 校验。
+5. **Loader 与调度**：实现 children/ProductFolder/roots 读取、SQL/EAP 窄回退、
+   single-flight、取消隔离、前台/可见预取/后台优先级与 aging。
+6. **Resolver 与 Locator**：实现 search、按 ID section 解析、OWNER/BORROW/
+   PRODUCT/FOLDER/UPLOAD_ANCHOR 路径意图和完整证据/候选。
+7. **Qt 两页切换与删除旧路径**：先 QueryPage，再 UploadDesignTreePanel；替换
+   搜索、点击、冷定位、children lazy load，删除 `_nav_cache` 和页面内重复编排，
+   保留现有 Widget、菜单和计划 overlay。
+8. **完整验收**：全量单测、compileall、helper x86 编译、Qt 启动、4 套外部验收、
+   并发/分页/取消回归、现场只读对比和性能对比；通过后整体切换预览版。
 
 ### 15.12 不可接受的做法
 
@@ -777,6 +862,10 @@ Qt 调用点必须完成切换，旧路径必须删除。
 - 使用 `folder_paths[0]`、`products[0]` 或 `find_part_nodes()[0]` 决定路径；
 - 用 `part_info` 作为轻量点击接口；
 - 新增一次性返回所有 section 的巨大 helper 命令；
+- `reference` 未知值默认解释为 owner 或 borrow；
+- 依赖到达顺序把首条关系占用基础 node ID；
+- 把不同 generation 的 children 页拼成一个 complete 集合；
+- 把“本次读取 complete”解释成“当前数据 fresh”；
 - 跨页面共享一个可任意 `abort()` 的 QueryService 单例；
 - 让文件大小下载长期霸占导航调用通道；
 - 把上传计划节点写入基础设计树缓存；

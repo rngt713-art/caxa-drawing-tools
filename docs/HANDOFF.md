@@ -83,6 +83,8 @@
   边界为 `DesignTreeStore` / `PartReadPort`，可按新契约改造或重建派生缓存。
 - 目标架构一次定稿，实施按依赖分阶段提交和验证；不保留旧接口、双路径，也不
   分批交付半成品。
+- 最终施工规范已并入二次评审：`ReadResult`、reference 三态、稳定 link node ID、
+  children generation、freshness、waiter 级取消和上传锚点复核均为正式要求。
 - 详细设计见 [`IMPLEMENTATION.md`](IMPLEMENTATION.md) §15，验收见
   [`BUILD_AND_TEST.md`](BUILD_AND_TEST.md) §4.4；当前基线为 `394` 项单测和
   `compileall` 通过。下一步按 §15.11 先建立领域契约，再直接切换查询页和上传页。
