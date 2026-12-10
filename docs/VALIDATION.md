@@ -72,6 +72,15 @@
   `79` 项全部通过（独立 `19`、纯工艺 `2`、UI `49`、边界/C# `9`）；
   preview.32 已通过 12 秒启动冒烟。
 
+### 1.4 2026-12-10 PartContext 统一架构重构基线（`06bb619`）
+
+- 分支：`feat/qt6-frontend`（`06bb619 refactor(query): unify PartContext, DesignPath and DesignTreeStore`，`main` 保持 `0a26bd2` 未改动；暂未构建新的预览 EXE / Release）。
+- helper 源码 SHA-256（已更新 `build/caxa_helper.json`）：
+  `cc059e4f57bb38a3648ce460681317ce9fb4a6225d65686fe6639ca92cb188a6`
+- helper EXE SHA-256（基于 `caxa_helper.cs` 重新编译）：
+  `3b7ece075118dc65481b8d43009b7930991c892da2dee15bb6611e9138b97eb4`
+- 离线验收基线：`compileall` 通过；全量单元测试 `417` 项通过（`skipped=2`）；`4` 套外部验收 `79` 项通过（独立 `19`、边界/C# `9`、真实 Tk UI `49`、纯工艺 Tk UI `2`）；Qt6 `MainWindow` 离屏启动冒烟通过（详见 §2.44）。
+
 ---
 
 ## 2. 当前离线全量验证（2026-11-30）
@@ -979,6 +988,7 @@
 | 自动覆盖更新器（`update_checker.py`） | 已在 `v1.2.0+` Release 链验证思路 | **待回归确认** | 本轮加固了 HTTPS 校验与替换失败回滚；待下一正式 Release 实测 |
 | **Qt6 设计树、名称搜索与取消** | 2026-12-01 已在公司 CAXA 客户端完成只读验证 | **功能完成，待业务现场小批验收** | 名称搜索、`01.10` 子项加载和取消已现场验证；仍需按 [`BUILD_AND_TEST.md`](BUILD_AND_TEST.md) §4.3 完成目录、回退、缓存和反向定位验收 |
 | **重复 Drawing 文件代号回退与名称归一化** | 2026-12-09 已用现场只读数据确认 `drawno` 有值、汇总 `DrawNo` 为空 | **离线夹具完成，待真机升版复测** | 必须用新包验证已有 Drawing 先命中文件代号，再进入“追加新的版次”；取消任务保持待核实且禁止重传 |
+| **PartContext + DesignPath + DesignTreeStore 统一查询架构与重构后 helper** | 尚未真机执行重编后 `caxa_helper.exe`（`06bb619`） | **离线全量通过，待真机首次验证** | 离线 `417` 项单测 + `79` 项外部验收 + Qt6 离屏冒烟全通；须按 [`BUILD_AND_TEST.md`](BUILD_AND_TEST.md) §4.4 `U0–U22` 在工作机实测 `part_basic_by_id`、三态 `reference`、`AMBIGUOUS` 保护与瞬态重建 `session_generation` 递增 |
 
 ---
 

@@ -23,9 +23,12 @@
 - `feat/qt6-frontend` 预览分支提供 PySide6/Qt6 上传与查询界面；查询页左侧支持
   ProductFolder 首屏、逐级展开的只读设计树、从查询结果反向定位，以及查询中
   可直接取消。
-- PartContext 一次性重构采用目标架构优先原则；该授权只在尚未正式发版、尚未
-  合并的 Qt6 预览分支有效，合并或正式发布后自动终止。边界见
-  [核心约束声明](docs/CORE_CONSTRAINTS.md)。
+- PartContext 一次性重构已完成并切换上线于 `feat/qt6-frontend`
+  （`06bb619`：`PartContextResolver`、`DesignTreeLoader`、`DesignTreeLocator`、
+  `part_basic_by_id`、三态 `ReferenceState`、SQLite Schema `v3` 分代隔离缓存、
+  单命令优先级调度闸门 `_PriorityCommandGate` 与 helper 重连 `session_generation`
+  失效机制），同时保留 [核心约束声明](docs/CORE_CONSTRAINTS.md) 定义的合并/正式发版
+  终止边界与 Tk 同名公共 API 兼容。
 - 上传端可独立运行，不依赖 Qwen 或识别模块；查询页的 PDF 预览使用
   轻量 `pypdfium2 + Pillow` 逐页渲染，不会引入 Qwen 或 OCR。上传、建对象、关系变更
   和流程写入仍只走 EAP SDK；只有查询页允许通过 helper 复用 CAXA 自带配置和
@@ -43,8 +46,9 @@
   `HT合同特殊/HGB系列` 等嵌套路径。`OM/OV/OW` 统一使用 `OW系列`；
   历史目录 `NS防爆箱` 和设计目录 `W6` 保持人工指定。
 - 同一界面清单使用稳定 `batch_id`，追加勾选或只处理部分行不会重传已确认项。
-- Qt6 预览分支最新离线回归：394 项单元测试、9 项边界/C# 源码验收、真实 Tk
-  UI 49 项、工艺 Tk UI 2 项通过。工作机真机验收与后续发布状态详见
+- Qt6 预览分支最新离线回归：`417` 项单元测试（`skipped=2`）、`4` 套外部验收共
+  `79` 项（独立 `19`、边界/C# `9`、真实 Tk UI `49`、工艺 Tk UI `2`）及 Qt6 离屏
+  启动冒烟全部通过（暂未构建新预览 EXE）。工作机真机验收与后续发布状态详见
   [验证记录](docs/VALIDATION.md)。
 - 私有开发仓库新增 `fixtures/caxa/2026-12-09` 合成离线夹具，用于复现
   `DrawNo` 为空、`drawno` 有值的重复 Drawing 场景，并固化取消任务不得重传的
@@ -77,8 +81,9 @@
   关系时阻止。
 - 上传页只有“借用已有零件”计划、没有待上传 PDF 时，点击“开始上传”只建立
   借用关系，不要求或上传图纸。
-- 上传流程新增结构化诊断 trace，记录上传前查询、helper 原始返回、写后回读和
-  journal 状态时间线；当前不改变成功/待核实判定，供新文档重复版次复现定位。
+- 上传流程保留结构化诊断 trace，记录上传前查询、helper 原始返回、写后回读和
+  journal 状态时间线，供异常排查与写后回读核验（2026-12-08 连续重复版次根因已
+  定性为导入框同步超时重入并改用异步投递与单次点击锁收敛）。
 - 打包导出会记住上次保存目录，并提供默认勾选的“只导出最新版本”；同图号多条
   记录只保留创建时间/版次最新的一条。
 - 文档表右键可选择“复制图纸”，或按 `Ctrl+C` 将真实图纸文件以 Windows

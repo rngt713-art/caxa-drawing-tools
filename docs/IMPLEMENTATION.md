@@ -15,13 +15,16 @@ helper 复用 CAXA 自带配置和 `CxDalDatabaseMgr` 执行代码内固定的�
 ```text
 app/
 ├── upload_main.py            # Tk 正式端入口、事件循环、busy 冻结、拖放与右键菜单
-├── qt_main.py                # PySide6/Qt6 预览端入口
+├── qt_main.py                # PySide6/Qt6 预览端入口与双页签/升版/写后同步路由
+├── part_context.py           # 领域 DTO、三态 ReferenceState、ReadResult、PathState、PartReadPort 与 PartContextResolver
 ├── query_view.py             # Tk 独立只读查询页、文档表、预览/版本/流程视图
-├── query_service.py          # 独立 CAXA 查询会话、版本下载、逐页 PDF 渲染与打包导出
+├── query_service.py          # PartReadPort 实现、单命令优先级闸门、Tk 同名公共查询兼容、版本下载与 PDF/导出
 ├── clipboard_files.py        # Windows CF_HDROP 真实文件剪贴板
 ├── diagnostics.py            # 脱敏诊断包、日志/SQLite 快照与清单
-├── design_tree.py            # 只读 ProductFolder/Product/Part 设计树 SQLite 缓存
-├── query_logic.py            # 查询树、文档分类、版本/流程展示的纯逻辑
+├── design_tree.py            # DesignTreeStore SQLite Schema v3 缓存（稳定边节点 ID、node_write_seq、children_staging 与 freshness）
+├── design_tree_loader.py     # 目录、产品、根 Part 与分页子项加载、SQL/EAP 回退与分代缓存提交
+├── design_tree_locator.py    # ProductFolder 规范路径/成员校验、OWNER/BORROW/PRODUCT/FOLDER/UPLOAD_ANCHOR 消歧与节点定位
+├── query_logic.py            # 查询树、三态关系、文档分类、版本/流程展示的纯逻辑
 ├── upload_ui_logic.py        # 冻结快照、层级树展示模型、图号迁移、待核实业务文案格式化
 ├── upload_core.py            # 核心编排：预检、分类落盘、三阶段执行、补链回读、本批借用撤回
 ├── relations.py              # canonical relations 建模、成环/多归属检查、动态系列目录匹配
@@ -34,8 +37,9 @@ app/
 ├── update_checker.py         # GitHub Releases 每日后台检查、SHA-256 校验与原子覆盖更新
 ├── version.py                # 版本读取与比较（对应仓库根 VERSION）
 ├── qt_ui/
-│   ├── upload_page.py        # Qt6 上传页
-│   ├── upload_design_tree.py # Qt6 上传页右侧设计树、计划变更覆盖层与定位
+│   ├── design_tree_presenter.py # 两页共用的保留其余展开分支的目标链展开器
+│   ├── upload_page.py        # Qt6 上传页与单图升版协调入口
+│   ├── upload_design_tree.py # Qt6 上传页右侧设计树、计划变更覆盖层与公共定位接入
 │   ├── upload_tree.py        # Qt6 层级树、拖放和关系编辑
 │   ├── query_page.py         # Qt6 设计树、查询、取消、定位、文档与预览
 │   ├── query_preview.py      # Qt6 PDF 预览控件
@@ -44,11 +48,11 @@ app/
 │   ├── workers.py            # Qt 后台任务适配
 │   └── theme.py              # Qt 主题与统一样式
 └── caxa/
-    ├── bridge.py             # 单锁子进程管线、stderr 300 行排空、非幂等写超时不重放
-    ├── fixture_bridge.py     # 无 CAXA 环境下兼容查询服务的只读快照桥接
+    ├── bridge.py             # 单锁子进程管线、stderr 300 行排空、session_generation 递增、非幂等写超时不重放
+    ├── fixture_bridge.py     # 无 CAXA 环境下同步实现 PartReadPort / 新 helper 只读协议与三态 reference 的离线夹具
     ├── uploader.py           # 面向 CAXA 业务的 Part/Product/Drawing/Relation/Workflow 操作
     └── caxa_helper/
-        └── caxa_helper.cs    # .NET Framework 4 / x86 COM 调用 CAXA EAP SDK 与弹窗守卫
+        └── caxa_helper.cs    # .NET Framework 4 / x86 COM 调用 CAXA EAP SDK、part_basic_by_id、严格 TryParseReferenceFlag 与弹窗守卫
 ```
 
 > **边界提示**：`app/recognize_*` 等视觉识别模块已弃用；`agent-mcp/` 仅为冻结的一次性接入示例，与正式上传端核心演进保持隔离。
@@ -480,6 +484,8 @@ app/
   保存配置时会重新读取最新配置，不能覆盖查询页刚写入的排序模式。
 
 ## 15. 统一 Part 上下文、设计树定位与查询解析（直接重构方案）
+
+> **落地状态（2026-12-10，`feat/qt6-frontend` 提交 `06bb619`）**：目标架构已按本节契约完整落地并完成双页切换、`FixtureBridge` 对齐、Tk 同名 API 保留与全量离线验收；当前仍保留 3 项有意设计的保守边界——① helper `EnsureProductFolderPaths` 遇到任意局部目录异常时保守不固化整份索引，② Schema `v3` `freshness` / TTL 动态后台再验证策略待真机耗时统计后按需调优，③ 固定只读 `WITH (NOLOCK)` SQL 继续严格排除在上传写前查重/写后回读之外。
 
 本节受 [`CORE_CONSTRAINTS.md`](CORE_CONSTRAINTS.md) 约束：目标架构优先和旧实现
 非约束只适用于尚未正式发版、尚未合并的 Qt6 预览分支；合并/正式发布后该声明

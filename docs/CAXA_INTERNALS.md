@@ -330,3 +330,13 @@ EAP SDK 中对应的只读能力：
 6. 刷新双方后再次 `GetLink()`，必须看到 `Reference=True`。
 
 写入结果无法回读时按 uncertain 记录，禁止自动重放。
+
+### 8.8 统一只读查询契约与 helper 变更（2026-12-10）
+
+配合 `feat/qt6-frontend` `PartContext + DesignPath + DesignTreeStore` 重构（`06bb619`），`caxa_helper.cs` 与 `CaxaBridge` 对只读查询契约补充以下明确语义：
+
+1. **`part_basic_by_id`（列入 `bridge.py::READ_COMMANDS`）**：仅通过 EAP `GetPart(part_id)` 读取单个 Part 标量属性（`part_id`、`identity`、`name`、`MaterialNo`、`description` 及创建/修改信息），不再像 `query_part_navigation` 那样附带检索、Product 扫表或枚举 children/parents/link 诊断；用于点击设计树节点与多候选消歧后的按 ID 首屏展示。
+2. **严格三态 `TryParseReferenceFlag`**：helper 侧统一用 `TryParseReferenceFlag(object raw, out bool value)` 解析 `Part2Part` 的 `reference` 与相关布尔标志，对 `null`、`DBNull` 及未识别字符串不再静默回退为 `false`，而是输出 `null` 与 `warnings`，交由 Python 端统一映射为 `ReferenceState.UNKNOWN` 并在路径定位中拦截。
+3. **稳定边身份（`link_id` / `link_class_id`）**：`product_root_parts_sql` / `product_root_parts` 与 `part_parents_sql` / `part_children_sql` 统一返回 `link_id` 与 `link_class_id`，使缓存层可直接以稳定边节点 ID（`product-root:` / `part-edge:`）防重放覆盖。
+4. **搜索截断指示（`search_parts_sql`）**：使用固定 `TOP (limit + 1)` 准确输出 `truncated` 与 `has_more` 标志，供 Python 搜索层在列表截断时禁止自动盲选。
+5. **目录索引新鲜度与会话代数**：`EnsureProductFolderPaths` 暴露 `built_at`、`session_generation` 与 `force_refresh` 参数，存在任意目录错误时不固化 `_productFolderPathIndex`；Python `CaxaBridge` 在因瞬态错误（如 `"行为传播执行被终止"`）销毁并重建 helper 进程重新登录时递增 `session_generation`，使内存 single-flight 键与 helper 侧会话索引同步失效。
