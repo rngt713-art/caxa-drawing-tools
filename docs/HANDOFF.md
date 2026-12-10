@@ -19,6 +19,10 @@
 
 > 继续改代码、重构或处理外部评审前，请先读 [`BUSINESS_REQUIREMENTS.md`](BUSINESS_REQUIREMENTS.md)、[`IMPLEMENTATION.md`](IMPLEMENTATION.md)，涉及 helper/CAXA 接口时加读 [`CAXA_INTERNALS.md`](CAXA_INTERNALS.md)。
 
+> PartContext 一次性重构的目标架构优先原则已升为
+> [`CORE_CONSTRAINTS.md`](CORE_CONSTRAINTS.md)。该声明只在 Qt6 预览分支尚未
+> 正式发版、尚未合并时有效；合并或正式发布后不得继续据此进行整体重写。
+
 ## 当前 Qt6 预览分支（2026-12-10 设计树定位修复与文档校准）
 
 - **查询瞬态修复功能提交：`dc4d8af`。**

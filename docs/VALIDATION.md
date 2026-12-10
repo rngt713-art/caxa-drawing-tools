@@ -901,6 +901,26 @@
 - 本轮继续只更新文档；当前运行代码仍是修复瞬态只读错误后的 `preview.33`，
   PartContext/DesignTree 直接重构尚未开始。
 
+### 2.42 2026-12-10 PartContext 评审归档与核心约束升级
+
+- 新增 [`CORE_CONSTRAINTS.md`](CORE_CONSTRAINTS.md)，将“本次重构最高原则”提升为
+  仓库级核心约束，明确“实现目标架构优先，旧方案不构成约束”。
+- 明确生效窗口：仅在 `feat/qt6-frontend` 尚未正式发版、尚未合并到 `main`/稳定
+  分支时有效；合并、正式发布或进入稳定维护阶段后立即终止，不得继续据此整体
+  重写公共 API、helper 协议、缓存 schema 或调用链。
+- 四份评审文档已归档到 `docs/archive/review/` 并逐项核对内容。Markdown 统一
+  为仓库 LF 规范；其中“一次性迁移建议”源文件为 CRLF，归档后只做换行规范化：
+  - `2026-12-10_PartContext_全面评审.md`
+    `E750FF30B0F10D8AEAB348753B157C07E7C1A9898269531ADA0AC233B6572EE1`
+  - `2026-12-10_PartContext_一次性迁移建议.md`
+    `2698D3217633FBE3A4C7D8A61A9BA3E2385580424A20FDE42BB7D0BCB872E30D`
+  - `2026-12-10_PartContext_施工规范_整合最新版.md`
+    `CEDF6ACF1571039FFD3A6283C62F0EDCEBE7559746B108E633859D66F99B5CB3`
+  - `2026-12-10_PartContext_施工补充规范_二次深入评审.md`
+    `8BBBE310336F753F3C0908BAEA6949C8A051862E68216A7F8B617DF39AEF3A3F`
+- `AGENTS.md`、根 README、文档索引、实施文档和 HANDOFF 已同步核心约束入口与
+  终止条件。本轮仅修改文档，不改变运行代码。
+
 ## 3. 真机验证状态矩阵
 
 下表区分**历史版本已在工作机/抓包验证过的功能**与**在 `79e5c28` 修改后仍待工作机小批验证的内容**：

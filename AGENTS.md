@@ -2,7 +2,8 @@
 
 Before changing behavior, refactoring, or acting on an external review:
 
-1. Read `docs/BUSINESS_REQUIREMENTS.md`, `docs/HANDOFF.md`, and
+1. Read `docs/CORE_CONSTRAINTS.md`, `docs/BUSINESS_REQUIREMENTS.md`,
+   `docs/HANDOFF.md`, and
    `docs/IMPLEMENTATION.md` (and `docs/CAXA_INTERNALS.md` when touching helper or CAXA SDK behavior).
 2. Treat user-confirmed business rules and deliberate compatibility fallbacks
    as requirements, not as bugs or cleanup opportunities.
@@ -18,3 +19,7 @@ Before changing behavior, refactoring, or acting on an external review:
    `docs/VALIDATION.md` in the same change with the date, requirement,
    implementation status, and validation evidence. Mark superseded historical
    values as historical instead of presenting them as current.
+7. `docs/CORE_CONSTRAINTS.md` authorizes target-architecture-first redesign only
+   while the Qt6 PartContext work remains an unmerged, unreleased preview branch.
+   It expires when that work merges into `main`/a stable branch or is formally
+   released. Never cite it to justify wholesale rewrites after that point.
