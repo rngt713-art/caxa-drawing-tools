@@ -21,7 +21,9 @@
 
 ## 当前 Qt6 预览分支（2026-12-10 设计树定位修复与文档校准）
 
-- **当前远端 head：`51922f4`。**
+- **当前远端 head：`dc4d8af`。**
+- preview.33 已包含查询瞬态错误恢复和 stage/detail 诊断强化；预览 EXE
+  SHA-256 `2a4bc352ee50aba6f6fc07d558463a5c2f6ed5b9ac963f17a595f8e22de36d65`。
 - **最近补充修复（基于 `09e6b7b`）**：
   - 修复 [`app/qt_ui/upload_design_tree.py`](../app/qt_ui/upload_design_tree.py) `_locate_and_select` 后台定位未缓存零件/图纸时在 `chain` 赋值前读取 `chain[0][0]` 触发的 `UnboundLocalError`，改为先拉取并写入产品根零件缓存再计算归属父链。
   - [`tests/test_upload_design_tree_regressions.py`](../tests/test_upload_design_tree_regressions.py) 新增冷缓存零件远端定位回归（`10` 项全部通过）；全量离线单元测试 **`394` 项通过**（`skipped=2`）。
