@@ -72,8 +72,10 @@
 - 设计树点击必须优先使用已有 `part_id`，属性、文档、文件大小分阶段加载。
 - 查询页和上传页共用同一 SQLite 路径缓存、`DesignTreeLoader`、定位路径规则和
   请求失效机制；各自保留 QueryService 会话、QTreeWidget、菜单和上传计划 overlay。
-- 评审已确认现有 `DesignTreeCache` 可保留，仅做加列式 `write_seq` 提交控制；
-  不重写 schema，不把两页合成一个通用树控件。
+- `DesignTreeCache` / `CaxaQueryService` 是适配器实现，不直接暴露给页面；公共
+  边界为 `DesignTreeStore` / `PartReadPort`，可按新契约改造或重建派生缓存。
+- 目标架构一次定稿，实施按依赖分阶段提交和验证；不保留旧接口、双路径，也不
+  分批交付半成品。
 - 详细设计见 [`IMPLEMENTATION.md`](IMPLEMENTATION.md) §15，验收见
   [`BUILD_AND_TEST.md`](BUILD_AND_TEST.md) §4.4；当前基线为 `391` 项单测和
   `compileall` 通过。下一步按 §15.11 先建立领域契约，再直接切换查询页和上传页。

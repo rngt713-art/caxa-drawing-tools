@@ -486,8 +486,11 @@ Qt6 预览分支没有需要长期兼容的稳定 API，因此本次采用一次
 直接切换，最后删除旧编排。运行时不保留“新旧两套路径”开关，也不发布只完成
 半套迁移的中间版本。
 
-`DesignTreeCache`、固定只读 SQL allowlist、EAP 写入边界和上传计划覆盖层继续
-保留；重构的是它们上层的解析、路径选择、缓存提交与页面编排。
+固定只读 SQL allowlist、EAP 写入边界和上传计划覆盖层继续保留。现有
+`DesignTreeCache` 与 `CaxaQueryService` 只是评估后可以沿用的实现基础，不是
+不可修改的架构边界；页面不得直接依赖它们。若现有 SQLite 结构能通过小范围改造
+满足新契约，就保留实现；若测试证明节点身份、路径或提交版本无法正确表达，则
+直接重构该适配器并重建派生缓存。
 
 ### 15.1 已确认的重复与缺陷
 
@@ -517,10 +520,11 @@ Qt6 预览分支没有需要长期兼容的稳定 API，因此本次采用一次
 5. ProductFolder 必须 canonical、从缓存根可达并核验 Product membership。
 6. 多个有效路径不得静默取第一个；无足够证据时返回歧义或不完整。
 7. 查询页和上传页分别拥有 `CaxaQueryService`，共享代码、领域对象和账号 SQLite，
-   不共享可被任意页面 `abort()` 的 helper 会话。
+   不共享可被任意页面 `abort()` 的 helper 会话；页面只依赖 `PartReadPort`。
 8. 上传计划覆盖层继续由上传页拥有，只把已确认的真实 Part/路径作为锚点。
-9. `DesignTreeCache` 继续作为唯一持久树缓存；允许做加列式 schema 演进，不重写
-   为 ORM 或通用 Repository 框架。
+9. `DesignTreeCache` 是实现细节，位于 `DesignTreeStore` 接口之后。保留现有
+   SQLite 结构的前提是它能满足新契约；不承诺旧 schema/API 不变，但也不引入
+   ORM 或通用 Repository 框架。
 10. helper 只增加必要的固定只读命令；不提供任意 SQL、表名或连接参数。
 
 ### 15.3 目标模块
@@ -529,29 +533,31 @@ Qt6 预览分支没有需要长期兼容的稳定 API，因此本次采用一次
 
 ```text
 QtQueryPage / QtUploadPage 页面协调层
-        |
-        +-- PartContextResolver
-        +-- DesignTreeLocator
-        +-- DesignTreeLoader
-        |
-        +-- PartContext / DesignPath / 请求与状态 DTO
-        |
-        +-- DesignTreeCache / CaxaQueryService / caxa_helper
+        +-- PartContextResolver ----> PartReadPort ----> CaxaQueryService
+        +-- DesignTreeLocator ------> PartContextResolver
+        |                       \---> DesignTreeStore
+        +-- DesignTreeLoader -------> PartReadPort + DesignTreeStore
+
+DesignTreeStore <--- DesignTreeCache (SQLite)
+PartReadPort   <--- CaxaQueryService ---> caxa_helper
 ```
 
 | 模块 | 最终职责 |
 | --- | --- |
+| `PartReadPort` | Resolver/Locator 所需的最小只读 CAXA 接口，由 `CaxaQueryService` 实现 |
+| `DesignTreeStore` | 路径查询、节点定位和带版本缓存提交接口，由现有 `DesignTreeCache`/SQLite 实现 |
 | `app/part_context.py` | 领域 DTO、section 状态、搜索候选、`PartContextResolver`、按 ID/按 query 解析和 section 编排 |
-| `app/design_tree_locator.py` | ProductFolder canonical 校验、owner/borrow 路径选择、路径证据、缓存节点定位 |
+| `app/design_tree_locator.py` | 调用 Resolver 获取必要事实，完成 ProductFolder canonical 校验、owner/borrow 路径选择、路径证据和缓存节点定位 |
 | `app/design_tree_loader.py` | 目录、Product roots、Part children 的读取、分页、SQL/EAP fallback 和 cache commit |
-| `app/design_tree.py` | SQLite 树模型、节点 ID、懒加载状态、原子合并和写版本控制 |
-| `app/query_service.py` | helper 会话、固定命令、SQL/EAP 调用、优先级调度和传输层取消 |
+| `app/design_tree.py` | `DesignTreeStore` 的 SQLite 实现：树模型、节点 ID、懒加载状态、原子合并和写版本控制 |
+| `app/query_service.py` | `PartReadPort` 的实现：helper 会话、固定命令、SQL/EAP 调用、优先级调度和传输层取消 |
 | `app/qt_ui/query_page.py` | 查询结果 UI、属性/文档/预览协调，只消费公共服务结果 |
 | `app/qt_ui/upload_design_tree.py` | 上传侧树 UI、搜索交互、计划覆盖层和选择同步 |
 | `app/qt_ui/design_tree_presenter.py` | 两页共用的目标链展开、保留其他分支和节点挂载适配 |
 
-公共 Python 模块不得导入任一 Qt 页面或上传计划类型。共享展示工具只处理
-`QTreeWidget` 展开/选中，不拥有查询、缓存写入或业务语义。
+公共 Python 模块不得导入任一 Qt 页面或上传计划类型。页面不得直接调用
+`CaxaQueryService` 的底层 Part 查询或直接读写 `DesignTreeCache`。共享展示工具
+只处理 `QTreeWidget` 展开/选中，不拥有查询、缓存写入或业务语义。
 
 ### 15.4 领域对象与状态
 
@@ -562,7 +568,8 @@ PartRef(account_key, part_id, identity, name)
 PartBasic(part_id, identity, name, material_no, description, creator, ...)
 PathEdge(parent_id, child_id, reference, link_id, link_class_id)
 DesignPath(folder_path, product_id, root_part_id, edges, kind)
-PartContext(ref, basic, products, owner_path, children, documents, ...)
+PartContext(ref, basic, products, owner_chain, children, documents, ...)
+LocateResult(state, design_path, candidates, node_id, context, warnings)
 SectionValue(data, state, source, loaded_at, complete, warnings, timing_ms)
 ResolveContext(request_id, account_key, cache_path, generation, cancel_token)
 ```
@@ -609,11 +616,14 @@ section 按需加载：
 | `children_summary` | 子项数量/归属/借用统计 | 页面摘要 |
 | `documents` | Drawing/CappDocument | 查询页文档面板 |
 | `sizes` | 文档大小补全 | 后台低优先级 |
-| `design_path` | canonical 完整路径 | Locator |
 
 查询页收到唯一搜索结果或设计树节点后，先用节点已知字段立即渲染，再请求
-`basic`；`documents` 和 `context/design_path` 独立完成并分别更新 UI。任何请求
+`basic`；`documents` 和 `context` 独立完成并分别更新 UI。任何请求
 都不得默认等待文档下载、文件大小或完整 children。
+
+`design_path` 不是 `PartContext` 的 section。它由 `DesignTreeLocator` 在
+Resolver 提供的 Product/owner 证据之上生成；`LocateResult` 可携带本次使用的
+`PartContext`，但 Context 本身不依赖缓存树或界面节点。
 
 ### 15.6 helper 与数据访问
 
@@ -642,7 +652,8 @@ section 按需加载：
 
 ### 15.7 设计树路径与缓存定位
 
-`DesignTreeLocator` 接收明确的 path intent：
+`DesignTreeLocator` 接收 `part_id + hints + path intent`，内部按需调用
+`PartContextResolver` 获取 Product 和 owner chain，再映射到 `DesignTreeStore`：
 
 - `OWNER`：每一级必须只有一条 `reference=False` 边，并最终到达 Product root；
 - `BORROW_DISPLAY`：必须提供当前借用父节点、parent ID 或 link ID，且边为
@@ -667,6 +678,10 @@ section 按需加载：
 ### 15.8 缓存提交与并发
 
 `DesignTreeCache` 保持现有节点模型，schema 做一次加列式升级：
+
+这里是实现选择：先验证现有 SQLite 表能否完整表达新契约；若一张节点表加
+`write_seq` 足够，就保留；若无法正确表达路径边、关系 ID 或完整性，则直接升级
+schema 并重建派生缓存，不为旧缓存格式增加兼容层。
 
 - 节点增加单调 `write_seq`，用于 compare-and-set；
 - 所有批量替换/追加接受 `CacheCommitContext`；
@@ -713,6 +728,8 @@ QueryPage：
 - 树节点点击立即显示已知图号/名称/Object ID，再补 basic、documents、context；
 - 查询结果和设计树定位统一调用 `DesignTreeLocator`；
 - 删除页面 `_nav_cache`、ProductFolder helper、owner/root/children 编排；
+- 只能通过 Resolver/Locator/Loader 访问 Part 和设计树，不直接调用
+  `CaxaQueryService` 的 Part 查询或操作 `DesignTreeCache`；
 - 文档、版本、流程、PDF 预览和导出继续由页面与 QueryService 承担。
 
 UploadDesignTreePanel：
@@ -722,6 +739,7 @@ UploadDesignTreePanel：
 - 懒加载 children、分页、SQL/EAP fallback 改用 `DesignTreeLoader`；
 - 保留计划新增/图纸升版/CAPP 覆盖层、菜单、拖放和选择同步；
 - 删除冷定位中的 `navigate → parents → roots → children` 重复编排。
+- 与 QueryPage 使用相同 Resolver/Locator/Loader 接口，只保留上传计划 overlay。
 
 查询页“为此图纸升版”改为明确的文档升级请求 DTO，发送给主窗口/上传页协调器；
 查询页不得直接修改上传控件或读取上传计划内部状态。
@@ -731,7 +749,8 @@ UploadDesignTreePanel：
 
 ### 15.11 直接重构实施顺序
 
-以下顺序用于同一功能分支内的提交安排，不是运行时兼容阶段；合入预览版前所有
+目标是“目标架构一次性设计，按依赖分阶段实现与验证”。以下顺序用于同一功能
+分支内的提交安排，不是运行时兼容阶段，也不代表分多次交付；合入预览版前所有
 Qt 调用点必须完成切换，旧路径必须删除。
 
 1. **基线与夹具**：记录 `e91a136`，保留当前 `391` 项单测基线；补充 canonical

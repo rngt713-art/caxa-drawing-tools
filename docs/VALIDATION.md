@@ -854,6 +854,11 @@
   优先级闸门，覆盖原评审中仍需补强的分页与后台任务路径。
 - 不采纳原评审的渐进兼容落地方式。Qt6 预览分支直接切换到最终接口和两页调用点，
   合入前删除旧 `navigate/parent/root/children` 定位编排，不保留过渡开关。
+- 进一步复核后明确：`DesignTreeCache` 和 `CaxaQueryService` 不是公共架构边界，
+  分别退到 `DesignTreeStore` 与 `PartReadPort` 适配器之后；实现可按需改造或重建
+  派生缓存。`DesignPath` 归 Locator 输出，不属于 Resolver 的 section。
+- 保留“分阶段实现”，其含义是按依赖拆分提交和测试，不是保留旧接口、双路径或
+  分批交付半成品。
 - 宿主环境复核：`python -m unittest discover -s tests -p "test_*.py" -q`
   共 **391 项通过**；`python -m compileall -q app tests` 通过。
 - 本轮仅更新重构方案和验收文档，未修改 Python/C# 运行代码，也未连接真实 CAXA。
