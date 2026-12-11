@@ -852,6 +852,9 @@ last_validated_at/source/account_key/session_generation/collection_generation`�
 QueryPage：
 
 - 顶部搜索只调用 `resolver.search()`；选择后使用候选 `part_id` 调 `resolve()`；
+- 搜索/激活得到的 `PartContext` 保存在页面短生命周期表中；同一 `part_id`
+  点击定位时直接调用 `locate_owner_from_context()`，复用 Product、owner
+  chain、Product-root 边和 canonical folder，不再次解析；
 - 树节点点击立即显示已知图号/名称/Object ID，再补 basic、documents、context；
 - 查询结果和设计树定位统一调用 `DesignTreeLocator`；
 - 删除页面 `_nav_cache`、ProductFolder helper、owner/root/children 编排；

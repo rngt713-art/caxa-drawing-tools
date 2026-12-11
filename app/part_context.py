@@ -517,6 +517,7 @@ class OwnerChainEvidence:
     path_state: PathState
     chain_nodes: tuple[tuple[int, str, str], ...] = ()
     edges: tuple[PathEdge, ...] = ()
+    root_edges: tuple[PathEdge, ...] = ()
     root_part_id: int = 0
     matched_product_ids: tuple[int, ...] = ()
     products: tuple[ProductRef, ...] = ()
@@ -1482,6 +1483,7 @@ class PartContextResolver:
         path_state = PathState.RESOLVED
         incomplete = False
         candidate_chains: list[tuple[PathEdge, ...]] = []
+        discovered_root_edges: list[PathEdge] = []
 
         while chain_nodes[-1][0] not in root_ids:
             cur_id, cur_ident, _cur_name = chain_nodes[-1]
@@ -1582,6 +1584,8 @@ class PartContextResolver:
                         break
                     for redge in root_res.value or ():
                         root_ids.add(redge.child_id)
+                        if redge.child_id == cur_id:
+                            discovered_root_edges.append(redge)
                         root_product_map.setdefault(redge.child_id, []).append(
                             prod.product_id
                         )
@@ -1682,6 +1686,7 @@ class PartContextResolver:
             path_state=path_state,
             chain_nodes=ordered_nodes,
             edges=ordered_edges,
+            root_edges=tuple(discovered_root_edges),
             root_part_id=root_id,
             matched_product_ids=matched_products,
             products=tuple(discovered_products),

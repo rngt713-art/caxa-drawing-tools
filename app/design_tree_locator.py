@@ -139,6 +139,261 @@ class DesignTreeLocator:
             priority=priority,
         )
 
+    def locate_owner_from_context(
+        self,
+        ctx: PartContext,
+        *,
+        part_id: int = 0,
+        expected_identity: str = "",
+        folder_path: str = "",
+        hints: dict[str, Any] | None = None,
+        token: CancellationToken | None = None,
+    ) -> LocateResult:
+        """Persist a path from an already-resolved search PartContext.
+
+        Search already obtained Product, owner chain and target properties.
+        Only the Product-root link is queried here to recover its stable edge ID.
+        """
+        pid = _int_id(part_id or ctx.ref.part_id)
+        expected = _text(expected_identity or ctx.ref.identity)
+        if pid <= 0:
+            return LocateResult(
+                state=PathState.NOT_FOUND,
+                intent=PathIntent.OWNER,
+                context=ctx,
+                errors=("缺少有效的 part_id",),
+            )
+        basic = ctx.basic.value
+        if (
+            expected
+            and basic is not None
+            and basic.identity
+            and basic.identity.casefold() != expected.casefold()
+        ):
+            return LocateResult(
+                state=PathState.INCOMPLETE,
+                intent=PathIntent.OWNER,
+                context=ctx,
+                errors=(
+                    "Part(%d) 实测图号 %s 与定位图号 %s 不一致"
+                    % (pid, basic.identity, expected),
+                ),
+            )
+        if (
+            ctx.basic.state == ReadState.ERROR
+            or ctx.owner_chain.state == ReadState.ERROR
+            or not ctx.owner_chain.is_usable()
+        ):
+            return LocateResult(
+                state=PathState.INCOMPLETE,
+                intent=PathIntent.OWNER,
+                context=ctx,
+                warnings=ctx.owner_chain.warnings,
+                errors=ctx.owner_chain.errors or ctx.basic.errors,
+            )
+        evidence: OwnerChainEvidence | None = ctx.owner_chain.value
+        if evidence is None or evidence.path_state != PathState.RESOLVED:
+            return LocateResult(
+                state=(
+                    evidence.path_state
+                    if evidence is not None
+                    else PathState.INCOMPLETE
+                ),
+                intent=PathIntent.OWNER,
+                context=ctx,
+                warnings=evidence.warnings if evidence is not None else (),
+                errors=evidence.errors if evidence is not None else (),
+                evidence=(
+                    {"candidate_chains": evidence.candidate_chains}
+                    if evidence is not None
+                    else {}
+                ),
+            )
+
+        products = tuple(ctx.products.value or evidence.products or ())
+        matched_ids = set(evidence.matched_product_ids)
+        candidates = [
+            product
+            for product in products
+            if not matched_ids or product.product_id in matched_ids
+        ]
+        hint_map = dict(hints or {})
+        product_hint = _int_id(hint_map.get("product_id"))
+        if product_hint > 0:
+            narrowed = [
+                product
+                for product in candidates
+                if product.product_id == product_hint
+            ]
+            if narrowed:
+                candidates = narrowed
+        if len(candidates) != 1:
+            return LocateResult(
+                state=(
+                    PathState.AMBIGUOUS
+                    if candidates
+                    else PathState.INCOMPLETE
+                ),
+                intent=PathIntent.OWNER,
+                context=ctx,
+                warnings=(
+                    "搜索上下文包含多个所属 Product，需显式消歧",
+                )
+                if len(candidates) > 1
+                else (),
+                errors=(
+                    "无法从搜索上下文唯一确定所属 Product",
+                )
+                if not candidates
+                else (),
+            )
+        product = candidates[0]
+
+        paths = list(
+            dict.fromkeys(
+                normalized
+                for normalized in (
+                    normalize_folder_path(value)
+                    for value in product.folder_paths
+                )
+                if normalized
+            )
+        )
+        hint_path = normalize_folder_path(folder_path)
+        if hint_path:
+            exact = [
+                value
+                for value in paths
+                if folder_path_key(value) == folder_path_key(hint_path)
+            ]
+            if exact:
+                paths = exact
+        if len(paths) != 1:
+            return LocateResult(
+                state=(
+                    PathState.AMBIGUOUS
+                    if paths
+                    else PathState.INCOMPLETE
+                ),
+                intent=PathIntent.OWNER,
+                context=ctx,
+                warnings=(
+                    "Product 对应多个 ProductFolder，需显式消歧",
+                )
+                if len(paths) > 1
+                else (),
+                errors=(
+                    "搜索上下文缺少 ProductFolder canonical path",
+                )
+                if not paths
+                else (),
+            )
+        resolved_folder = paths[0]
+
+        root_edge = next(
+            (
+                edge
+                for edge in evidence.root_edges
+                if edge.parent_id == product.product_id
+                and edge.child_id == evidence.root_part_id
+            ),
+            None,
+        )
+        if root_edge is None:
+            root_res = self._resolver.port.product_root_parts_read(
+                product.product_id,
+                token=token,
+                priority=RequestPriority.INTERACTIVE,
+            )
+            if root_res.state == ReadState.CANCELLED:
+                return LocateResult(
+                    state=PathState.CANCELLED,
+                    intent=PathIntent.OWNER,
+                    context=ctx,
+                    errors=("请求已取消",),
+                )
+            if not root_res.is_usable() or not root_res.complete:
+                return LocateResult(
+                    state=PathState.INCOMPLETE,
+                    intent=PathIntent.OWNER,
+                    context=ctx,
+                    warnings=root_res.warnings,
+                    errors=root_res.errors or ("Product 根零件关系读取不完整",),
+                )
+            root_edge = next(
+                (
+                    edge
+                    for edge in (root_res.value or ())
+                    if edge.child_id == evidence.root_part_id
+                ),
+                None,
+            )
+        if root_edge is None:
+            return LocateResult(
+                state=PathState.INCOMPLETE,
+                intent=PathIntent.OWNER,
+                context=ctx,
+                errors=("Product 根零件关系未包含目标根零件",),
+            )
+
+        f_nid = folder_node_id(resolved_folder)
+        p_nid = product_node_id(product.product_id, resolved_folder)
+        root_nid = product_root_node_id(
+            p_nid,
+            evidence.root_part_id,
+            link_id=root_edge.link_id,
+            link_class_id=root_edge.link_class_id,
+        )
+        target_nid = root_nid
+        for edge in evidence.edges:
+            target_nid = part_node_id(
+                target_nid,
+                edge.child_id,
+                link_id=edge.link_id,
+                link_class_id=edge.link_class_id,
+            )
+        full_edges = (root_edge, *evidence.edges)
+        committed_nid = self._store.upsert_path_skeleton(
+            folder_path=resolved_folder,
+            product=product.to_legacy_dict(),
+            chain_nodes=[
+                {
+                    "object_id": node_id,
+                    "identity": identity,
+                    "name": name,
+                }
+                for node_id, identity, name in evidence.chain_nodes
+            ],
+            edges=full_edges,
+            account_key=self._resolver.port.account_key,
+            cache_path=self._store.path,
+            session_generation=ctx.session_generation,
+            source=ctx.owner_chain.source,
+        )
+        design_path = DesignPath(
+            folder_path=resolved_folder,
+            product_id=product.product_id,
+            root_part_id=evidence.root_part_id,
+            edges=full_edges,
+            kind=PathIntent.OWNER,
+            product_identity=product.identity,
+            product_name=product.name,
+            root_identity=evidence.chain_nodes[0][1],
+            root_name=evidence.chain_nodes[0][2],
+            target_part_id=pid,
+            folder_node_id=f_nid,
+            product_node_id=p_nid,
+            target_node_id=committed_nid or target_nid,
+        )
+        return LocateResult(
+            state=PathState.RESOLVED,
+            intent=PathIntent.OWNER,
+            design_path=design_path,
+            node_id=design_path.target_node_id,
+            context=ctx,
+            evidence={"source": "resolved_part_context"},
+        )
+
     def _ensure_folders_loaded(
         self,
         *,

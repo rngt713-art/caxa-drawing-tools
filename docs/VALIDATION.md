@@ -1124,6 +1124,34 @@
     SHA-256 `24a34c09f3cfd126fb4529c498c6fc544a5a4fac1397e5b0001f1ea94612ab23`
   - 12 秒启动冒烟通过。
 
+### 2.50 2026-12-11 定位复用搜索 PartContext
+
+- 用户指出：搜索阶段已经取得 Product、完整层级和目标属性，定位不应再次解析。
+  代码核查确认此前 `QtQueryPage` 只保留 legacy navigation 字典，没有保存完整
+  `PartContext`；点击定位时仅把 `part_id/identity` 再交给 Locator，导致
+  Product、owner chain 和 root edge 被重复读取。
+- `OwnerChainEvidence` 现在保存已经读取过的 Product-root 边；QueryPage 按
+  `part_id` 保留最近 32 个完整 `PartContext`。同一目标点击定位时调用
+  `locate_owner_from_context()`，直接使用 canonical folder、Product、完整
+  owner chain 和 root edge 写入 `DesignPath`，不再重新解析。
+- 新入口仍保留完整校验：必须匹配 `part_id`、图号、唯一 Product 和唯一
+  ProductFolder；上下文不完整、歧义或账号切换时回退原有 Locator，不静默猜测。
+- 真实空缓存探针（目录骨架已预热）：
+  - 搜索 `38.6ms`；
+  - `basic + documents` `176.7ms`；
+  - owner chain/context `56.2ms`；
+  - `locate_owner_from_context` `11.1ms`，数据库命令数为 `0`；
+  - 路径缺失层级直接子项 SQL 合计约 `558ms`；
+  - 用户查询动作合计约 `0.84s`。
+- 验证：全量单测 `434` 项、4 套外部验收 `79` 项、`compileall` 和
+  `git diff --check` 全部通过。
+- preview.38：
+  - EXE SHA-256
+    `64f82dff0c5beb529bc310827cea39c0029208f5a422605d9701850a2dee9592`
+  - ZIP `outputs/CAXA-Qt6-preview.38-复用搜索结果定位版.zip`
+    SHA-256 `baa28191e12922693d0bd1b7b554cec4083d149fefdc3ebc86cf16be60265b07`
+  - 12 秒启动冒烟通过。
+
 ## 3. 真机验证状态矩阵
 
 下表区分**历史版本已在工作机/抓包验证过的功能**与**在 `79e5c28` 修改后仍待工作机小批验证的内容**：
@@ -1139,7 +1167,7 @@
 | 自动覆盖更新器（`update_checker.py`） | 已在 `v1.2.0+` Release 链验证思路 | **待回归确认** | 本轮加固了 HTTPS 校验与替换失败回滚；待下一正式 Release 实测 |
 | **Qt6 设计树、名称搜索与取消** | 2026-12-01 已在公司 CAXA 客户端完成只读验证 | **功能完成，待业务现场小批验收** | 名称搜索、`01.10` 子项加载和取消已现场验证；仍需按 [`BUILD_AND_TEST.md`](BUILD_AND_TEST.md) §4.3 完成目录、回退、缓存和反向定位验收 |
 | **重复 Drawing 文件代号回退与名称归一化** | 2026-12-09 已用现场只读数据确认 `drawno` 有值、汇总 `DrawNo` 为空 | **离线夹具完成，待真机升版复测** | 必须用新包验证已有 Drawing 先命中文件代号，再进入“追加新的版次”；取消任务保持待核实且禁止重传 |
-| **PartContext + DesignPath + DesignTreeStore 统一查询架构与重构后 helper** | 本机真实 CAXA 已完成 `01.21.01.V1-01-14` 热路径及空缓存 `V1311011-02` 全路径复测 | **空缓存定位与逐级加载通过，待业务现场验收** | `434` 项单测 + `79` 项外部验收 + `compileall` 全通；预热完成后 `V1311011-02` 查询动作约 `0.77s`，全路径各级均 `complete`，不再依赖刷新；须按 [`BUILD_AND_TEST.md`](BUILD_AND_TEST.md) §4.4 `U0–U27` 完成现场连续切换、取消、上传锚点和跨账号验收 |
+| **PartContext + DesignPath + DesignTreeStore 统一查询架构与重构后 helper** | 本机真实 CAXA 已完成热路径、空缓存 `V1311011-02` 和搜索上下文复用定位复测 | **空缓存定位、逐级加载与上下文复用通过，待业务现场验收** | `434` 项单测 + `79` 项外部验收 + `compileall` 全通；预热完成后查询动作约 `0.84s`，其中上下文定位 `11ms` 且零数据库命令，全路径各级均 `complete`；须按 [`BUILD_AND_TEST.md`](BUILD_AND_TEST.md) §4.4 `U0–U28` 完成现场连续切换、取消、上传锚点和跨账号验收 |
 
 ---
 

@@ -169,7 +169,7 @@ class FakePort:
 
 
 class PartContextRefactorTests(unittest.TestCase):
-    def test_cold_owner_locator_uses_verified_product_path_without_full_index(self):
+    def test_resolved_context_locator_reuses_known_path_without_folder_queries(self):
         with _support.temp_dir("dt_direct_folder_") as root:
             port = FakePort()
             store = design_tree.DesignTreeCache(
@@ -256,11 +256,15 @@ class PartContextRefactorTests(unittest.TestCase):
                 metadata={"folder_path": "W6系列/V1"},
             )
 
-            result = locator.locate(
-                intent=PathIntent.OWNER,
+            ctx = resolver.resolve(
+                500,
+                expected_identity="V1311011-02",
+                sections=("basic", "products", "owner_chain"),
+            )
+            result = locator.locate_owner_from_context(
+                ctx,
                 part_id=500,
                 expected_identity="V1311011-02",
-                prefer_cache=True,
             )
 
             self.assertEqual(result.state, PathState.RESOLVED)
@@ -274,6 +278,14 @@ class PartContextRefactorTests(unittest.TestCase):
                 {name for name, _args in port.calls},
             )
             self.assertNotIn("folders", {name for name, _args in port.calls})
+            self.assertEqual(
+                [
+                    args
+                    for name, args in port.calls
+                    if name == "root_parts"
+                ],
+                [(9,)],
+            )
 
     def test_path_skeleton_uses_chain_names_when_parent_edges_lack_child_names(self):
         with _support.temp_dir("dt_path_names_") as root:

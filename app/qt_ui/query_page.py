@@ -132,6 +132,7 @@ class QtQueryPage(QWidget):
         self._navigation: dict[str, Any] | None = None
         self._root_navigation: dict[str, Any] | None = None
         self._nav_nodes: dict[str, QTreeWidgetItem] = {}
+        self._part_contexts: dict[int, PartContext] = {}
 
         self._documents: list[dict[str, Any]] = []
         self._document_items: dict[
@@ -963,6 +964,23 @@ class QtQueryPage(QWidget):
         """Build the UI navigation view-model from PartContext."""
         return ctx.to_legacy_navigation()
 
+    def _remember_part_context(self, ctx: PartContext | None) -> None:
+        if ctx is None:
+            return
+        part_id = int(ctx.ref.part_id or 0)
+        if part_id <= 0:
+            return
+        previous = self._part_contexts.get(part_id)
+        if (
+            previous is not None
+            and previous.owner_chain.is_usable()
+            and not ctx.owner_chain.is_usable()
+        ):
+            return
+        self._part_contexts[part_id] = ctx
+        while len(self._part_contexts) > 32:
+            self._part_contexts.pop(next(iter(self._part_contexts)))
+
     def _update_design_busy_ui(self) -> None:
         busy_any = (
             self._design_syncing
@@ -991,6 +1009,7 @@ class QtQueryPage(QWidget):
         self._design_syncing = False
         self._update_design_busy_ui()
         self._design_cache_path = path_text
+        self._part_contexts.clear()
         self._design_cache = design_tree.DesignTreeCache(
             path,
             account_key=self._design_account_key(settings),
@@ -2538,9 +2557,26 @@ class QtQueryPage(QWidget):
         self.design_status_label.setText(
             "正在定位设计树位置：%s…" % (identity or row.get("text") or "")
         )
+        resolved_context = (
+            self._part_contexts.get(target_id)
+            if kind == "part" and target_id > 0
+            else None
+        )
 
         def _worker() -> LocateResult:
             service.connect(settings)
+            if (
+                resolved_context is not None
+                and resolved_context.owner_chain.is_usable()
+            ):
+                return locator.locate_owner_from_context(
+                    resolved_context,
+                    part_id=target_id,
+                    expected_identity=identity,
+                    folder_path=folder_path,
+                    hints=hints,
+                    token=token,
+                )
             return locator.locate(
                 intent=intent,
                 part_id=target_id,
@@ -3354,6 +3390,7 @@ class QtQueryPage(QWidget):
             if not isinstance(stage1, PartContext):
                 return
             stage1_delivered[0] = True
+            self._remember_part_context(stage1)
             self._on_search_done(
                 request_id,
                 cand.identity,
@@ -3370,6 +3407,7 @@ class QtQueryPage(QWidget):
         def on_result(full_ctx) -> None:
             if not _is_current():
                 return
+            self._remember_part_context(full_ctx)
             navigation = self._context_to_navigation(full_ctx)
             self._root_navigation = navigation
             self._navigation = navigation
@@ -3445,6 +3483,7 @@ class QtQueryPage(QWidget):
         if self._closed or request_id != self._query_request:
             return
         if isinstance(ctx_or_nav, PartContext):
+            self._remember_part_context(ctx_or_nav)
             navigation = self._context_to_navigation(ctx_or_nav)
         else:
             navigation = ctx_or_nav
@@ -3778,6 +3817,7 @@ class QtQueryPage(QWidget):
             ):
                 return
             ctx: PartContext = payload[1]
+            self._remember_part_context(ctx)
             nav_stage = self._context_to_navigation(ctx)
             docs = list(ctx.documents.value or ())
             self._navigation = nav_stage
@@ -3820,6 +3860,7 @@ class QtQueryPage(QWidget):
             return
         self._set_lower_busy(False)
         if isinstance(ctx_or_nav, PartContext):
+            self._remember_part_context(ctx_or_nav)
             navigation = self._context_to_navigation(ctx_or_nav)
             docs = list(ctx_or_nav.documents.value or ())
         else:

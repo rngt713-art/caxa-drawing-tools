@@ -156,6 +156,22 @@
   SHA-256 `24a34c09f3cfd126fb4529c498c6fc544a5a4fac1397e5b0001f1ea94612ab23`；
   12 秒启动冒烟通过。
 
+### 2026-12-11 搜索结果 PartContext 直接用于定位与 preview.38
+
+- QueryPage 现在按 `part_id` 保留搜索阶段已经取得的完整 `PartContext`；同一
+  目标定位不再重新搜索，也不再读取 Product、owner chain 或 Product-root 边。
+  `OwnerChainEvidence` 已携带 root edge，定位写入设计树只需内存操作。
+- 新入口保留 `part_id`、图号、唯一 Product 和唯一 canonical folder 校验；
+  上下文不完整或歧义时回退原有 Locator。
+- 空缓存探针（目录已预热）：搜索 `38.6ms`、basic+documents `176.7ms`、
+  context `56.2ms`、上下文定位 `11.1ms` 且零数据库命令、缺失层级子项 SQL
+  `558ms`，查询动作合计约 `0.84s`。
+- preview.38 EXE SHA-256
+  `64f82dff0c5beb529bc310827cea39c0029208f5a422605d9701850a2dee9592`；
+  ZIP `outputs/CAXA-Qt6-preview.38-复用搜索结果定位版.zip`
+  SHA-256 `baa28191e12922693d0bd1b7b554cec4083d149fefdc3ebc86cf16be60265b07`；
+  12 秒启动冒烟通过。
+
 ### 远端新增修复 `22a2c30`
 
 - 远端确认同一图纸重复写入多版次的根因是旧版
