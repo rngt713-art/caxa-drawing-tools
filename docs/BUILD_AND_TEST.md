@@ -222,6 +222,9 @@ Qt6 预览版在 T7 基础上追加以下检查：
 | **U20** | helper 内部 ProductFolder 索引局部失败或会话重建 | 索引返回 build time/errors/session generation；无法证明目标未受影响时返回 INCOMPLETE |
 | **U21** | 重构后运行 Tk 查询页（`app/query_view.py`）与 `FixtureBridge` 离线夹具 | Tk 公共调用保留同名与相同语义并跑通 Tk 验收；`FixtureBridge` 同步支持新命令/envelope/三态 `reference` 且离线回归全绿 |
 | **U22** | 只读查询触发 `"行为传播执行被终止"` | helper 关闭并重建进程后仅单次只读重试，`session_generation` 递增并失效旧会话索引；写命令不重试 |
+| **U23** | `part_parents_sql` 返回父信息但 edge child identity/name 为空 | 路径骨架使用 owner-chain chain_nodes 回填，所有中间/目标节点显示真实图号名称，不出现 `(未命名)` |
+| **U24** | 设计树已有 Product 节点，搜索结果需要定位 | 按 product_id 复用 SQLite Product+父目录，不调用全量 product_folder_paths；stale 展示可完成，上传锚点/显式刷新仍强制实时校验 |
+| **U25** | 现场 `01.62.15.1690` 搜索定位性能 | 登录后搜索约 60ms、context 约 100ms、Locator 约 20ms；完整链显示 `01.62 标准件 → 01.62.15 全螺纹螺柱 → 01.62.15.1690 全螺纹螺柱` |
 
 ---
 

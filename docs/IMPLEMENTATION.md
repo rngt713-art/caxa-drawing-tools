@@ -759,9 +759,18 @@ complete/errors 和 session generation；Python 缓存重建不能自动假定 h
 8. canonical folder 的 display path 与 casefold lookup key 分开保存；不能因为
    查询 key 折叠大小写就覆盖真实显示值，也不能未经 CAXA 语义验证就假定仅
    大小写不同的目录不存在。
-9. 定位只构造目标链需要的节点和边，可把祖先 `children_state` 保留为
+9. Part-Part 父链查询通常只返回父节点信息；路径骨架中的子节点身份和名称必须
+   优先从 owner-chain `chain_nodes` 回填，不得用空 edge child 字段生成
+   `(未命名)` 节点。
+10. `prefer_cache=True` 的展示定位先按 `product_id` 查询 SQLite Product 节点及
+   其父目录。命中时直接使用该 canonical 根链，不调用
+   `product_folder_paths_read()` 全量索引，也不重复 EAP membership；仅缓存缺失、
+   `prefer_cache=False`、上传锚点或显式刷新时执行实时校验。
+11. 已有 rooted 目录快照即使 stale，普通展示定位也可以先使用并附 warning；
+    不应为了一个已知路径同步重建全部 ProductFolder 索引。上传锚点不受此放宽。
+12. 定位只构造目标链需要的节点和边，可把祖先 `children_state` 保留为
    `unknown/partial`；在节点实际展开时再由 `DesignTreeLoader` 懒加载完整兄弟项。
-10. 计划节点永远不写入基础缓存，只在页面渲染阶段挂到确认锚点下。
+13. 计划节点永远不写入基础缓存，只在页面渲染阶段挂到确认锚点下。
 
 ### 15.8 缓存提交与并发
 
