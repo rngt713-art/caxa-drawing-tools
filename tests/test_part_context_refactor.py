@@ -169,6 +169,190 @@ class FakePort:
 
 
 class PartContextRefactorTests(unittest.TestCase):
+    def test_owner_chain_discovers_product_into_products_section(self):
+        port = FakePort()
+        port.basics[100] = ReadResult(
+            value=PartBasic(part_id=100, identity="03.P100", name="Root"),
+            state=ReadState.LOADED,
+            complete=True,
+        )
+        port.parents[100] = ReadResult(
+            value=(),
+            state=ReadState.EMPTY,
+            source="sql",
+            complete=True,
+        )
+        product = ProductRef(20, "P20", "Product 20", ("Cat",))
+        port.part_products[100] = ReadResult(
+            value=(product,),
+            state=ReadState.LOADED,
+            source="eap",
+            complete=True,
+        )
+        port.root_parts[20] = ReadResult(
+            value=(
+                PathEdge(
+                    "product",
+                    20,
+                    "part",
+                    100,
+                    ReferenceState.OWNER,
+                    1012,
+                    901,
+                ),
+            ),
+            state=ReadState.LOADED,
+            source="sql",
+            complete=True,
+        )
+
+        ctx = PartContextResolver(port).resolve(
+            100,
+            sections=("basic", "products", "owner_chain"),
+        )
+
+        self.assertEqual(ctx.owner_chain.value.path_state, PathState.RESOLVED)
+        self.assertEqual(ctx.products.state, ReadState.LOADED)
+        self.assertEqual([p.product_id for p in ctx.products.value], [20])
+
+    def test_stale_children_abort_does_not_mark_newer_snapshot_stale(self):
+        with _support.temp_dir("dt_stale_abort_") as root:
+            store = design_tree.DesignTreeCache(
+                os.path.join(root, "tree.sqlite3"),
+                account_key="192.0.2.1|8900|user1",
+            )
+            store.replace_skeleton(
+                [{"object_id": 1, "name": "Cat", "path": "Cat"}], []
+            )
+            store.replace_folder_products(
+                design_tree.folder_node_id("Cat"),
+                [{"object_id": 20, "identity": "P20", "name": "Prod20"}],
+            )
+            prod_nid = design_tree.product_node_id(20, "Cat")
+            store.replace_product_roots(
+                [prod_nid],
+                [
+                    {
+                        "object_id": 100,
+                        "identity": "03.20",
+                        "name": "Root",
+                        "link_id": 900,
+                        "link_class_id": 1012,
+                    }
+                ],
+            )
+            parent_nid = design_tree.product_root_node_id(
+                prod_nid, 100, link_id=900, link_class_id=1012
+            )
+            port = FakePort()
+            loader = DesignTreeLoader(port, store)
+            loaded = loader.load_part_children(parent_nid, 100, page_limit=10)
+            self.assertEqual(loaded.state, ReadState.EMPTY)
+            self.assertEqual(store.node(parent_nid)["freshness"], "fresh")
+
+            generation_a, _ = store.begin_children_generation(parent_nid)
+            generation_b, _ = store.begin_children_generation(parent_nid)
+            store.abort_children_generation(parent_nid, generation_a)
+            self.assertEqual(store.node(parent_nid)["freshness"], "fresh")
+            store.abort_children_generation(parent_nid, generation_b)
+            self.assertEqual(store.node(parent_nid)["freshness"], "stale")
+
+    def test_force_refresh_does_not_join_normal_single_flight(self):
+        port = FakePort()
+        port.basic_gate = threading.Event()
+        port.basics[100] = ReadResult(
+            value=PartBasic(part_id=100, identity="P100", name="Part"),
+            state=ReadState.LOADED,
+            complete=True,
+            observed_at=time.time(),
+        )
+        resolver = PartContextResolver(port)
+        normal_done = threading.Event()
+        force_done = threading.Event()
+
+        def normal() -> None:
+            try:
+                resolver.resolve(100, sections=("basic",))
+            finally:
+                normal_done.set()
+
+        def force() -> None:
+            try:
+                resolver.resolve(
+                    100,
+                    sections=("basic",),
+                    resolve_ctx=ResolveContext(force_refresh=True),
+                )
+            finally:
+                force_done.set()
+
+        normal_thread = threading.Thread(target=normal)
+        normal_thread.start()
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            with port.lock:
+                if any(call[0] == "basic" for call in port.calls):
+                    break
+            time.sleep(0.01)
+        force_thread = threading.Thread(target=force)
+        force_thread.start()
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            with port.lock:
+                basic_calls = [call for call in port.calls if call[0] == "basic"]
+            if len(basic_calls) >= 2:
+                break
+            time.sleep(0.01)
+        port.basic_gate.set()
+        normal_thread.join(2.0)
+        force_thread.join(2.0)
+        self.assertTrue(normal_done.is_set())
+        self.assertTrue(force_done.is_set())
+        with port.lock:
+            self.assertEqual(
+                sum(1 for call in port.calls if call[0] == "basic"),
+                2,
+            )
+
+    def test_resolver_children_page_limit_is_incomplete(self):
+        class InfiniteChildrenPort(FakePort):
+            def part_children_read(
+                self,
+                part_id,
+                *,
+                cursor=None,
+                token=None,
+                priority=RequestPriority.INTERACTIVE,
+            ):
+                cur = cursor or PageCursor()
+                next_serial = cur.start + 1
+                return ReadResult(
+                    value=(
+                        PathEdge(
+                            "part",
+                            part_id,
+                            "part",
+                            part_id + 1,
+                            ReferenceState.OWNER,
+                            1037,
+                            next_serial,
+                        ),
+                    ),
+                    state=ReadState.LOADED,
+                    source="sql",
+                    complete=True,
+                    has_more=True,
+                    next_serial=next_serial,
+                    next_link_id=next_serial,
+                    session_generation=self._session_generation,
+                )
+
+        port = InfiniteChildrenPort()
+        ctx = PartContextResolver(port).resolve(100, sections=("children",))
+        self.assertEqual(ctx.children.state, ReadState.PARTIAL)
+        self.assertFalse(ctx.children.complete)
+        self.assertIn("最大页数", " ".join(ctx.children.warnings))
+
     def test_u14_strict_reference_three_state_and_canonical_account_key(self):
         self.assertEqual(parse_reference_state(False), ReferenceState.OWNER)
         self.assertEqual(parse_reference_state(0), ReferenceState.OWNER)

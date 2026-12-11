@@ -1769,6 +1769,7 @@ class DesignTreeCache:
         with self._connection() as connection:
             connection.execute("BEGIN IMMEDIATE")
             try:
+                aborted_active_generation = False
                 st = connection.execute(
                     "SELECT generation FROM staging_state WHERE parent_node_id=?",
                     (parent_node_id,),
@@ -1783,7 +1784,8 @@ class DesignTreeCache:
                         "DELETE FROM staging_state WHERE parent_node_id=?",
                         (parent_node_id,),
                     )
-                if mark_stale:
+                    aborted_active_generation = True
+                if mark_stale and aborted_active_generation:
                     connection.execute(
                         "UPDATE nodes SET freshness='stale' WHERE node_id=?",
                         (parent_node_id,),

@@ -632,6 +632,92 @@ def resolve_upload_tree_target(
     }
 
 
+def build_upload_anchor_requests(
+    precheck_info: dict[str, Any] | None,
+) -> list[dict[str, Any]]:
+    """Build live-verification requests for existing precheck anchors."""
+    info = precheck_info if isinstance(precheck_info, dict) else {}
+    requests: list[dict[str, Any]] = []
+    seen: set[tuple[Any, ...]] = set()
+
+    def add(
+        *,
+        label: str,
+        part_id: int = 0,
+        product_id: int = 0,
+        folder_path: str = "",
+        identity: str = "",
+    ) -> None:
+        pid = int(part_id or 0)
+        prod_id = int(product_id or 0)
+        folder = str(folder_path or "").strip()
+        expected = drawing_bundle.normalize_code(identity)
+        if pid <= 0 and prod_id <= 0 and not folder:
+            return
+        if pid > 0:
+            for existing in requests:
+                if int(existing.get("part_id") or 0) != pid:
+                    continue
+                if prod_id > 0 and not int(existing.get("product_id") or 0):
+                    existing["product_id"] = prod_id
+                if folder and not str(existing.get("folder_path") or ""):
+                    existing["folder_path"] = folder
+                if expected and not str(existing.get("expected_identity") or ""):
+                    existing["expected_identity"] = expected
+                return
+        key = (pid, prod_id, folder.casefold(), expected.casefold())
+        if key in seen:
+            return
+        seen.add(key)
+        requests.append(
+            {
+                "label": label or expected or folder or str(pid or prod_id),
+                "part_id": pid,
+                "product_id": prod_id,
+                "folder_path": folder,
+                "expected_identity": expected,
+            }
+        )
+
+    for row in info.get("machine_products") or ():
+        if not isinstance(row, dict):
+            continue
+        code = drawing_bundle.normalize_code(
+            row.get("code") or row.get("identity")
+        )
+        folder = str(row.get("folder") or row.get("folder_path") or "").strip()
+        part_id = int(row.get("part_id") or 0)
+        product_id = int(row.get("product_id") or 0)
+        if bool(row.get("part_exists")) and part_id > 0:
+            add(
+                label=code,
+                part_id=part_id,
+                product_id=product_id,
+                folder_path=folder,
+                identity=code,
+            )
+        elif bool(row.get("product_exists")) and product_id > 0:
+            add(
+                label=code,
+                product_id=product_id,
+                folder_path=folder,
+                identity=code,
+            )
+        elif bool(row.get("folder_exists")) and folder:
+            add(label=folder, folder_path=folder)
+
+    for row in info.get("existing_original_items") or ():
+        if not isinstance(row, dict):
+            continue
+        code = drawing_bundle.normalize_code(row.get("code"))
+        add(
+            label=code,
+            part_id=int(row.get("part_id") or 0),
+            identity=code,
+        )
+    return requests
+
+
 class UploadDesignTreePanel(QFrame):
     """Collapsible right-hand read-only CAXA design tree docked inside QtUploadPage."""
 
@@ -1740,6 +1826,72 @@ class UploadDesignTreePanel(QFrame):
             token=token,
             priority=RequestPriority.INTERACTIVE,
         )
+
+    def prepare_upload_anchor_verification(
+        self,
+        settings: dict[str, Any],
+        precheck_info: dict[str, Any] | None,
+    ) -> tuple[
+        CaxaQueryService,
+        DesignTreeLocator,
+        list[dict[str, Any]],
+    ]:
+        """Prepare thread-safe live anchor verification inputs on the UI thread."""
+        _resolver, _loader, locator = self._ensure_pipeline(settings)
+        return (
+            self._service_instance(),
+            locator,
+            build_upload_anchor_requests(precheck_info),
+        )
+
+    @staticmethod
+    def verify_upload_anchor_requests(
+        service: CaxaQueryService,
+        locator: DesignTreeLocator,
+        requests: list[dict[str, Any]],
+        *,
+        token: CancellationToken | None = None,
+    ) -> dict[str, Any]:
+        """Verify prepared upload anchors; safe to call from a worker thread."""
+        checked = 0
+        errors: list[str] = []
+        for request in requests:
+            if token is not None and token.is_cancelled:
+                return {
+                    "ok": False,
+                    "checked": checked,
+                    "total": len(requests),
+                    "errors": ["上传锚点复核已取消"],
+                }
+            result = locator.locate(
+                intent=PathIntent.UPLOAD_ANCHOR,
+                part_id=int(request.get("part_id") or 0),
+                expected_identity=str(request.get("expected_identity") or ""),
+                product_id=int(request.get("product_id") or 0),
+                folder_path=str(request.get("folder_path") or ""),
+                hints={},
+                prefer_cache=False,
+                token=token,
+                priority=RequestPriority.INTERACTIVE,
+            )
+            checked += 1
+            if result.state == PathState.RESOLVED:
+                continue
+            detail = "；".join([*result.errors, *result.warnings])
+            errors.append(
+                "%s：%s%s"
+                % (
+                    request.get("label") or "上传锚点",
+                    result.state.value,
+                    ("（%s）" % detail) if detail else "",
+                )
+            )
+        return {
+            "ok": not errors,
+            "checked": checked,
+            "total": len(requests),
+            "errors": errors,
+        }
 
     # ------------------------------------------------------------------
     # Path Expansion (Preserving Other Expanded Branches) & Sync Locate

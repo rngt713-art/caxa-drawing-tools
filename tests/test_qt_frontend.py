@@ -614,8 +614,6 @@ class QtFrontendTests(unittest.TestCase):
                     timeout=5.0,
                 )
                 self.assertTrue(ok_child)
-                self.assertIsNotNone(page._lookup_resolved_context(100, "01.QT.ROOT"))
-                self.assertIsNotNone(page._lookup_resolved_context(101, "01.QT.CHILD"))
 
                 # Export package via service in fixture mode
                 summary = page._service_instance().export_drawings_package(
@@ -835,13 +833,21 @@ class QtFrontendTests(unittest.TestCase):
                     timeout=8.0,
                 )
                 self.assertTrue(synced)
+                service = page._service_instance()
+                connected = _wait_until(
+                    self.app,
+                    lambda: service._bridge is not None,
+                    timeout=8.0,
+                )
+                self.assertTrue(connected)
+                bridge_before_cancel = service._bridge
 
                 self.assertTrue(page.search("01.QT.ROOT"))
                 page._cancel_search()
                 self.assertFalse(page._query_busy)
-                self.assertIsNone(page._service_instance()._bridge)
+                self.assertIs(service._bridge, bridge_before_cancel)
 
-                # Post-cancel part activation should auto-reconnect cleanly
+                # Post-cancel part activation reuses the same helper session.
                 page._activate_part_identity(100, "01.QT.ROOT")
                 loaded = _wait_until(
                     self.app,
@@ -1370,7 +1376,9 @@ class QtFrontendTests(unittest.TestCase):
 
             class SlowChildBridge(FixtureBridge):
                 def call(self, cmd: dict, timeout: float = 0, idempotent=True) -> dict:
-                    if cmd.get("cmd") == "query_part_navigation" and str(cmd.get("identity")) == "01.QT.CHILD":
+                    if cmd.get("cmd") == "part_basic_by_id" and int(
+                        cmd.get("part_id") or 0
+                    ) == 101:
                         gate.wait(3.0)
                     return super().call(cmd, timeout=timeout, idempotent=idempotent)
 
@@ -1406,9 +1414,19 @@ class QtFrontendTests(unittest.TestCase):
                 page._activate_part_identity(101, "01.QT.CHILD")
                 self.assertTrue(page._lower_busy)
 
-                # Before 01.QT.CHILD finishes, activate cached 01.QT.ROOT
+                # Before 01.QT.CHILD finishes, activate 01.QT.ROOT. Resolver TTL
+                # cache should answer quickly without using a page-level fact cache.
                 page._activate_part_identity(100, "01.QT.ROOT")
-                self.assertFalse(page._lower_busy)
+                root_reloaded = _wait_until(
+                    self.app,
+                    lambda: (
+                        not page._lower_busy
+                        and page._navigation is not None
+                        and page._navigation["part"]["identity"] == "01.QT.ROOT"
+                    ),
+                    timeout=5.0,
+                )
+                self.assertTrue(root_reloaded)
                 self.assertEqual(page._navigation["part"]["identity"], "01.QT.ROOT")
 
                 # Release slow 01.QT.CHILD worker -> stale response must NOT overwrite 01.QT.ROOT
@@ -1436,6 +1454,65 @@ class QtFrontendTests(unittest.TestCase):
                 self.assertFalse(page._lower_busy)
                 self.assertEqual(page.status_label.text(), "missing settings")
             finally:
+                page.shutdown()
+                page.deleteLater()
+
+    def test_search_displays_basic_and_documents_before_context_finishes(self):
+        import threading
+
+        with _support.temp_dir("qt_search_staged_") as root:
+            snap = _create_mini_snapshot(root)
+            gate = threading.Event()
+
+            class SlowContextBridge(FixtureBridge):
+                def call(self, cmd: dict, timeout: float = 0, idempotent=True) -> dict:
+                    if cmd.get("cmd") == "part_parents_sql" and int(
+                        cmd.get("part_id") or 0
+                    ) == 100:
+                        gate.wait(3.0)
+                    return super().call(cmd, timeout=timeout, idempotent=idempotent)
+
+            def make_service():
+                return CaxaQueryService(
+                    bridge_factory=lambda: SlowContextBridge(snap),
+                    cache_root=os.path.join(root, "cache"),
+                )
+
+            with patch.dict(
+                os.environ,
+                {
+                    "CAXA_FIXTURE_ROOT": snap,
+                    "LOCALAPPDATA": os.path.join(root, "local"),
+                },
+            ):
+                page = QtQueryPage(service_factory=make_service)
+            try:
+                self.assertTrue(page.search("01.QT.ROOT"))
+                basic_visible = _wait_until(
+                    self.app,
+                    lambda: (
+                        not page._query_busy
+                        and page._navigation is not None
+                        and page._navigation["part"]["identity"] == "01.QT.ROOT"
+                        and len(page._documents) == 1
+                    ),
+                    timeout=5.0,
+                )
+                self.assertTrue(basic_visible)
+                self.assertFalse(gate.is_set())
+                self.assertIn("后台继续补齐", page.status_label.text())
+                gate.set()
+                complete = _wait_until(
+                    self.app,
+                    lambda: (
+                        page._navigation is not None
+                        and len(page._navigation.get("children") or []) == 1
+                    ),
+                    timeout=5.0,
+                )
+                self.assertTrue(complete)
+            finally:
+                gate.set()
                 page.shutdown()
                 page.deleteLater()
 

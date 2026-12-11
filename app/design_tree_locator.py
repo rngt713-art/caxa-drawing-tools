@@ -781,6 +781,7 @@ class DesignTreeLocator:
         if part_id <= 0 and product_id > 0:
             res = self._locate_product(
                 product_id,
+                expected_identity=expected_identity,
                 folder_hint=folder_path,
                 hints=hints,
                 prefer_cache=False,

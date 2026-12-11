@@ -66,11 +66,17 @@
 - 上传页右侧设计树已标记全部受影响文档：`新增`、`图纸新增`、`图纸升版`、
   `工艺文档新增`、`工艺文档升版`。预检按宿主 Part 当前文档页签与同图号匹配
   结果分类，既有文档节点挂在真实归属 Part 下。
-- 最新离线验证：`compileall` 通过；全量单测 **`394` 项通过**；4 套外部验收
+- 最新离线验证：`compileall` 通过；全量单测 **`428` 项通过**；4 套外部验收
   **`79` 项全部通过**（独立 `19`、纯工艺 `2`、UI `49`、边界/C# `9`）。
 - 查询瞬态错误修复后已重建 preview.33：
   `outputs/release-v1.4.0-qt6-preview.33/CAXA-Drawing-Uploader-Qt6-Preview.exe`
   SHA-256 `2a4bc352ee50aba6f6fc07d558463a5c2f6ed5b9ac963f17a595f8e22de36d65`；
+  12 秒启动冒烟通过。
+- PartContext 重构后审查问题已修复，并重建 preview.34：
+  `outputs/release-v1.4.0-qt6-preview.34/CAXA-Drawing-Uploader-Qt6-Preview.exe`
+  SHA-256 `d096d34caa64824edf5c1114084a43ccf4476f799cad8cd06499b50730a4a16b`；
+  分发 ZIP `outputs/CAXA-Qt6-preview.34-PartContext重构版.zip`
+  SHA-256 `4b217905f00a1b294df4db95d1350e3724db0e65476a6986c5772569eba287fa`；
   12 秒启动冒烟通过。
 - Tk 与 Qt 查询页、单图升版预览均已支持 PDF 多页翻页、左右旋转 90°、
   适应窗口、100%/加减缩放、`Ctrl+滚轮` 和拖拽，不再只显示第一页。
@@ -78,9 +84,9 @@
   `outputs/release-v1.4.0-qt6-preview.32/CAXA-Drawing-Uploader-Qt6-Preview.exe`
   SHA-256 `2c3ebf4d453f599a33445f3b8835aa78469b33931cb82324f944086627fcd8fe`。
 - helper 源码 SHA-256
-  `7a97173f522c26dbf75a1f93215ee12db1e3070254ea9ccf9317b91afaab0664`；
-  preview.30 重编 EXE SHA-256
-  `b70f24de0d7974fef109be57516211f381a018f4c0b29c17a92f98fc81634830`。
+  `cc059e4f57bb38a3648ce460681317ce9fb4a6225d65686fe6639ca92cb188a6`；
+  helper EXE SHA-256
+  `3b7ece075118dc65481b8d43009b7930991c892da2dee15bb6611e9138b97eb4`。
 - 分发 ZIP：
   `outputs/CAXA-Qt6-preview.32-设计树变更标记版.zip`
   SHA-256 `53a7422073af11155de216216eda61ae7b9a94f76e1a08252ae8bfefea2bece2`。
@@ -94,24 +100,18 @@
   实际分发继续使用 onefile。
 - `agent-mcp/requirements.txt` 已按 `.gitattributes` 统一为 LF，工作树干净。
 
-### 下一步重构：统一查询与设计树解析（最终方案已定，未改代码）
+### PartContext 重构状态：代码与审查闭环完成，待真机验收
 
-- 已确认当前查询搜索、查询页点击、查询页定位、上传页搜索/定位各自组合不同流程。
-- 统一方案固定为 `PartContext + DesignPath`，公共入口收敛为
-  `PartContextResolver.search/resolve`；查询页和上传页一次切换，不保留新旧
-  双路径或兼容开关。
-- 设计树点击必须优先使用已有 `part_id`，属性、文档、文件大小分阶段加载。
-- 查询页和上传页共用同一 SQLite 路径缓存、`DesignTreeLoader`、定位路径规则和
-  请求失效机制；各自保留 QueryService 会话、QTreeWidget、菜单和上传计划 overlay。
-- `DesignTreeCache` / `CaxaQueryService` 是适配器实现，不直接暴露给页面；公共
-  边界为 `DesignTreeStore` / `PartReadPort`，可按新契约改造或重建派生缓存。
-- 目标架构一次定稿，实施按依赖分阶段提交和验证；不保留旧接口、双路径，也不
-  分批交付半成品。
-- 最终施工规范已并入二次评审：`ReadResult`、reference 三态、稳定 link node ID、
-  children generation、freshness、waiter 级取消和上传锚点复核均为正式要求。
-- 详细设计见 [`IMPLEMENTATION.md`](IMPLEMENTATION.md) §15，验收见
-  [`BUILD_AND_TEST.md`](BUILD_AND_TEST.md) §4.4；当前基线为 `394` 项单测和
-  `compileall` 通过。下一步按 §15.11 先建立领域契约，再直接切换查询页和上传页。
+- 查询页、上传页和设计树已统一切换到 `PartContextResolver` /
+  `DesignTreeLocator` / `DesignTreeLoader` / `DesignTreeStore`。
+- 查询取消为请求级 token；上传开始前执行现网锚点复核；children generation、
+  section force refresh、TTL/LRU 和写后失效均已补强。
+- 查询顶部搜索先显示 basic + documents，再后台加载 products、owner chain 和
+  children；owner chain 发现的 Product 会回填 products section。
+- 最新验证基线为 `428` 项单测、`79` 项外部验收、`compileall`、helper 依赖
+  PlanOnly 和真实 CAXA 只读探针通过；下一步只做工作机小批真机验收。
+- 详细设计与验收仍见 [`IMPLEMENTATION.md`](IMPLEMENTATION.md) §15、
+  [`BUILD_AND_TEST.md`](BUILD_AND_TEST.md) §4.4。
 
 ### 远端新增修复 `22a2c30`
 

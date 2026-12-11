@@ -988,6 +988,38 @@
   - 外部验收脚本（通过 `tests/run_external_acceptance.py`）：`independent_acceptance.py` **`19`** 项、`boundary_acceptance.py` **`9`** 项、`ui_acceptance.py` **`49`** 项、`process_only_ui_acceptance.py` **`2`** 项，共 **`79` 项全部通过**。
   - Qt6 离屏启动冒烟（`QT_QPA_PLATFORM=offscreen`）：`MainWindow` 正常实例化并加载 `['上传', '图纸查询']` 后退出（`SMOKE_OK`）。
 
+### 2.46 2026-12-11 重构后审查问题修复与 preview.34
+
+- 查询取消改为纯请求级 token 取消，不再调用 `CaxaQueryService.abort()`；关闭/
+  重建会话才允许 helper 级终止。
+- 上传“开始上传”后台任务前增加现网锚点复核。预检确认的整机 Part、Product、
+  Folder 和已有原件通过 `UPLOAD_ANCHOR + prefer_cache=False` 在当前会话重新验证；
+  任一锚点失败则不进入 `upload_bundle`。
+- `abort_children_generation()` 只在实际取消当前 staging generation 时标记 stale；
+  已被新 generation 取代的旧请求失败不会再污染新快照。
+- section single-flight 将 force refresh 与普通缓存读分开；以请求启动序号保护
+  section 缓存写入，旧普通结果不能覆盖较新的强制刷新。
+- 删除 QueryPage 的完整 `PartContext` 私有事实缓存，全部点击回到 Resolver
+  section TTL/LRU；写后失效通过设计树缓存按图号反查 part_id。
+- 顶部搜索改为两阶段：basic + documents 先显示并解除查询忙碌，products、
+  owner_chain 和 children 在后台补齐后更新树与属性。
+- Owner chain 发现的 Product 会回填 `products` section，公共模型不再同时出现
+  `products=EMPTY` 与 owner evidence 有 Product 的矛盾。
+- Resolver children 达 500 页上限时明确标记 PARTIAL，不再静默 complete。
+- 回归：
+  - 全量单元测试 **428 项通过**；
+  - `compileall` 通过；
+  - 外部验收 **79 项全部通过**（独立 19、边界/C# 9、真实 Tk UI 49、纯工艺 2）；
+  - helper x86 依赖 PlanOnly 通过；
+  - 真实 CAXA 只读探针：`01.40.04.31NPT` 的 basic/products/owner_chain/documents
+    均为 LOADED，Locator 返回稳定 `part-edge` 节点；未执行 CAXA 写入。
+- 新预览包：
+  - `outputs/release-v1.4.0-qt6-preview.34/CAXA-Drawing-Uploader-Qt6-Preview.exe`
+    SHA-256 `d096d34caa64824edf5c1114084a43ccf4476f799cad8cd06499b50730a4a16b`
+  - ZIP `outputs/CAXA-Qt6-preview.34-PartContext重构版.zip`
+    SHA-256 `4b217905f00a1b294df4db95d1350e3724db0e65476a6986c5772569eba287fa`
+  - 12 秒启动冒烟通过。
+
 ## 3. 真机验证状态矩阵
 
 下表区分**历史版本已在工作机/抓包验证过的功能**与**在 `79e5c28` 修改后仍待工作机小批验证的内容**：

@@ -130,7 +130,6 @@ class QtQueryPage(QWidget):
 
         self._navigation: dict[str, Any] | None = None
         self._root_navigation: dict[str, Any] | None = None
-        self._resolved_contexts: dict[tuple[str, int, int], PartContext] = {}
         self._nav_nodes: dict[str, QTreeWidgetItem] = {}
 
         self._documents: list[dict[str, Any]] = []
@@ -2159,12 +2158,12 @@ class QtQueryPage(QWidget):
             except Exception:
                 affected_ids = []
         code_set = {c.casefold() for c in all_codes}
-        for key in list(self._resolved_contexts.keys()):
-            ctx = self._resolved_contexts[key]
-            if ctx.ref.identity.casefold() in code_set:
-                self._resolved_contexts.pop(key, None)
-                if self._resolver is not None:
-                    self._resolver.invalidate(part_id=ctx.ref.part_id)
+        if self._design_cache is not None and self._resolver is not None:
+            for code in all_codes:
+                for node in self._design_cache.find_parts_by_identity(code):
+                    part_id = int(node.get("object_id") or 0)
+                    if part_id > 0:
+                        self._resolver.invalidate(part_id=part_id)
         if self._navigation is not None:
             nav_part = self._navigation.get("part") or {}
             nav_code = str(nav_part.get("identity") or "").strip()
@@ -2173,9 +2172,6 @@ class QtQueryPage(QWidget):
             if nav_code and nav_code.casefold() in code_set and nav_id > 0:
                 if self._resolver is not None:
                     self._resolver.invalidate(part_id=nav_id)
-                for key in list(self._resolved_contexts.keys()):
-                    if key[2] == nav_id:
-                        self._resolved_contexts.pop(key, None)
                 self._activate_part_identity(nav_id, nav_code, known_name=nav_name)
         busy_any = (
             self._design_syncing
@@ -3052,12 +3048,6 @@ class QtQueryPage(QWidget):
         self._design_loading = False
         self._design_locating = False
         self._update_design_busy_ui()
-        service = self._service
-        if service is not None:
-            try:
-                service.abort()
-            except Exception:
-                pass
         self._set_query_busy(False)
         self._set_lower_busy(False)
         self.status_label.setText("查询已取消。")
@@ -3138,25 +3128,7 @@ class QtQueryPage(QWidget):
             cand = sres.unique_candidate
             if cand is None:
                 return ("choices", [c.to_legacy_dict() for c in sres.candidates], sres)
-            ctx = resolver.resolve(
-                cand.part_id,
-                expected_identity=cand.identity,
-                hints={"name": cand.name},
-                sections=("basic", "documents", "products", "owner_chain", "children"),
-                token=search_token,
-                priority=RequestPriority.INTERACTIVE,
-            )
-            if ctx.basic.state == ReadState.CANCELLED:
-                raise QueryCancelledError("查询已取消")
-            if ctx.basic.state != ReadState.LOADED:
-                raise QueryServiceError(
-                    "；".join(ctx.basic.errors) or "读取零件信息失败"
-                )
-            if ctx.documents.state == ReadState.ERROR and not ctx.documents.value:
-                raise QueryServiceError(
-                    "；".join(ctx.documents.errors) or "读取零件文档失败"
-                )
-            return ("done", cand.identity, ctx, list(ctx.documents.value or ()))
+            return ("selected", cand, sres)
 
         run_in_daemon(
             _worker,
@@ -3207,64 +3179,159 @@ class QtQueryPage(QWidget):
                 self._show_placeholder("发现重复图号，已阻止自动选定。")
                 return
             cand = same_code[0]
-            try:
-                settings = self._settings()
-                service, _cache, resolver, _loader, _locator = self._ensure_pipeline(settings)
-            except QueryServiceError as exc:
-                self._set_query_busy(False)
-                QMessageBox.warning(self, "图纸查询", str(exc))
-                return
-            if self._search_token is not None:
-                self._search_token.cancel()
-            search_token = CancellationToken()
-            self._search_token = search_token
-            self._set_query_busy(True)
-            self.status_label.setText("正在加载 %s…" % selected)
-            self._show_placeholder("正在加载所选零件的装配关系和文档…")
-
-            def _load_selected():
-                service.connect(settings)
-                ctx = resolver.resolve(
-                    cand.part_id,
-                    expected_identity=cand.identity,
-                    hints={"name": cand.name},
-                    sections=("basic", "documents", "products", "owner_chain", "children"),
-                    token=search_token,
-                    priority=RequestPriority.INTERACTIVE,
-                )
-                if ctx.basic.state == ReadState.CANCELLED:
-                    raise QueryCancelledError("查询已取消")
-                if ctx.basic.state != ReadState.LOADED:
-                    raise QueryServiceError(
-                        "；".join(ctx.basic.errors) or "读取零件信息失败"
-                    )
-                if ctx.documents.state == ReadState.ERROR and not ctx.documents.value:
-                    raise QueryServiceError(
-                        "；".join(ctx.documents.errors) or "读取零件文档失败"
-                    )
-                return (selected, ctx, list(ctx.documents.value or ()))
-
-            run_in_daemon(
-                _load_selected,
-                on_result=lambda res, rid=request_id, ph=push_history, phi=pending_history_index: self._on_search_done(
-                    rid, res[0], res[1], res[2], ph, phi
-                ),
-                on_error=lambda exc, rid=request_id, sel=selected: self._on_search_error(
-                    rid, sel, exc
-                ),
-                parent=self,
-                name="caxa-qt-search-load",
+            self._start_candidate_staged_load(
+                cand,
+                request_id=request_id,
+                push_history=push_history,
+                pending_history_index=pending_history_index,
             )
             return
 
-        _tag, identity, ctx, documents = outcome
-        self._on_search_done(
-            request_id,
-            identity,
-            ctx,
-            documents,
-            push_history,
-            pending_history_index,
+        _tag, cand, _sres = outcome
+        self._start_candidate_staged_load(
+            cand,
+            request_id=request_id,
+            push_history=push_history,
+            pending_history_index=pending_history_index,
+        )
+
+    def _start_candidate_staged_load(
+        self,
+        cand: Any,
+        *,
+        request_id: int,
+        push_history: bool,
+        pending_history_index: int | None,
+    ) -> None:
+        try:
+            settings = self._settings()
+            service, _cache, resolver, _loader, _locator = self._ensure_pipeline(
+                settings
+            )
+        except QueryServiceError as exc:
+            self._set_query_busy(False)
+            QMessageBox.warning(self, "图纸查询", str(exc))
+            return
+        if self._search_token is not None:
+            self._search_token.cancel()
+        token = CancellationToken()
+        self._search_token = token
+        self._set_query_busy(True)
+        self.status_label.setText("正在加载 %s 的基础信息与文档…" % cand.identity)
+        self._show_placeholder("正在加载所选零件的基础信息与文档…")
+        stage1_delivered = [False]
+
+        def worker(progress_cb):
+            service.connect(settings)
+            stage1 = resolver.resolve(
+                cand.part_id,
+                expected_identity=cand.identity,
+                hints={"name": cand.name},
+                sections=("basic", "documents"),
+                token=token,
+                priority=RequestPriority.INTERACTIVE,
+            )
+            if stage1.basic.state == ReadState.CANCELLED:
+                raise QueryCancelledError("查询已取消")
+            if stage1.basic.state != ReadState.LOADED:
+                raise QueryServiceError(
+                    "；".join(stage1.basic.errors) or "读取零件信息失败"
+                )
+            if stage1.documents.state == ReadState.ERROR and not stage1.documents.value:
+                raise QueryServiceError(
+                    "；".join(stage1.documents.errors) or "读取零件文档失败"
+                )
+            progress_cb(("stage1", stage1))
+            return resolver.resolve(
+                cand.part_id,
+                expected_identity=stage1.ref.identity or cand.identity,
+                hints={"name": stage1.ref.name or cand.name},
+                sections=(
+                    "basic",
+                    "products",
+                    "owner_chain",
+                    "children",
+                    "documents",
+                ),
+                token=token,
+                priority=RequestPriority.INTERACTIVE,
+            )
+
+        def _is_current() -> bool:
+            return (
+                not self._closed
+                and request_id == self._query_request
+                and token is self._search_token
+                and not token.is_cancelled
+            )
+
+        def on_stage(payload) -> None:
+            if (
+                not _is_current()
+                or not isinstance(payload, tuple)
+                or len(payload) != 2
+                or payload[0] != "stage1"
+            ):
+                return
+            stage1 = payload[1]
+            if not isinstance(stage1, PartContext):
+                return
+            stage1_delivered[0] = True
+            self._on_search_done(
+                request_id,
+                cand.identity,
+                stage1,
+                list(stage1.documents.value or ()),
+                push_history,
+                pending_history_index,
+            )
+            self.status_label.setText(
+                "已显示 %s 的基础信息，后台继续补齐装配关系…"
+                % (stage1.ref.identity or cand.identity)
+            )
+
+        def on_result(full_ctx) -> None:
+            if not _is_current():
+                return
+            navigation = self._context_to_navigation(full_ctx)
+            self._root_navigation = navigation
+            self._navigation = navigation
+            self._fill_navigation(navigation)
+            documents = list(full_ctx.documents.value or ())
+            if documents != self._documents:
+                self._documents = documents
+                self._fill_documents(documents)
+            self._show_part_properties(navigation)
+            warnings = full_ctx.owner_chain.warnings
+            self.status_label.setText(
+                "查询完成：%s %s；%d 个文档，%d 个直接子项。%s"
+                % (
+                    navigation["part"].get("identity") or cand.identity,
+                    navigation["part"].get("name") or cand.name,
+                    len(documents),
+                    len(navigation.get("children") or []),
+                    (" " + "；".join(warnings)) if warnings else "",
+                )
+            )
+
+        def on_error(exc: Exception) -> None:
+            if not _is_current():
+                return
+            if not stage1_delivered[0]:
+                self._on_search_error(request_id, cand.identity, exc)
+                return
+            self.status_label.setText(
+                "基础信息已显示，装配关系补齐失败：%s" % exc
+            )
+
+        run_in_daemon(
+            worker,
+            on_progress=on_stage,
+            pass_progress=True,
+            on_result=on_result,
+            on_error=on_error,
+            parent=self,
+            name="caxa-qt-search-load",
         )
 
     def _on_search_error(
@@ -3302,9 +3369,6 @@ class QtQueryPage(QWidget):
             return
         if isinstance(ctx_or_nav, PartContext):
             navigation = self._context_to_navigation(ctx_or_nav)
-            acct = ctx_or_nav.ref.account_key or self._pipeline_account_key
-            sess_gen = int(ctx_or_nav.session_generation or 0)
-            self._resolved_contexts[(acct, sess_gen, ctx_or_nav.ref.part_id)] = ctx_or_nav
         else:
             navigation = ctx_or_nav
         self._root_navigation = navigation
@@ -3370,24 +3434,6 @@ class QtQueryPage(QWidget):
     # ------------------------------------------------------------------
     # Navigation Tree & Staged PartContext Activation
     # ------------------------------------------------------------------
-
-    def _lookup_resolved_context(
-        self, part_id: int, identity: str
-    ) -> PartContext | None:
-        if self._service is None:
-            return None
-        acct = self._pipeline_account_key
-        sess_gen = int(getattr(self._service, "session_generation", 0) or 0)
-        if part_id > 0:
-            ctx = self._resolved_contexts.get((acct, sess_gen, part_id))
-            if ctx is not None:
-                if (
-                    not identity
-                    or not ctx.ref.identity
-                    or ctx.ref.identity.casefold() == identity.strip().casefold()
-                ):
-                    return ctx
-        return None
 
     def _fill_navigation(self, navigation: dict[str, Any]) -> None:
         self.left_tabs.setCurrentIndex(1)
@@ -3547,6 +3593,8 @@ class QtQueryPage(QWidget):
         self._nav_request += 1
         self._lower_request += 1
         self._preview_request = self._lower_request
+        if self._search_token is not None:
+            self._search_token.cancel()
         if self._nav_token is not None:
             self._nav_token.cancel()
         if self._size_token is not None:
@@ -3554,35 +3602,6 @@ class QtQueryPage(QWidget):
         nav_token = CancellationToken()
         self._nav_token = nav_token
         self._current_document = None
-
-        cached_ctx = self._lookup_resolved_context(pid, identity)
-        if cached_ctx is not None:
-            cached_nav = self._context_to_navigation(cached_ctx)
-            cached_docs = list(cached_ctx.documents.value or ())
-            already_same = (
-                self._navigation is not None
-                and int((self._navigation.get("part") or {}).get("object_id") or 0)
-                == cached_ctx.ref.part_id
-            )
-            self._navigation = cached_nav
-            if not already_same:
-                self._documents = cached_docs
-                self._fill_documents(cached_docs)
-            self._set_lower_busy(False)
-            self._show_part_properties(cached_nav)
-            self._update_doc_action_buttons()
-            self.status_label.setText(
-                "已选择 %s %s：%d 个文档，%d 个直接子项。"
-                % (
-                    cached_nav["part"].get("identity") or identity,
-                    cached_nav["part"].get("name") or "",
-                    len(cached_docs),
-                    len(cached_nav.get("children") or []),
-                )
-            )
-            if not already_same:
-                self._start_document_sizes_if_needed(cached_docs)
-            return
 
         # Staged UI update: immediately show tree node identity/name/Object ID
         seed_nav = {
@@ -3726,9 +3745,6 @@ class QtQueryPage(QWidget):
         if isinstance(ctx_or_nav, PartContext):
             navigation = self._context_to_navigation(ctx_or_nav)
             docs = list(ctx_or_nav.documents.value or ())
-            acct = ctx_or_nav.ref.account_key or self._pipeline_account_key
-            sess_gen = int(ctx_or_nav.session_generation or 0)
-            self._resolved_contexts[(acct, sess_gen, ctx_or_nav.ref.part_id)] = ctx_or_nav
         else:
             navigation = ctx_or_nav
             docs = list(documents or [])

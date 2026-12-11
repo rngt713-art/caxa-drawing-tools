@@ -976,6 +976,53 @@ class UploadDesignTreeRegressionTests(unittest.TestCase):
         self.assertEqual(ok_res.state, PathState.RESOLVED)
         self.assertEqual(ok_res.design_path.folder_path, self.folder)
 
+        requests = upload_design_tree.build_upload_anchor_requests(
+            {
+                "machine_products": [
+                    {
+                        "code": self.machine,
+                        "part_exists": True,
+                        "part_id": self.root_part_id,
+                        "product_exists": True,
+                        "product_id": 101,
+                        "folder": self.folder,
+                    }
+                ],
+                "existing_original_items": [
+                    {"code": self.machine, "part_id": self.root_part_id},
+                    {"code": "01.EXISTING", "part_id": 77},
+                ],
+            }
+        )
+        self.assertEqual(len(requests), 2)
+        self.assertEqual(requests[0]["part_id"], self.root_part_id)
+        self.assertEqual(requests[1]["part_id"], 77)
+
+        service, locator, prepared = (
+            self.panel.prepare_upload_anchor_verification(
+                self.settings,
+                {
+                    "machine_products": [
+                        {
+                            "code": self.machine,
+                            "part_exists": True,
+                            "part_id": self.root_part_id,
+                            "product_exists": True,
+                            "product_id": 101,
+                            "folder": self.folder,
+                        }
+                    ]
+                },
+            )
+        )
+        verified = self.panel.verify_upload_anchor_requests(
+            service,
+            locator,
+            prepared,
+        )
+        self.assertTrue(verified["ok"], verified)
+        self.assertEqual(verified["checked"], 1)
+
     def test_sync_after_caxa_write_marks_stale_and_preserves_expanded_branches(self):
         self._seed_parts()
         other_prod_nid = design_tree.product_node_id(102, self.other_folder)

@@ -2851,7 +2851,13 @@ class QtUploadPage(QWidget):
             return
         options = self._workflow_options()
         bundle_dir = str(self.manifest_path.parent) if self.manifest_path else ""
-        self._launch_upload_worker(snapshot, settings, options, bundle_dir)
+        self._launch_upload_worker(
+            snapshot,
+            settings,
+            options,
+            bundle_dir,
+            verify_anchors=True,
+        )
 
     def start_workflow_only(self) -> None:
         if self.busy:
@@ -2914,11 +2920,44 @@ class QtUploadPage(QWidget):
         bundle_dir: str,
         *,
         status_text: str = "上传中…",
+        verify_anchors: bool = False,
     ) -> None:
+        anchor_bundle = None
+        if verify_anchors and hasattr(self, "side_design_tree"):
+            try:
+                anchor_bundle = (
+                    self.side_design_tree.prepare_upload_anchor_verification(
+                        settings,
+                        self._last_precheck_info,
+                    )
+                )
+            except Exception as exc:
+                QMessageBox.warning(
+                    self,
+                    "上传锚点复核准备失败",
+                    "%s: %s" % (type(exc).__name__, exc),
+                )
+                return
         self.set_busy(True)
         self._set_status(status_text)
 
         def worker(emit_progress):
+            if anchor_bundle is not None:
+                service, locator, requests = anchor_bundle
+                if requests:
+                    service.connect(settings)
+                    verification = (
+                        self.side_design_tree.verify_upload_anchor_requests(
+                            service,
+                            locator,
+                            requests,
+                        )
+                    )
+                    if not verification["ok"]:
+                        raise RuntimeError(
+                            "上传锚点复核失败："
+                            + "；".join(verification["errors"])
+                        )
             return upload_bundle(
                 snapshot,
                 ui_logic.account_from(settings),

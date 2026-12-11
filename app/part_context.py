@@ -788,8 +788,9 @@ class PartReadPort(Protocol):
 
 
 class _SingleFlightEntry:
-    def __init__(self, key: tuple[Any, ...]) -> None:
+    def __init__(self, key: tuple[Any, ...], sequence: int) -> None:
         self.key = key
+        self.sequence = sequence
         self.lock = threading.Lock()
         self.event = threading.Event()
         self.waiters = 0
@@ -824,6 +825,8 @@ class PartContextResolver:
         self._lock = threading.Lock()
         self._inflight: dict[tuple[Any, ...], _SingleFlightEntry] = {}
         self._section_cache: OrderedDict[tuple[Any, ...], ReadResult[Any]] = OrderedDict()
+        self._latest_cache_sequence: dict[tuple[Any, ...], int] = {}
+        self._sequence = 0
         merged_ttls = dict(DEFAULT_SECTION_TTLS)
         if section_ttls:
             for k, v in section_ttls.items():
@@ -900,6 +903,7 @@ class PartContextResolver:
                 keys_to_drop.append(key)
             for key in keys_to_drop:
                 self._section_cache.pop(key, None)
+                self._latest_cache_sequence.pop(key, None)
 
     def search(
         self,
@@ -1128,8 +1132,8 @@ class PartContextResolver:
             extra_key = (
                 tuple(sorted(_int_id(v) for v in hints["root_ids"] if _int_id(v) > 0)),
             )
-        sf_key = (acct, part_id, sess_gen, section_name, *extra_key)
-        cache_key = sf_key
+        cache_key = (acct, part_id, sess_gen, section_name, *extra_key)
+        sf_key = (*cache_key, "force" if force_refresh else "cached")
 
         if not force_refresh:
             with self._lock:
@@ -1151,8 +1155,10 @@ class PartContextResolver:
         with self._lock:
             entry = self._inflight.get(sf_key)
             if entry is None:
-                entry = _SingleFlightEntry(sf_key)
+                self._sequence += 1
+                entry = _SingleFlightEntry(sf_key, self._sequence)
                 self._inflight[sf_key] = entry
+                self._latest_cache_sequence[cache_key] = entry.sequence
                 is_leader = True
             with entry.lock:
                 entry.waiters += 1
@@ -1206,7 +1212,11 @@ class PartContextResolver:
                         and now_gen == sess_gen
                     ):
                         with self._lock:
-                            self._store_section_cache_locked(cache_key, result)
+                            if (
+                                self._latest_cache_sequence.get(cache_key)
+                                == entry.sequence
+                            ):
+                                self._store_section_cache_locked(cache_key, result)
             except Exception as exc:
                 entry.result = ReadResult(
                     state=ReadState.ERROR,
@@ -1350,6 +1360,7 @@ class PartContextResolver:
         complete = True
         last_gen = self._current_scope()[1]
 
+        completed_all_pages = False
         for _page in range(500):
             if token.is_cancelled:
                 return ReadResult(
@@ -1398,6 +1409,7 @@ class PartContextResolver:
                 if not res.has_more:
                     break
             if not res.has_more:
+                completed_all_pages = True
                 break
             next_cursor = PageCursor(
                 limit=cursor.limit,
@@ -1410,6 +1422,9 @@ class PartContextResolver:
                 complete = False
                 break
             cursor = next_cursor
+        if not completed_all_pages and complete:
+            warnings.append("children 分页达到最大页数限制，结果标记为不完整")
+            complete = False
 
         elapsed = (time.monotonic() - started) * 1000.0
         if errors and not collected:
@@ -1619,6 +1634,50 @@ class PartContextResolver:
         ordered_edges = tuple(reversed(edges))
         root_id = ordered_nodes[0][0] if path_state == PathState.RESOLVED else 0
         matched_products = tuple(root_product_map.get(root_id, ()))
+        if path_state == PathState.RESOLVED and discovered_products:
+            existing_products = {
+                p.product_id: p for p in tuple(ctx.products.value or ())
+            }
+            for product in discovered_products:
+                existing_products.setdefault(product.product_id, product)
+            product_warnings = tuple(
+                dict.fromkeys([*ctx.products.warnings, *warnings])
+            )
+            product_errors = tuple(dict.fromkeys(ctx.products.errors))
+            products_partial = (
+                ctx.products.state in (ReadState.ERROR, ReadState.PARTIAL)
+                or (
+                    ctx.products.state != ReadState.NOT_REQUESTED
+                    and not ctx.products.complete
+                )
+            )
+            ctx.products = ReadResult(
+                value=tuple(existing_products.values()),
+                state=(
+                    ReadState.PARTIAL
+                    if products_partial
+                    else ReadState.LOADED
+                ),
+                source="+".join(
+                    dict.fromkeys(
+                        value
+                        for value in (ctx.products.source, *sources)
+                        if value
+                    )
+                ),
+                complete=not products_partial,
+                freshness=(
+                    FreshnessState.UNKNOWN
+                    if products_partial
+                    else FreshnessState.FRESH
+                ),
+                warnings=product_warnings,
+                errors=product_errors,
+                timing_ms=ctx.products.timing_ms
+                + (time.monotonic() - started) * 1000.0,
+                observed_at=time.time(),
+                session_generation=self._current_scope()[1],
+            )
         evidence = OwnerChainEvidence(
             path_state=path_state,
             chain_nodes=ordered_nodes,
