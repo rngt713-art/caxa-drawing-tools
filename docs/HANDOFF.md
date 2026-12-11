@@ -172,6 +172,22 @@
   SHA-256 `baa28191e12922693d0bd1b7b554cec4083d149fefdc3ebc86cf16be60265b07`；
   12 秒启动冒烟通过。
 
+### 2026-12-11 Locator 单一公共入口与 preview.39
+
+- 根据用户确认的架构边界，`DesignTreeLocator` 继续作为查询页和上传页唯一定位
+  核心，不再由页面选择快速/慢速路径。页面始终调用同一
+  `locate(..., context=...)`；Locator 内部根据 PartContext 完整度选择复用或
+  完整解析。
+- `OwnerChainEvidence` 保存 Product-root 边；完整搜索上下文定位无需再次读取
+  Product、父链或根关系。上下文缺失或歧义时由同一个 Locator 回退完整解析。
+- 公共 Locator 复测 `6.7ms`、数据库命令 `0`；路径缺失层级直接子项 SQL 约
+  `490ms`，用户查询动作合计约 `0.80s`。
+- preview.39 EXE SHA-256
+  `2c87bfa5389eddf61bb3f50c657f6eac2d87a95808551e38f62b0c2f29d68bd9`；
+  ZIP `outputs/CAXA-Qt6-preview.39-Locator统一入口版.zip`
+  SHA-256 `bfb2218d152c166ea683da9125ff63bc4a961e441f58330e610f1a72fae94d95`；
+  12 秒启动冒烟通过。
+
 ### 远端新增修复 `22a2c30`
 
 - 远端确认同一图纸重复写入多版次的根因是旧版

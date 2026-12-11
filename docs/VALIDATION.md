@@ -1131,25 +1131,26 @@
   `PartContext`；点击定位时仅把 `part_id/identity` 再交给 Locator，导致
   Product、owner chain 和 root edge 被重复读取。
 - `OwnerChainEvidence` 现在保存已经读取过的 Product-root 边；QueryPage 按
-  `part_id` 保留最近 32 个完整 `PartContext`。同一目标点击定位时调用
-  `locate_owner_from_context()`，直接使用 canonical folder、Product、完整
-  owner chain 和 root edge 写入 `DesignPath`，不再重新解析。
+  `part_id` 保留最近 32 个完整 `PartContext`。同一目标点击定位仍只调用公共
+  `DesignTreeLocator.locate(context=ctx)`；Locator 内部直接使用 canonical
+  folder、Product、完整 owner chain 和 root edge 写入 `DesignPath`，不再重新
+  解析。页面不选择快速/慢速策略。
 - 新入口仍保留完整校验：必须匹配 `part_id`、图号、唯一 Product 和唯一
   ProductFolder；上下文不完整、歧义或账号切换时回退原有 Locator，不静默猜测。
 - 真实空缓存探针（目录骨架已预热）：
   - 搜索 `38.6ms`；
   - `basic + documents` `176.7ms`；
   - owner chain/context `56.2ms`；
-  - `locate_owner_from_context` `11.1ms`，数据库命令数为 `0`；
-  - 路径缺失层级直接子项 SQL 合计约 `558ms`；
-  - 用户查询动作合计约 `0.84s`。
+  - 公共 `DesignTreeLocator.locate(context=ctx)` `6.7ms`，数据库命令数为 `0`；
+  - 路径缺失层级直接子项 SQL 合计约 `490ms`；
+  - 用户查询动作合计约 `0.80s`。
 - 验证：全量单测 `434` 项、4 套外部验收 `79` 项、`compileall` 和
   `git diff --check` 全部通过。
-- preview.38：
+- preview.39：
   - EXE SHA-256
-    `64f82dff0c5beb529bc310827cea39c0029208f5a422605d9701850a2dee9592`
-  - ZIP `outputs/CAXA-Qt6-preview.38-复用搜索结果定位版.zip`
-    SHA-256 `baa28191e12922693d0bd1b7b554cec4083d149fefdc3ebc86cf16be60265b07`
+    `2c87bfa5389eddf61bb3f50c657f6eac2d87a95808551e38f62b0c2f29d68bd9`
+  - ZIP `outputs/CAXA-Qt6-preview.39-Locator统一入口版.zip`
+    SHA-256 `bfb2218d152c166ea683da9125ff63bc4a961e441f58330e610f1a72fae94d95`
   - 12 秒启动冒烟通过。
 
 ## 3. 真机验证状态矩阵

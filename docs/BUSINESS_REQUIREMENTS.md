@@ -453,6 +453,9 @@
   “定位到设计树”时，直接复用其中的 basic、Product、完整 owner chain、
   Product-root 边和 canonical folder；禁止再次搜索、重新读取父链或重新解析
   Product 根关系。只允许对路径上缺失的直接子项执行固定只读 SQL。
+- 查询页和上传页只能调用公共 `DesignTreeLocator.locate()`。完整
+  `PartContext` 作为可选输入传入，Locator 必须在内部选择复用或完整解析，
+  页面不得自行判断快速路径、拼接缓存或绕过 Locator。
 - 该公共能力只承载只读解析、路径定位和缓存访问；查询页和上传页保留各自 UI
   与业务覆盖层。页面不得互相直接调用控件或读取对方内部状态；查询页发起图纸
   升版时通过明确请求交给上传页协调层处理。

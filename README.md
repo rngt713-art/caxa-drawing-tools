@@ -50,9 +50,9 @@
 - 同一界面清单使用稳定 `batch_id`，追加勾选或只处理部分行不会重传已确认项。
 - Qt6 预览分支最新离线回归：`434` 项单元测试、`4` 套外部验收共
   `79` 项（独立 `19`、边界/C# `9`、真实 Tk UI `49`、工艺 Tk UI `2`）及 Qt6 离屏
-  启动冒烟全部通过；当前测试包为 `v1.4.0-qt6-preview.38`，包含搜索
-  `PartContext` 复用定位、空缓存单 Product canonical folder 解析、启动预热和
-  逐级完整加载。工作机
+  启动冒烟全部通过；当前测试包为 `v1.4.0-qt6-preview.39`，使用统一
+  `DesignTreeLocator.locate()` 入口，并包含搜索 `PartContext` 复用定位、空缓存
+  canonical folder 解析、启动预热和逐级完整加载。工作机
   真机验收与后续发布状态详见
   [验证记录](docs/VALIDATION.md)。
 - 私有开发仓库新增 `fixtures/caxa/2026-12-09` 合成离线夹具，用于复现

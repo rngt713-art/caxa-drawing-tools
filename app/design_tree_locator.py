@@ -80,6 +80,7 @@ class DesignTreeLocator:
         product_id: int = 0,
         folder_path: str = "",
         hints: dict[str, Any] | None = None,
+        context: PartContext | None = None,
         prefer_cache: bool = True,
         token: CancellationToken | None = None,
         priority: RequestPriority = RequestPriority.INTERACTIVE,
@@ -128,8 +129,25 @@ class DesignTreeLocator:
                 token=token,
                 priority=priority,
             )
+        target_id = _int_id(part_id)
+        if (
+            context is not None
+            and target_id > 0
+            and context.ref.part_id == target_id
+            and context.owner_chain.is_usable()
+        ):
+            context_result = self._locate_owner_from_context(
+                context,
+                part_id=target_id,
+                expected_identity=expected_identity,
+                folder_path=folder_path or hint_map.get("folder_path") or "",
+                hints=hint_map,
+                token=token,
+            )
+            if context_result.state != PathState.INCOMPLETE:
+                return context_result
         return self._locate_owner(
-            _int_id(part_id),
+            target_id,
             expected_identity=expected_identity,
             product_id=_int_id(product_id or hint_map.get("product_id")),
             folder_path=folder_path or hint_map.get("folder_path") or "",
@@ -139,7 +157,7 @@ class DesignTreeLocator:
             priority=priority,
         )
 
-    def locate_owner_from_context(
+    def _locate_owner_from_context(
         self,
         ctx: PartContext,
         *,

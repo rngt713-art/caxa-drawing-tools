@@ -261,10 +261,11 @@ class PartContextRefactorTests(unittest.TestCase):
                 expected_identity="V1311011-02",
                 sections=("basic", "products", "owner_chain"),
             )
-            result = locator.locate_owner_from_context(
-                ctx,
+            result = locator.locate(
                 part_id=500,
                 expected_identity="V1311011-02",
+                context=ctx,
+                prefer_cache=True,
             )
 
             self.assertEqual(result.state, PathState.RESOLVED)

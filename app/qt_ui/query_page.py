@@ -2565,18 +2565,6 @@ class QtQueryPage(QWidget):
 
         def _worker() -> LocateResult:
             service.connect(settings)
-            if (
-                resolved_context is not None
-                and resolved_context.owner_chain.is_usable()
-            ):
-                return locator.locate_owner_from_context(
-                    resolved_context,
-                    part_id=target_id,
-                    expected_identity=identity,
-                    folder_path=folder_path,
-                    hints=hints,
-                    token=token,
-                )
             return locator.locate(
                 intent=intent,
                 part_id=target_id,
@@ -2584,6 +2572,7 @@ class QtQueryPage(QWidget):
                 product_id=product_id,
                 folder_path=folder_path,
                 hints=hints,
+                context=resolved_context,
                 prefer_cache=True,
                 token=token,
                 priority=RequestPriority.INTERACTIVE,
