@@ -70,7 +70,7 @@ def _wait_until(app: "QApplication", predicate, timeout: float = 5.0) -> bool:
     return bool(predicate())
 
 
-def _create_mini_snapshot(root: str) -> str:
+def _create_mini_snapshot(root: str, *, extra_sibling: bool = False) -> str:
     snap = os.path.join(root, "snapshot")
     os.makedirs(os.path.join(snap, "templates"), exist_ok=True)
     files = {
@@ -167,6 +167,24 @@ def _create_mini_snapshot(root: str) -> str:
             }
         ],
     }
+    if extra_sibling:
+        files["parts.jsonl"].append(
+            {
+                "object_id": 102,
+                "identity": "01.QT.SIBLING",
+                "name": "同级件",
+                "class_id": 1019,
+                "MaterialNo": "01.QT.SIBLING",
+            }
+        )
+        files["part-part-links.jsonl"].append(
+            {
+                "link_id": 3,
+                "parent_id": 100,
+                "child_id": 102,
+                "reference": False,
+            }
+        )
     for name, rows in files.items():
         with open(os.path.join(snap, name), "w", encoding="utf-8") as fh:
             for row in rows:
@@ -762,6 +780,110 @@ class QtFrontendTests(unittest.TestCase):
                 )
                 self.assertTrue(located)
                 self.assertTrue(Path(page._design_cache_path).is_file())
+            finally:
+                page.shutdown()
+                page.deleteLater()
+
+    def test_locate_loads_target_parent_siblings_instead_of_skeleton_only(self):
+        with _support.temp_dir("qt_locate_siblings_") as root:
+            snap = _create_mini_snapshot(root, extra_sibling=True)
+
+            def make_service():
+                return CaxaQueryService(
+                    bridge_factory=lambda: FixtureBridge(snap),
+                    cache_root=os.path.join(root, "query-cache"),
+                )
+
+            with patch.dict(
+                os.environ,
+                {
+                    "CAXA_FIXTURE_ROOT": snap,
+                    "LOCALAPPDATA": os.path.join(root, "local"),
+                },
+            ):
+                page = QtQueryPage(service_factory=make_service)
+            try:
+                page.on_tab_selected()
+                self.assertTrue(
+                    _wait_until(
+                        self.app,
+                        lambda: (
+                            not page._design_syncing
+                            and page.design_tree.topLevelItemCount() > 0
+                        ),
+                        timeout=8.0,
+                    )
+                )
+
+                locate_item = QTreeWidgetItem(page.nav_tree)
+                locate_item.setData(
+                    0,
+                    Qt.ItemDataRole.UserRole,
+                    {
+                        "kind": "part",
+                        "data": {
+                            "object_id": 101,
+                            "identity": "01.QT.CHILD",
+                            "name": "测试子件",
+                        },
+                        "text": "01.QT.CHILD",
+                    },
+                )
+                page.nav_tree.setCurrentItem(locate_item)
+                page._locate_nav_in_design_tree()
+
+                def _located_item() -> QTreeWidgetItem | None:
+                    item = page.design_tree.currentItem()
+                    if item is None:
+                        return None
+                    row = item.data(0, Qt.ItemDataRole.UserRole) or {}
+                    return item if row.get("object_id") == 101 else None
+
+                self.assertTrue(
+                    _wait_until(
+                        self.app,
+                        lambda: (
+                            _located_item() is not None
+                            and not page._design_loading
+                        ),
+                        timeout=8.0,
+                    ),
+                    msg=page.design_status_label.text(),
+                )
+                target = _located_item()
+                self.assertIsNotNone(target)
+                parent = target.parent()
+                self.assertIsNotNone(parent)
+                self.assertTrue(
+                    _wait_until(
+                        self.app,
+                        lambda: (
+                            parent.childCount() == 2
+                            and not page._design_loading
+                        ),
+                        timeout=8.0,
+                    ),
+                    msg="located parent still contains only the path skeleton",
+                )
+                identities = {
+                    (
+                        child.data(0, Qt.ItemDataRole.UserRole) or {}
+                    ).get("identity")
+                    for child in (
+                        parent.child(index)
+                        for index in range(parent.childCount())
+                    )
+                }
+                self.assertEqual(
+                    identities,
+                    {"01.QT.CHILD", "01.QT.SIBLING"},
+                )
+                self.assertEqual(
+                    _located_item().data(0, Qt.ItemDataRole.UserRole).get(
+                        "object_id"
+                    ),
+                    101,
+                )
             finally:
                 page.shutdown()
                 page.deleteLater()

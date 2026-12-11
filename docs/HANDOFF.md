@@ -113,11 +113,24 @@
   section force refresh、TTL/LRU 和写后失效均已补强。
 - 查询顶部搜索先显示 basic + documents，再后台加载 products、owner chain 和
   children；owner chain 发现的 Product 会回填 products section。
-- 最新验证基线为 `430` 项单测、`79` 项外部验收、`compileall`、helper 依赖
+- 最新验证基线为 `432` 项单测、`79` 项外部验收、`compileall`、helper 依赖
   PlanOnly 和真实 CAXA 只读探针通过；`01.62.15.1690` 定位约 21ms，下一步只做
   工作机小批真机验收。
 - 详细设计与验收仍见 [`IMPLEMENTATION.md`](IMPLEMENTATION.md) §15、
   [`BUILD_AND_TEST.md`](BUILD_AND_TEST.md) §4.4。
+
+### 2026-12-11 定位后兄弟集合补全
+
+- 查询页和上传页定位不再停在 design-path 骨架。目标父节点未完整时继续加载全部
+  直接子项，并在重挂树节点后恢复目标选中；已有完整缓存时不重复读取。
+- 新增查询页与上传页同级补全回归。当前只读热路径实测：搜索 `68.8ms`，
+  `basic + documents` `164.2ms`，装配上下文 `44.1ms`；冷登录约 `1.9s`。
+- 已重建 preview.36：
+  `outputs/release-v1.4.0-qt6-preview.36/CAXA-Drawing-Uploader-Qt6-Preview.exe`
+  SHA-256 `db3b9560a9b4277b673a35e151b744de9547ecc1cbd4398e69888252a61790d4`；
+  ZIP `outputs/CAXA-Qt6-preview.36-定位同级补全版.zip`
+  SHA-256 `ea35e7cfdf886b42b5d09d9047fbfa0051fd6c1917d3dac026114249641fa911`；
+  12 秒启动冒烟通过（父进程 + onefile 子进程共 2 个实例）。
 
 ### 远端新增修复 `22a2c30`
 

@@ -1045,6 +1045,43 @@
     SHA-256 `1bb2900904fc55daab7ae09443e76d75090183bb2b4b20c880871db10210660c`
   - 12 秒启动冒烟通过。
 
+### 2.48 2026-12-11 定位后父级兄弟集合补全与当前查询热路径复测
+
+- 现场表现：搜索结果定位到 `01.21.01.V1-01-14 上盖板` 后，父节点
+  `01.21.01.V1-01 钣金(V1箱体)` 只显示目标这一行；期望与正常展开一致，显示
+  完整同级子项并保持目标选中。
+- 根因：`DesignTreeLocator` 按设计只把目标链骨架写入缓存，祖先和父节点保留
+  `children_state=unknown/partial`。展开器把骨架中的目标项误认为已经足以完成
+  定位，随后只展开该父节点，没有继续调用 `DesignTreeLoader` 补齐直接子项。
+  当前账号缓存中该父节点已存在 15 个完整直接子项，因此不是 CAXA 关系缺失。
+- 修复：[`query_page.py`](../app/qt_ui/query_page.py) 与
+  [`upload_design_tree.py`](../app/qt_ui/upload_design_tree.py) 在定位完成后检查
+  目标真实父节点；父节点未完整时异步加载其直接子项，重挂树节点后恢复目标选中
+  和滚动位置。父节点已有 `complete` 快照时不再远端读取。
+- 回归：[`test_qt_frontend.py`](../tests/test_qt_frontend.py) 新增查询页“定位后
+  必须显示同级骨架”测试；[`test_upload_design_tree_regressions.py`](../tests/test_upload_design_tree_regressions.py)
+  新增上传页同级补全与选中保持测试。修复前查询页测试稳定失败，修复后通过。
+- 当前查询热路径只读探针（`01.21.01.V1-01-14`，登录后）：
+  - 搜索 `68.8ms`；
+  - 首阶段 `basic + documents` 共 `164.2ms`（`part_basic_by_id` `59.1ms`、
+    `query_part_documents` `104.9ms`）；
+  - 后台装配阶段共 `44.1ms`，其中 4 级 `part_parents_sql` 合计约 `7.5ms`，
+    其余为 Product 与直接子项读取；
+  - 登录后交互合计约 `277.1ms`；冷启动连接/登录单次约 `1.9s`。
+- 结论：此前 `product_folder_paths` 约 35 秒的全量索引回归没有再次出现；当前
+  热路径的主要固定成本是首个 helper 登录和文档查询，而不是父链 SQL 或子项
+  SQL。后续现场性能投诉必须记录“冷/热连接、搜索、定位、取消、连续切换”分段，
+  才能与 CAXA 原生应用做同口径比较。
+- 验证：全量单测 `432` 项、4 套外部验收 `79` 项、`compileall` 和
+  `git diff --check` 全部通过。
+- preview.36：
+  - EXE SHA-256
+    `db3b9560a9b4277b673a35e151b744de9547ecc1cbd4398e69888252a61790d4`
+  - ZIP
+    `outputs/CAXA-Qt6-preview.36-定位同级补全版.zip`
+    SHA-256 `ea35e7cfdf886b42b5d09d9047fbfa0051fd6c1917d3dac026114249641fa911`
+  - 12 秒启动冒烟通过。
+
 ## 3. 真机验证状态矩阵
 
 下表区分**历史版本已在工作机/抓包验证过的功能**与**在 `79e5c28` 修改后仍待工作机小批验证的内容**：
@@ -1060,7 +1097,7 @@
 | 自动覆盖更新器（`update_checker.py`） | 已在 `v1.2.0+` Release 链验证思路 | **待回归确认** | 本轮加固了 HTTPS 校验与替换失败回滚；待下一正式 Release 实测 |
 | **Qt6 设计树、名称搜索与取消** | 2026-12-01 已在公司 CAXA 客户端完成只读验证 | **功能完成，待业务现场小批验收** | 名称搜索、`01.10` 子项加载和取消已现场验证；仍需按 [`BUILD_AND_TEST.md`](BUILD_AND_TEST.md) §4.3 完成目录、回退、缓存和反向定位验收 |
 | **重复 Drawing 文件代号回退与名称归一化** | 2026-12-09 已用现场只读数据确认 `drawno` 有值、汇总 `DrawNo` 为空 | **离线夹具完成，待真机升版复测** | 必须用新包验证已有 Drawing 先命中文件代号，再进入“追加新的版次”；取消任务保持待核实且禁止重传 |
-| **PartContext + DesignPath + DesignTreeStore 统一查询架构与重构后 helper** | 尚未真机执行重编后 `caxa_helper.exe`（`06bb619`） | **离线全量通过，待真机首次验证** | 离线 `423` 项单测 + `79` 项外部验收 + Qt6 离屏冒烟全通（已收口目录快照保留、`AMBIGUOUS`/`INCOMPLETE`、section TTL/LRU 与 `navigate()` 委托）；须按 [`BUILD_AND_TEST.md`](BUILD_AND_TEST.md) §4.4 `U0–U22` 在工作机实测 `part_basic_by_id`、三态 `reference`、`AMBIGUOUS` 保护与瞬态重建 `session_generation` 递增 |
+| **PartContext + DesignPath + DesignTreeStore 统一查询架构与重构后 helper** | 本机真实 CAXA 已完成 `01.21.01.V1-01-14` 只读热路径分段复测 | **核心热路径通过，待业务现场验收** | `432` 项单测 + `79` 项外部验收 + `compileall` 全通；登录后搜索约 `69ms`、basic+documents 约 `164ms`、装配上下文约 `44ms`，冷登录约 `1.9s`；须按 [`BUILD_AND_TEST.md`](BUILD_AND_TEST.md) §4.4 `U0–U26` 完成现场连续切换、取消、上传锚点与定位同级展示验收 |
 
 ---
 

@@ -9,6 +9,7 @@ from design_tree import (
     DesignTreeStore,
     ROOT_NODE_ID,
     folder_node_id,
+    part_node_id,
     product_node_id,
 )
 from part_context import (
@@ -186,6 +187,7 @@ class DesignTreeLoader:
         *,
         page_limit: int = 200,
         max_pages: int = 500,
+        required_child_node_id: str = "",
         on_page: Callable[[int, tuple[PathEdge, ...]], None] | None = None,
         token: CancellationToken | None = None,
         priority: RequestPriority = RequestPriority.INTERACTIVE,
@@ -345,6 +347,35 @@ class DesignTreeLoader:
                 freshness=FreshnessState.STALE,
                 warnings=tuple(dict.fromkeys(warnings)),
                 errors=tuple(dict.fromkeys(errors)),
+                timing_ms=elapsed,
+                observed_at=time.time(),
+                session_generation=last_gen,
+                total_count=total_count,
+            )
+
+        if required_child_node_id and not any(
+            part_node_id(
+                parent_node_id,
+                edge.child_id,
+                link_id=edge.link_id,
+                link_class_id=edge.link_class_id,
+            )
+            == required_child_node_id
+            for edge in collected
+        ):
+            self._store.abort_children_generation(
+                parent_node_id, gen, mark_stale=True
+            )
+            return ReadResult(
+                value=tuple(collected),
+                state=ReadState.PARTIAL,
+                source="+".join(dict.fromkeys(sources)),
+                complete=False,
+                freshness=FreshnessState.STALE,
+                warnings=tuple(dict.fromkeys(warnings)),
+                errors=(
+                    "父级直接子项结果未包含刚定位的目标节点，已保留旧路径骨架",
+                ),
                 timing_ms=elapsed,
                 observed_at=time.time(),
                 session_generation=last_gen,

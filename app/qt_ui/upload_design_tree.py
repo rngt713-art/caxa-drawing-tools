@@ -26,6 +26,7 @@ from part_context import (
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QBrush, QColor, QFont
 from PySide6.QtWidgets import (
+    QAbstractItemView,
     QDialog,
     QFrame,
     QHBoxLayout,
@@ -1542,7 +1543,13 @@ class UploadDesignTreePanel(QFrame):
         self._remove_load_more(parent)
         self._load_network_children(parent)
 
-    def _load_network_children(self, item: QTreeWidgetItem) -> None:
+    def _load_network_children(
+        self,
+        item: QTreeWidgetItem,
+        *,
+        select_node_id: str = "",
+        select_planned_id: str = "",
+    ) -> None:
         row = item.data(0, Qt.ItemDataRole.UserRole)
         if not isinstance(row, dict) or row.get("cycle") or row.get("planned"):
             return
@@ -1596,6 +1603,7 @@ class UploadDesignTreePanel(QFrame):
                 res = loader.load_part_children(
                     node_id,
                     part_id,
+                    required_child_node_id=select_node_id,
                     token=token,
                     priority=RequestPriority.INTERACTIVE,
                 )
@@ -1629,8 +1637,29 @@ class UploadDesignTreePanel(QFrame):
             if current is not None:
                 if updated_row is not None:
                     current.setData(0, Qt.ItemDataRole.UserRole, updated_row)
+                if select_node_id and not any(
+                    str(child.get("node_id") or "") == select_node_id
+                    for child in cached_children
+                ):
+                    self.status_label.setText(
+                        "已定位目标，但父级直接子项中未找到该节点；保留路径骨架。"
+                    )
+                    return
                 self._mount_children(current, cached_children)
                 current.setExpanded(True)
+                selected = (
+                    self._planned_items_by_id.get(select_planned_id)
+                    if select_planned_id
+                    else None
+                )
+                if selected is None:
+                    selected = self._nodes.get(select_node_id)
+                if selected is not None:
+                    self.design_tree.setCurrentItem(selected)
+                    self.design_tree.scrollToItem(
+                        selected,
+                        QAbstractItemView.ScrollHint.PositionAtCenter,
+                    )
             if kind == "part":
                 self.status_label.setText("已加载 %d 个直接子项。" % len(cached_children))
             else:
@@ -2234,6 +2263,28 @@ class UploadDesignTreePanel(QFrame):
         )
         if selected is not None:
             self.locate_status_label.setText(status_prefix)
+            context_target = self._nodes.get(resolved_node_id) or selected
+            parent = context_target.parent()
+            parent_row = (
+                parent.data(0, Qt.ItemDataRole.UserRole)
+                if parent is not None
+                else None
+            )
+            if (
+                isinstance(parent_row, dict)
+                and not parent_row.get("planned")
+                and parent_row.get("kind") in ("folder", "product", "part")
+                and str(parent_row.get("children_state") or "unknown")
+                != "complete"
+            ):
+                # Path skeletons deliberately contain only the selected chain.
+                # Finish the locate by hydrating its parent and preserving the
+                # selection so the visible result matches a normal expansion.
+                self._load_network_children(
+                    parent,
+                    select_node_id=resolved_node_id,
+                    select_planned_id=select_planned_id,
+                )
         else:
             self.locate_status_label.setText(
                 "已读取 CAXA 路径，但未能在树视图挂载节点：%s" % label

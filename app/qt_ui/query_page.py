@@ -2243,6 +2243,8 @@ class QtQueryPage(QWidget):
     def _load_design_network_children(
         self,
         item: QTreeWidgetItem,
+        *,
+        select_node_id: str = "",
     ) -> None:
         row = item.data(0, Qt.ItemDataRole.UserRole)
         if not isinstance(row, dict) or row.get("cycle"):
@@ -2299,6 +2301,7 @@ class QtQueryPage(QWidget):
                     node_id,
                     part_id,
                     page_limit=200,
+                    required_child_node_id=select_node_id,
                     token=token,
                     priority=RequestPriority.INTERACTIVE,
                 )
@@ -2325,8 +2328,25 @@ class QtQueryPage(QWidget):
             if current is not None:
                 if updated_row is not None:
                     current.setData(0, Qt.ItemDataRole.UserRole, updated_row)
+                if select_node_id and not any(
+                    str(child.get("node_id") or "") == select_node_id
+                    for child in cached_children
+                ):
+                    self._design_loading = False
+                    self._update_design_busy_ui()
+                    self.design_status_label.setText(
+                        "已定位目标，但父级直接子项中未找到该节点；保留路径骨架。"
+                    )
+                    return
                 self._mount_design_children(current, cached_children)
                 current.setExpanded(True)
+                selected = self._design_nodes.get(select_node_id)
+                if selected is not None:
+                    self.design_tree.setCurrentItem(selected)
+                    self.design_tree.scrollToItem(
+                        selected,
+                        QAbstractItemView.ScrollHint.PositionAtCenter,
+                    )
             self._design_loading = False
             self._update_design_busy_ui()
             via_sql = "通过 CAXA 只读数据库" if "readonly" in str(source) else ""
@@ -2636,6 +2656,20 @@ class QtQueryPage(QWidget):
                 or target.text(0)
             )
         )
+        parent = target.parent()
+        if parent is None:
+            return
+        parent_row = parent.data(0, Qt.ItemDataRole.UserRole)
+        if not isinstance(parent_row, dict):
+            return
+        if parent_row.get("kind") not in ("folder", "product", "part"):
+            return
+        if str(parent_row.get("children_state") or "unknown") == "complete":
+            return
+        # Locator intentionally writes only the target path skeleton. Once the
+        # target is selected, hydrate its parent so the user sees the same full
+        # sibling set as a normal design-tree expansion.
+        self._load_design_network_children(parent, select_node_id=node_id)
 
     def _set_initial_pane_split(self) -> None:
         if self._pane_initialized:

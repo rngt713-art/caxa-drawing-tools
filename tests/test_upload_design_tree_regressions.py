@@ -820,6 +820,136 @@ class UploadDesignTreeRegressionTests(unittest.TestCase):
         self.assertIn(("product_root_parts_read", 101), self.service.calls)
         self.assertIn(("products_in_folder_read", self.folder), self.service.calls)
 
+    def test_locate_hydrates_target_parent_siblings_and_keeps_selection(self):
+        child_code = "01.10.0007"
+        sibling_code = "01.10.0008"
+        child_id = 77
+        sibling_id = 78
+        prod_ref = ProductRef(
+            101, "PRODUCT-101", "试验产品", folder_paths=(self.folder,)
+        )
+        self.service.basics_by_id[child_id] = PartBasic(
+            part_id=child_id, identity=child_code, name="冷缓存子件"
+        )
+        self.service.products_by_part[child_id] = [prod_ref]
+        self.service.parents_by_id[child_id] = [
+            PathEdge(
+                parent_kind="part",
+                parent_id=self.root_part_id,
+                child_kind="part",
+                child_id=child_id,
+                reference_state=ReferenceState.OWNER,
+                link_class_id=1037,
+                link_id=901,
+                parent_identity=self.machine,
+                parent_name="试验整机",
+                child_identity=child_code,
+                child_name="冷缓存子件",
+            )
+        ]
+        self.service.children_by_id[self.root_part_id] = [
+            PathEdge(
+                parent_kind="part",
+                parent_id=self.root_part_id,
+                child_kind="part",
+                child_id=child_id,
+                reference_state=ReferenceState.OWNER,
+                link_class_id=1037,
+                link_id=901,
+                child_identity=child_code,
+                child_name="冷缓存子件",
+            ),
+            PathEdge(
+                parent_kind="part",
+                parent_id=self.root_part_id,
+                child_kind="part",
+                child_id=sibling_id,
+                reference_state=ReferenceState.OWNER,
+                link_class_id=1037,
+                link_id=902,
+                child_identity=sibling_code,
+                child_name="同级子件",
+            ),
+        ]
+        self.service.parents_by_id[self.root_part_id] = []
+        self.service.products_by_part[self.root_part_id] = [prod_ref]
+        self.service.root_parts_by_product[101] = [
+            PathEdge(
+                parent_kind="product",
+                parent_id=101,
+                child_kind="part",
+                child_id=self.root_part_id,
+                reference_state=ReferenceState.OWNER,
+                link_class_id=1012,
+                link_id=801,
+                parent_identity="PRODUCT-101",
+                parent_name="试验产品",
+                child_identity=self.machine,
+                child_name="试验整机",
+            )
+        ]
+        self.service.products_by_folder[self.folder] = [prod_ref]
+        item = {
+            "code": child_code,
+            "name": "冷缓存子件",
+            "kind": "component",
+            "prechecked": True,
+            "existing_original": True,
+        }
+        with patch.object(
+            upload_design_tree, "run_in_daemon", side_effect=self._run_inline
+        ):
+            self.panel.locate_upload_target(
+                child_code,
+                [item],
+                [],
+                {child_code: {"object_id": child_id}},
+            )
+
+        target_current = self.panel.design_tree.currentItem()
+        self.assertIsNotNone(target_current)
+        self.assertTrue(
+            any(
+                (row.data(0, Qt.ItemDataRole.UserRole) or {}).get("object_id")
+                == child_id
+                for row in (
+                    target_current,
+                    target_current.parent(),
+                )
+                if row is not None
+            )
+        )
+        root_items = self.cache.find_part_nodes(self.root_part_id)
+        self.assertTrue(root_items)
+        root_item = self.panel._nodes.get(root_items[0]["node_id"])
+        self.assertIsNotNone(root_item)
+        sibling_identities = {
+            (
+                root_item.child(index).data(0, Qt.ItemDataRole.UserRole)
+                or {}
+            ).get("identity")
+            for index in range(root_item.childCount())
+        }
+        self.assertTrue(
+            {child_code, sibling_code}.issubset(sibling_identities),
+            msg=(
+                "root_children="
+                + repr(sorted(str(v) for v in sibling_identities))
+                + " current="
+                + repr(
+                    (
+                        target_current.data(0, Qt.ItemDataRole.UserRole)
+                        or {}
+                    ).get("identity")
+                    if target_current is not None
+                    else None
+                )
+                + " status="
+                + self.panel.locate_status_label.text()
+            ),
+        )
+        self.assertIn(("part_children_read", self.root_part_id), self.service.calls)
+
     def test_ambiguous_multi_folder_never_blindly_picks_first(self):
         target_code = "01.10.0099"
         target_id = 99
