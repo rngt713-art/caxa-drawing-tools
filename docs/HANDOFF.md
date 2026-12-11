@@ -78,6 +78,11 @@
   分发 ZIP `outputs/CAXA-Qt6-preview.34-PartContext重构版.zip`
   SHA-256 `4b217905f00a1b294df4db95d1350e3724db0e65476a6986c5772569eba287fa`；
   12 秒启动冒烟通过。
+- 搜索结果定位性能与 `(未命名)` 节点修复后已重建 preview.35：
+  `outputs/release-v1.4.0-qt6-preview.35/CAXA-Drawing-Uploader-Qt6-Preview.exe`
+  SHA-256 `615a7b83346c96218a0ce129be09035ae3a07b4cfed9e3b286375cba5c87d603`；
+  ZIP `outputs/CAXA-Qt6-preview.35-搜索结果定位修复版.zip`
+  SHA-256 `1bb2900904fc55daab7ae09443e76d75090183bb2b4b20c880871db10210660c`。
 - Tk 与 Qt 查询页、单图升版预览均已支持 PDF 多页翻页、左右旋转 90°、
   适应窗口、100%/加减缩放、`Ctrl+滚轮` 和拖拽，不再只显示第一页。
 - preview.32 已重建并通过 12 秒启动冒烟：
@@ -108,8 +113,9 @@
   section force refresh、TTL/LRU 和写后失效均已补强。
 - 查询顶部搜索先显示 basic + documents，再后台加载 products、owner chain 和
   children；owner chain 发现的 Product 会回填 products section。
-- 最新验证基线为 `428` 项单测、`79` 项外部验收、`compileall`、helper 依赖
-  PlanOnly 和真实 CAXA 只读探针通过；下一步只做工作机小批真机验收。
+- 最新验证基线为 `430` 项单测、`79` 项外部验收、`compileall`、helper 依赖
+  PlanOnly 和真实 CAXA 只读探针通过；`01.62.15.1690` 定位约 21ms，下一步只做
+  工作机小批真机验收。
 - 详细设计与验收仍见 [`IMPLEMENTATION.md`](IMPLEMENTATION.md) §15、
   [`BUILD_AND_TEST.md`](BUILD_AND_TEST.md) §4.4。
 

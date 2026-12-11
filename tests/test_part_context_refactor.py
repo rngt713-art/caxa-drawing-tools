@@ -169,6 +169,90 @@ class FakePort:
 
 
 class PartContextRefactorTests(unittest.TestCase):
+    def test_path_skeleton_uses_chain_names_when_parent_edges_lack_child_names(self):
+        with _support.temp_dir("dt_path_names_") as root:
+            store = design_tree.DesignTreeCache(
+                os.path.join(root, "tree.sqlite3"),
+                account_key="192.0.2.1|8900|user1",
+            )
+            target = store.upsert_path_skeleton(
+                folder_path="通用件",
+                product={"product_id": 1, "product_identity": "01", "product_name": "通用件"},
+                chain_nodes=[
+                    {"object_id": 41, "identity": "01.62", "name": "标准件"},
+                    {"object_id": 6760, "identity": "01.62.15", "name": "全螺纹螺柱"},
+                    {
+                        "object_id": 6713,
+                        "identity": "01.62.15.1690",
+                        "name": "全螺纹螺柱",
+                    },
+                ],
+                edges=[
+                    PathEdge(
+                        "product",
+                        1,
+                        "part",
+                        41,
+                        ReferenceState.OWNER,
+                        1012,
+                        35,
+                    ),
+                    PathEdge(
+                        "part",
+                        41,
+                        "part",
+                        6760,
+                        ReferenceState.OWNER,
+                        1037,
+                        9972,
+                    ),
+                    PathEdge(
+                        "part",
+                        6760,
+                        "part",
+                        6713,
+                        ReferenceState.OWNER,
+                        1037,
+                        9973,
+                    ),
+                ],
+            )
+            self.assertTrue(target)
+            target_node = store.node(target)
+            self.assertEqual(target_node["object_id"], 6713)
+            self.assertEqual(target_node["identity"], "01.62.15.1690")
+            self.assertEqual(target_node["name"], "全螺纹螺柱")
+            ancestor_names = {
+                int(row["object_id"]): (row["identity"], row["name"])
+                for row in store.ancestor_path(target)
+                if row["kind"] == "part"
+            }
+            self.assertEqual(ancestor_names[6760], ("01.62.15", "全螺纹螺柱"))
+            self.assertEqual(ancestor_names[41], ("01.62", "标准件"))
+
+    def test_display_locator_uses_stale_folder_snapshot_without_full_reindex(self):
+        with _support.temp_dir("dt_stale_folders_") as root:
+            store = design_tree.DesignTreeCache(
+                os.path.join(root, "tree.sqlite3"),
+                account_key="192.0.2.1|8900|user1",
+            )
+            store.replace_skeleton(
+                [{"object_id": 1, "name": "通用件", "path": "通用件"}],
+                [],
+            )
+            store.mark_folders_stale(error="stale", source="test")
+            port = FakePort()
+            locator = DesignTreeLocator(
+                PartContextResolver(port),
+                DesignTreeLoader(port, store),
+                store,
+            )
+            ok, warnings, errors = locator._ensure_folders_loaded()
+            self.assertTrue(ok)
+            self.assertTrue(warnings)
+            self.assertFalse(errors)
+            self.assertFalse(any(name == "folders" for name, _ in port.calls))
+
     def test_owner_chain_discovers_product_into_products_section(self):
         port = FakePort()
         port.basics[100] = ReadResult(
@@ -704,7 +788,8 @@ class PartContextRefactorTests(unittest.TestCase):
             self.assertEqual(folder_paths, {"S1", "S2"})
             self.assertEqual(store.node(design_tree.ROOT_NODE_ID)["freshness"], "stale")
 
-            # Next locator check with force=False must NOT trust the stale root
+            # Display locator may use the existing rooted folder snapshot without
+            # synchronously rebuilding the full CAXA folder index.
             port.calls.clear()
             port.folders_result = ReadResult(
                 value=(
@@ -719,6 +804,11 @@ class PartContextRefactorTests(unittest.TestCase):
             )
             res = locator.locate(intent=PathIntent.FOLDER, folder_path="S2", prefer_cache=True)
             self.assertEqual(res.state, PathState.RESOLVED)
+            self.assertFalse(any(name == "folders" for name, _ in port.calls))
+
+            # Explicit/upload-anchor refresh still rebuilds the stale index.
+            ok, _warnings, _errors = locator._ensure_folders_loaded(force=True)
+            self.assertTrue(ok)
             self.assertTrue(any(name == "folders" for name, _ in port.calls))
 
     def test_incomplete_index_or_root_verification_refuses_resolved_without_explicit_hint(self):

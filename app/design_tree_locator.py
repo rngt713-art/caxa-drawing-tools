@@ -155,6 +155,16 @@ class DesignTreeLocator:
         )
         if existing and not force and root_ready:
             return (True, (), ())
+        if existing and not force:
+            # Display-only locators may use an existing rooted snapshot while a
+            # refresh happens elsewhere. Blocking every locate on a full CAXA
+            # ProductFolder index adds tens of seconds and is unnecessary for a
+            # path whose canonical folder/product membership is still checked.
+            return (
+                True,
+                ("目录缓存已过期，当前使用既有根链定位；应刷新设计树目录",),
+                (),
+            )
         res = self._loader.load_folders(
             force_refresh=force or (bool(existing) and not root_ready),
             token=token,
@@ -1000,6 +1010,7 @@ class DesignTreeLocator:
             )
 
         owner_folder_products_cache: dict[str, Any] = {}
+        cached_product_folder_keys: set[str] = set()
         for prod in candidate_products:
             # Verify Product-Part root link identity & canonical folder path
             root_parts_res = self._resolver.port.product_root_parts_read(
@@ -1035,6 +1046,30 @@ class DesignTreeLocator:
                 nfp = normalize_folder_path(fp)
                 if nfp and nfp not in raw_folders:
                     raw_folders.append(nfp)
+            if prefer_cache:
+                for product_node in self._store.find_product_nodes(prod.product_id):
+                    ancestors = self._store.ancestor_path(
+                        str(product_node.get("node_id") or "")
+                    )
+                    folder_row = next(
+                        (
+                            row
+                            for row in reversed(ancestors)
+                            if str(row.get("kind") or "") == "folder"
+                        ),
+                        None,
+                    )
+                    if folder_row is None:
+                        continue
+                    cached_path = self._canonical_display_for_folder(
+                        _text(folder_row.get("display_path") or folder_row.get("identity"))
+                    )
+                    if cached_path and cached_path not in raw_folders:
+                        raw_folders.append(cached_path)
+                    if cached_path:
+                        cached_product_folder_keys.add(
+                            folder_path_key(cached_path)
+                        )
             if not raw_folders:
                 pfp_res = self._resolver.port.product_folder_paths_read(
                     prod.product_id,
@@ -1060,15 +1095,26 @@ class DesignTreeLocator:
 
             seen_folder_keys: set[str] = set()
             for candidate_fp in raw_folders:
-                resolved_fp, complete_flag, rw, re_errs = (
-                    self._resolve_canonical_folder(
-                        candidate_fp,
-                        product_id=prod.product_id,
-                        folder_products_cache=owner_folder_products_cache,
-                        token=token,
-                        priority=priority,
+                candidate_key = folder_path_key(candidate_fp)
+                if (
+                    prefer_cache
+                    and candidate_key in cached_product_folder_keys
+                    and self._store.folder_path_exists(candidate_fp)
+                ):
+                    resolved_fp = self._canonical_display_for_folder(candidate_fp)
+                    complete_flag = True
+                    rw = ()
+                    re_errs = ()
+                else:
+                    resolved_fp, complete_flag, rw, re_errs = (
+                        self._resolve_canonical_folder(
+                            candidate_fp,
+                            product_id=prod.product_id,
+                            folder_products_cache=owner_folder_products_cache,
+                            token=token,
+                            priority=priority,
+                        )
                     )
-                )
                 all_warnings.extend(rw)
                 all_errors.extend(re_errs)
                 if "__CANCELLED__" in re_errs:

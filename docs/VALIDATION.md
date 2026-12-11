@@ -1020,6 +1020,31 @@
     SHA-256 `4b217905f00a1b294df4db95d1350e3724db0e65476a6986c5772569eba287fa`
   - 12 秒启动冒烟通过。
 
+### 2.47 2026-12-11 搜索结果设计树定位性能与名称修复
+
+- 现场样本 `01.62.15.1690` 的 owner chain 正确：
+  `01.62 标准件 → 01.62.15 全螺纹螺柱 → 01.62.15.1690 全螺纹螺柱`。
+- 根因一：`part_parents_sql` 只返回父节点信息，edge.child identity/name 为空；
+  `upsert_path_skeleton()` 错误使用 edge 子节点字段，导致新路径节点显示
+  `(未命名)`。现已优先使用 owner-chain 的 chain_nodes 回填 identity/name。
+- 根因二：设计树已有 Product 节点时，Locator 仍调用
+  `product_folder_paths_read()`，触发 helper 全量 ProductFolder path 索引，现场约
+  `34–38s`。现在优先从 SQLite 按 `product_id` 读取 Product 节点及其父目录，
+  缓存命中时不再执行全量路径索引，也不重复 EAP membership 校验。
+- 普通展示定位允许复用 stale 目录根链；上传锚点和显式刷新仍强制实时重建。
+- 现场只读复测（登录完成后）：
+  - 搜索约 `57ms`；
+  - basic / products / owner_chain / children 合计约 `103ms`；
+  - Locator 约 `21ms`；
+  - 路径名称完整，不再出现两个 `(未命名)`。
+- 验证：全量单测 **430 项通过**，`compileall` 通过，外部验收 **79 项全部通过**。
+- preview.35：
+  - EXE SHA-256
+    `615a7b83346c96218a0ce129be09035ae3a07b4cfed9e3b286375cba5c87d603`
+  - ZIP `outputs/CAXA-Qt6-preview.35-搜索结果定位修复版.zip`
+    SHA-256 `1bb2900904fc55daab7ae09443e76d75090183bb2b4b20c880871db10210660c`
+  - 12 秒启动冒烟通过。
+
 ## 3. 真机验证状态矩阵
 
 下表区分**历史版本已在工作机/抓包验证过的功能**与**在 `79e5c28` 修改后仍待工作机小批验证的内容**：

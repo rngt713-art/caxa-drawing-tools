@@ -198,6 +198,7 @@ class DesignTreeStore(Protocol):
     def ancestor_path(self, node_id: str) -> list[dict]: ...
     def folder_path_exists(self, path: str) -> bool: ...
     def find_part_nodes(self, part_id: int) -> list[dict]: ...
+    def find_product_nodes(self, product_id: int) -> list[dict]: ...
     def find_parts_by_identity(self, identity: str) -> list[dict]: ...
     def all_folders(self) -> list[dict]: ...
     def find_product_context_for_node(self, node_id: str) -> dict: ...
@@ -797,6 +798,19 @@ class DesignTreeCache:
                 "SELECT * FROM nodes WHERE kind='part' AND object_id=? "
                 "ORDER BY node_id",
                 (int(part_id),),
+            ).fetchall()
+        return [
+            value
+            for value in (self._row_to_node(row) for row in rows)
+            if value is not None
+        ]
+
+    def find_product_nodes(self, product_id: int) -> list[dict]:
+        with self._connection() as connection:
+            rows = connection.execute(
+                "SELECT * FROM nodes WHERE kind='product' AND object_id=? "
+                "ORDER BY node_id",
+                (int(product_id),),
             ).fetchall()
         return [
             value
@@ -1820,6 +1834,14 @@ class DesignTreeCache:
         now = int(time.time())
         norm_folder = _normalize_folder_path(folder_path)
         chain_list = [dict(n) for n in chain_nodes if isinstance(n, dict)]
+        chain_by_id = {
+            int(node.get("object_id") or 0): (
+                _text(node.get("identity")),
+                _text(node.get("name")),
+            )
+            for node in chain_list
+            if int(node.get("object_id") or 0) > 0
+        }
         edge_list = list(edges)
 
         with self._connection() as connection:
@@ -1980,8 +2002,12 @@ class DesignTreeCache:
                             link_id=edge.link_id,
                             link_class_id=edge.link_class_id,
                         )
-                        c_ident = _text(edge.child_identity)
-                        c_name = _text(edge.child_name)
+                        chain_child = chain_by_id.get(edge.child_id, ("", ""))
+                        c_ident = _text(edge.child_identity) or chain_child[0]
+                        c_name = _text(edge.child_name) or chain_child[1]
+                        parent_chain = chain_by_id.get(edge.parent_id, ("", ""))
+                        p_ident = _text(edge.parent_identity) or parent_chain[0]
+                        p_name = _text(edge.parent_name) or parent_chain[1]
                         self._upsert_node(
                             connection,
                             node_id=child_nid,
@@ -2006,6 +2032,8 @@ class DesignTreeCache:
                                 "reference": parse_optional_bool(
                                     edge.reference_state
                                 ),
+                                "parent_identity": p_ident,
+                                "parent_name": p_name,
                             },
                             now=now,
                             source=source,
