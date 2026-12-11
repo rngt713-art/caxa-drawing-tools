@@ -924,7 +924,11 @@ class UploadDesignTreePanel(QFrame):
         self._preconnect_key = key
 
         def worker():
-            self._service_instance().connect(cfg)
+            service = self._service_instance()
+            service.connect(cfg)
+            service.product_folders_read(
+                priority=RequestPriority.BACKGROUND
+            )
             return key
 
         def done(result):

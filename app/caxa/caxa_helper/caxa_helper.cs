@@ -71,6 +71,8 @@ class CaxaHelper
     static List<object> _productFolderIndexRows;
     static List<object> _productFolderIndexErrors;
     static Dictionary<int, string> _productFolderPathById;
+    static Dictionary<string, int> _productFolderIdByPath;
+    static Dictionary<int, IEAPProductFolderEntity> _productFolderEntityById;
     static double _productFolderIndexBuiltAt = 0;
     static int _productFolderIndexSessionGeneration = 0;
     static readonly Dictionary<int, PartChildrenCursor> _partChildrenCursors =
@@ -847,6 +849,8 @@ class CaxaHelper
         _productFolderIndexRows = null;
         _productFolderIndexErrors = null;
         _productFolderPathById = null;
+        _productFolderIdByPath = null;
+        _productFolderEntityById = null;
         _productFolderIndexBuiltAt = 0;
         _productFolderIndexSessionGeneration = 0;
         try
@@ -883,6 +887,8 @@ class CaxaHelper
         _productFolderIndexRows = null;
         _productFolderIndexErrors = null;
         _productFolderPathById = null;
+        _productFolderIdByPath = null;
+        _productFolderEntityById = null;
         _productFolderIndexBuiltAt = 0;
         _productFolderIndexSessionGeneration = 0;
         ClearPartChildrenCursors();
@@ -1005,9 +1011,33 @@ class CaxaHelper
         {
             return Err("folder_path is required");
         }
+        string normalizedRequestedPath = NormalizeProductFolderPath(
+            requestedPath);
         string matchedPath = null;
-        IEAPProductFolderEntity folder = FindProductFolderRecursive(
-            requestedPath, out matchedPath);
+        IEAPProductFolderEntity folder = null;
+        if (_productFolderIdByPath == null ||
+            _productFolderEntityById == null)
+            EnsureSeriesFolderIndex();
+        int cachedFolderId;
+        IEAPProductFolderEntity cachedFolder = null;
+        if (_productFolderIdByPath != null &&
+            _productFolderEntityById != null &&
+            _productFolderIdByPath.TryGetValue(
+                normalizedRequestedPath, out cachedFolderId))
+        {
+            _productFolderEntityById.TryGetValue(
+                cachedFolderId, out cachedFolder);
+        }
+        if (cachedFolder != null)
+        {
+            folder = cachedFolder;
+            matchedPath = normalizedRequestedPath;
+        }
+        else
+        {
+            folder = FindProductFolderRecursive(
+                requestedPath, out matchedPath);
+        }
         if (folder == null)
         {
             return Err("product folder not found: " + requestedPath);
@@ -1276,12 +1306,17 @@ class CaxaHelper
         _productFolderIndexRows = new List<object>();
         _productFolderIndexErrors = new List<object>();
         _productFolderPathById = new Dictionary<int, string>();
+        _productFolderIdByPath = new Dictionary<string, int>(
+            StringComparer.OrdinalIgnoreCase);
+        _productFolderEntityById =
+            new Dictionary<int, IEAPProductFolderEntity>();
         foreach (var root in _svc.GetAllRootProductFolders() ??
                  new IEAPProductFolderEntity[0])
         {
             IndexSeriesFolder(
                 root, "", new List<string>(), _productFolderIndexRows,
-                _productFolderIndexErrors, _productFolderPathById);
+                _productFolderIndexErrors, _productFolderPathById,
+                _productFolderIdByPath, _productFolderEntityById);
         }
     }
 
@@ -1303,13 +1338,18 @@ class CaxaHelper
         var rows = new List<object>();
         errors = new List<object>();
         var pathById = new Dictionary<int, string>();
+        var idByPath = new Dictionary<string, int>(
+            StringComparer.OrdinalIgnoreCase);
+        var entityById =
+            new Dictionary<int, IEAPProductFolderEntity>();
         try
         {
             foreach (var root in _svc.GetAllRootProductFolders() ??
                      new IEAPProductFolderEntity[0])
             {
                 IndexSeriesFolder(
-                    root, "", new List<string>(), rows, errors, pathById);
+                    root, "", new List<string>(), rows, errors, pathById,
+                    idByPath, entityById);
             }
         }
         catch (Exception ex)
@@ -1327,6 +1367,8 @@ class CaxaHelper
         _productFolderIndexSessionGeneration = _helperSessionGeneration;
         _productFolderIndexRows = errors.Count == 0 ? rows : null;
         _productFolderPathById = errors.Count == 0 ? pathById : null;
+        _productFolderIdByPath = errors.Count == 0 ? idByPath : null;
+        _productFolderEntityById = errors.Count == 0 ? entityById : null;
         return rows;
     }
 
@@ -1336,12 +1378,18 @@ class CaxaHelper
         List<string> parentNames,
         List<object> rows,
         List<object> errors,
-        Dictionary<int, string> pathById = null)
+        Dictionary<int, string> pathById = null,
+        Dictionary<string, int> idByPath = null,
+        Dictionary<int, IEAPProductFolderEntity> entityById = null)
     {
         if (folder == null) return;
         string path = NormalizeProductFolderPath(parentPath + "/" + folder.Name);
         if (pathById != null && folder.ObjectID > 0)
             pathById[folder.ObjectID] = path;
+        if (idByPath != null && !string.IsNullOrEmpty(path))
+            idByPath[path] = folder.ObjectID;
+        if (entityById != null && folder.ObjectID > 0)
+            entityById[folder.ObjectID] = folder;
         var names = new List<string>(parentNames);
         names.Add(Convert.ToString(folder.Name));
         rows.Add(new Dictionary<string, object>
@@ -1360,7 +1408,8 @@ class CaxaHelper
                      new IEAPProductFolderEntity[0])
             {
                 IndexSeriesFolder(
-                    child, path, names, rows, errors, pathById);
+                    child, path, names, rows, errors, pathById,
+                    idByPath, entityById);
             }
         }
         catch (Exception ex)

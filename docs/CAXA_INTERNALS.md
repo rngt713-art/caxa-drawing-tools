@@ -346,3 +346,7 @@ EAP SDK 中对应的只读能力：
    `folder_id -> canonical path`，再按目标 Product 的
    `RelatedProductFolders()` 返回完整路径。禁止把只有叶子名的短路径
    （如 `V1`）直接当作唯一设计树路径；短路径仍须经过完整路径消歧。
+7. **ProductFolder 展开对象缓存**：`product_folder_index` 构建目录骨架时同时
+   保存 canonical path、folder ID 和 `IEAPProductFolderEntity`。之后
+   `products_in_folder` 直接复用对象读取 `RelatedProducts`；禁止每次点击都从
+   全部根目录执行 `FindProductFolderRecursive()`。

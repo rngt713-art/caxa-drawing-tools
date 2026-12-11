@@ -211,6 +211,7 @@ app/
 1. **Part 优先免扫全库**：已有 `03` 整机不再加载全库上千个 Product 索引，直接精确查 Part。
 2. **会话内索引与回读缓存**：helper 在单次连接会话中缓存 `product_folder_index` 与 `product_folder_paths`；每轮关系补齐回读内缓存节点查重但不跨轮缓存关系证据（保障每次回读真实有效）。
 3. **单次长连接复用**：同批上传与后续回读尽量复用同一登录进程，只在出现 `EAP` 会话不可逆故障或显式超时时才重建 helper 进程。
+4. **ProductFolder 对象复用**：会话首次目录索引同时缓存 canonical path、folder ID 和 ProductFolder 对象；目录展开直接枚举缓存对象的 `RelatedProducts`，避免每次从根目录递归查找。查询页与上传页预连接会后台构建该映射。
 
 ## 9. 图纸与装配关系查询标签页（已实现）
 

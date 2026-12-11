@@ -188,6 +188,24 @@
   SHA-256 `bfb2218d152c166ea683da9125ff63bc4a961e441f58330e610f1a72fae94d95`；
   12 秒启动冒烟通过。
 
+### 2026-12-11 ProductFolder 展开对象缓存与 preview.40
+
+- 现场 OF 系列首次展开约 `200–300ms`。实测旧 helper 在目录索引完成后仍需
+  `153ms`，根因是每次点击都从全部根目录递归查找目标 ProductFolder。
+- `product_folder_index` 现在同时缓存 canonical path、folder ID 和
+  ProductFolder 对象；`products_in_folder` 直接复用对象读取
+  `RelatedProducts`。查询页和上传页预连接会后台执行一次目录索引预热。
+- 最终复测：首次目录索引约 `2s`；索引完成后 OF 系列直接读取
+  `10.0–10.3ms`，含 SQLite 提交的 Loader 约 `17ms`。
+- Helper 源码 SHA-256
+  `7ea5835cf2686e4418ab3de1ad5a953b94ff604748d9b8f8aee16a953418ac37`；
+  EXE `dc2f9bc05fc6377628e62b07e0d2c035f4af59f91bdb42992bb8d996b74ac534`。
+- preview.40 EXE SHA-256
+  `f75180658c8a4812f922bbc46bb443bad7abcf0bcee557bea799fe7c3f32439e`；
+  ZIP `outputs/CAXA-Qt6-preview.40-ProductFolder毫秒展开版.zip`
+  SHA-256 `971334ed91dea4e1f4d7bf35f1f232f321fd7d7723aa91fb2cad3a5cd3def18a`；
+  12 秒启动冒烟通过。
+
 ### 远端新增修复 `22a2c30`
 
 - 远端确认同一图纸重复写入多版次的根因是旧版

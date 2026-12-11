@@ -1153,6 +1153,36 @@
     SHA-256 `bfb2218d152c166ea683da9125ff63bc4a961e441f58330e610f1a72fae94d95`
   - 12 秒启动冒烟通过。
 
+### 2.51 2026-12-11 ProductFolder 首次展开从递归查找改为对象复用
+
+- 现场反馈空缓存 `productfolder`（如 `OF系列`）点击有 `200–300ms` 延迟。独立
+  helper 探针复测：旧实现目录索引完成后，每次
+  `products_in_folder("OF系列")` 仍约 `153ms`；冷会话第一次调用约 `1.95s`。
+- 根因：`product_folder_index` 只返回目录行，没有保留 ProductFolder 对象。
+  `CmdProductsInFolder` 每次都调用 `FindProductFolderRecursive()` 从全部根目录
+  查找目标，再读取 `RelatedProducts`。
+- 修复：目录索引同时缓存 `folder_id → ProductFolder 对象` 和
+  `canonical path → folder_id`；`products_in_folder` 优先直接复用对象，只枚举
+  该目录的直接 Product。替换为同一 canonical path 的 folder 对象后才回退递归
+  查找。
+- 查询页和上传页的 helper 预热在连接后调用一次后台
+  `product_folders_read()`，确保 SQLite 目录行可见前 helper 映射也已建立。
+- 最终真实只读复测：
+  - 首次目录索引约 `2.0s`，属于启动/目录同步预热；
+  - 索引完成后 `OF系列` `products_in_folder` `10.0–10.3ms`；
+  - `DesignTreeLoader.load_folder_products` 含 SQLite 提交约 `17ms`。
+- 验证：全量单测 `434` 项、4 套外部验收 `79` 项、`compileall` 和
+  `git diff --check` 全部通过。
+- Helper 指纹：源码
+  `7ea5835cf2686e4418ab3de1ad5a953b94ff604748d9b8f8aee16a953418ac37`；
+  EXE `dc2f9bc05fc6377628e62b07e0d2c035f4af59f91bdb42992bb8d996b74ac534`。
+- preview.40：
+  - EXE SHA-256
+    `f75180658c8a4812f922bbc46bb443bad7abcf0bcee557bea799fe7c3f32439e`
+  - ZIP `outputs/CAXA-Qt6-preview.40-ProductFolder毫秒展开版.zip`
+    SHA-256 `971334ed91dea4e1f4d7bf35f1f232f321fd7d7723aa91fb2cad3a5cd3def18a`
+  - 12 秒启动冒烟通过。
+
 ## 3. 真机验证状态矩阵
 
 下表区分**历史版本已在工作机/抓包验证过的功能**与**在 `79e5c28` 修改后仍待工作机小批验证的内容**：
@@ -1168,7 +1198,7 @@
 | 自动覆盖更新器（`update_checker.py`） | 已在 `v1.2.0+` Release 链验证思路 | **待回归确认** | 本轮加固了 HTTPS 校验与替换失败回滚；待下一正式 Release 实测 |
 | **Qt6 设计树、名称搜索与取消** | 2026-12-01 已在公司 CAXA 客户端完成只读验证 | **功能完成，待业务现场小批验收** | 名称搜索、`01.10` 子项加载和取消已现场验证；仍需按 [`BUILD_AND_TEST.md`](BUILD_AND_TEST.md) §4.3 完成目录、回退、缓存和反向定位验收 |
 | **重复 Drawing 文件代号回退与名称归一化** | 2026-12-09 已用现场只读数据确认 `drawno` 有值、汇总 `DrawNo` 为空 | **离线夹具完成，待真机升版复测** | 必须用新包验证已有 Drawing 先命中文件代号，再进入“追加新的版次”；取消任务保持待核实且禁止重传 |
-| **PartContext + DesignPath + DesignTreeStore 统一查询架构与重构后 helper** | 本机真实 CAXA 已完成热路径、空缓存 `V1311011-02` 和搜索上下文复用定位复测 | **空缓存定位、逐级加载与上下文复用通过，待业务现场验收** | `434` 项单测 + `79` 项外部验收 + `compileall` 全通；预热完成后查询动作约 `0.84s`，其中上下文定位 `11ms` 且零数据库命令，全路径各级均 `complete`；须按 [`BUILD_AND_TEST.md`](BUILD_AND_TEST.md) §4.4 `U0–U28` 完成现场连续切换、取消、上传锚点和跨账号验收 |
+| **PartContext + DesignPath + DesignTreeStore 统一查询架构与重构后 helper** | 本机真实 CAXA 已完成热路径、空缓存 Part、Locator 上下文复用和 OF 目录展开复测 | **空缓存定位、逐级加载、上下文复用与目录毫秒展开通过，待业务现场验收** | `434` 项单测 + `79` 项外部验收 + `compileall` 全通；预热完成后查询动作约 `0.8s`，OF 目录展开约 `10–17ms`；须按 [`BUILD_AND_TEST.md`](BUILD_AND_TEST.md) §4.4 `U0–U29` 完成现场连续切换、取消、上传锚点和跨账号验收 |
 
 ---
 

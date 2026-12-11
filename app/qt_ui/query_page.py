@@ -2993,7 +2993,15 @@ class QtQueryPage(QWidget):
         self._preconnect_started_key = key
 
         def _preconnect():
-            self._service_instance().connect(settings)
+            service = self._service_instance()
+            service.connect(settings)
+            # Build the helper-side ProductFolder object/path cache now. The
+            # design-tree rows may already come from SQLite, so relying on the
+            # tree sync alone can leave the first folder expand on the slow
+            # recursive EAP fallback.
+            service.product_folders_read(
+                priority=RequestPriority.BACKGROUND
+            )
             return key
 
         run_in_daemon(

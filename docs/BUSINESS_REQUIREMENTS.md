@@ -360,6 +360,9 @@
 
 - 首屏只读取并缓存 ProductFolder 层级；不得在启动时扫描全部 Product。
 - 展开 ProductFolder 时才读取该目录的直接 Product。
+- ProductFolder 索引构建时必须同时缓存 `path → ProductFolder 对象`。用户展开
+  目录时直接复用该对象读取直接 Product，不得从全部根目录重新递归查找；查询页
+  和上传页的 helper 预热应在目录树可点击前完成该映射。
 - 展开 Product 时才读取该产品的直接根零件。
 - 展开 Part 时才读取该零件的直接子项；子项必须标明归属或借用。
 - 网络读取全部在后台线程执行，不得冻结 Qt 主界面。
