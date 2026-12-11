@@ -81,6 +81,7 @@ class DesignTreeLocator:
         folder_path: str = "",
         hints: dict[str, Any] | None = None,
         context: PartContext | None = None,
+        parent_context: PartContext | None = None,
         prefer_cache: bool = True,
         token: CancellationToken | None = None,
         priority: RequestPriority = RequestPriority.INTERACTIVE,
@@ -115,6 +116,7 @@ class DesignTreeLocator:
                 _int_id(part_id),
                 expected_identity=expected_identity,
                 hints=hint_map,
+                parent_context=parent_context,
                 prefer_cache=prefer_cache,
                 token=token,
                 priority=priority,
@@ -898,6 +900,7 @@ class DesignTreeLocator:
         *,
         expected_identity: str,
         hints: dict[str, Any],
+        parent_context: PartContext | None = None,
         prefer_cache: bool,
         token: CancellationToken | None,
         priority: RequestPriority,
@@ -958,6 +961,83 @@ class DesignTreeLocator:
                     candidates=tuple(matches),
                 )
 
+        if (
+            parent_context is not None
+            and parent_context.children.is_usable()
+            and parent_context.children.complete
+        ):
+            context_parent_id = int(parent_context.ref.part_id or 0)
+            if parent_part_id <= 0:
+                parent_part_id = context_parent_id
+            if context_parent_id == parent_part_id:
+                parent_loc = self._locate_owner_from_context(
+                    parent_context,
+                    expected_identity=parent_context.ref.identity,
+                )
+                context_edges = tuple(parent_context.children.value or ())
+                if (
+                    parent_loc.state == PathState.RESOLVED
+                    and parent_loc.design_path is not None
+                ):
+                    context_warnings = list(parent_context.children.warnings)
+                    if parent_context.children.freshness != FreshnessState.FRESH:
+                        context_warnings.append(
+                            "复用已验证的父件借用关系快照，当前标记为 %s"
+                            % parent_context.children.freshness.value
+                        )
+                    matched_edges = [
+                        edge
+                        for edge in context_edges
+                        if edge.child_id == part_id
+                        and edge.reference_state == ReferenceState.BORROW
+                        and (
+                            link_id_hint <= 0
+                            or edge.link_id == link_id_hint
+                        )
+                    ]
+                    if len(matched_edges) == 1:
+                        chosen_edge = matched_edges[0]
+                        if (
+                            expected_identity
+                            and chosen_edge.child_identity
+                            and chosen_edge.child_identity.casefold()
+                            != expected_identity.strip().casefold()
+                        ):
+                            return LocateResult(
+                                state=PathState.INCOMPLETE,
+                                intent=PathIntent.BORROW_DISPLAY,
+                                warnings=tuple(
+                                    dict.fromkeys(context_warnings)
+                                ),
+                                errors=("借用子件图号与预期不一致",),
+                            )
+                        design_path = self._append_borrow_edge(
+                            parent_loc.design_path, chosen_edge
+                        )
+                        return LocateResult(
+                            state=PathState.RESOLVED,
+                            intent=PathIntent.BORROW_DISPLAY,
+                            design_path=design_path,
+                            node_id=design_path.target_node_id,
+                            warnings=tuple(
+                                dict.fromkeys(context_warnings)
+                            ),
+                        )
+                    if len(matched_edges) > 1:
+                        return LocateResult(
+                            state=PathState.AMBIGUOUS,
+                            intent=PathIntent.BORROW_DISPLAY,
+                            candidates=tuple(
+                                self._append_borrow_edge(
+                                    parent_loc.design_path, edge
+                                )
+                                for edge in matched_edges
+                            ),
+                            warnings=tuple(
+                                dict.fromkeys(context_warnings)
+                            ),
+                        )
+
         # Resolve parent via OWNER first, then inspect/load its children
         if parent_part_id <= 0 and parent_node_hint:
             pnode = self._store.node(parent_node_hint)
@@ -1006,18 +1086,60 @@ class DesignTreeLocator:
                 errors=children_res.errors,
             )
 
+        child_edges = tuple(children_res.value or ())
         matched_edges = [
             e
-            for e in (children_res.value or ())
+            for e in child_edges
             if e.child_id == part_id
             and e.reference_state == ReferenceState.BORROW
             and (link_id_hint <= 0 or e.link_id == link_id_hint)
         ]
         if not matched_edges:
+            same_child_edges = [
+                edge
+                for edge in child_edges
+                if edge.child_id == part_id
+                and (
+                    link_id_hint <= 0
+                    or edge.link_id == link_id_hint
+                )
+            ]
+            if same_child_edges:
+                relations = "、".join(
+                    "link_id=%d:%s"
+                    % (edge.link_id, edge.reference_state.value)
+                    for edge in same_child_edges
+                )
+                return LocateResult(
+                    state=PathState.INCOMPLETE,
+                    intent=PathIntent.BORROW_DISPLAY,
+                    warnings=children_res.warnings,
+                    errors=(
+                        "父件 %d 下存在目标子件 %d，但现网关系不是借用"
+                        "（%s）"
+                        % (parent_part_id, part_id, relations),
+                    ),
+                )
             return LocateResult(
                 state=PathState.NOT_FOUND,
                 intent=PathIntent.BORROW_DISPLAY,
-                warnings=("未在指定父件下找到匹配的借用关系",),
+                warnings=tuple(
+                    dict.fromkeys(
+                        [
+                            *children_res.warnings,
+                            (
+                                "未在指定父件 %d 下找到子件 %d 的借用关系"
+                                "（link_id=%d，已读取 %d 条子项）"
+                            )
+                            % (
+                                parent_part_id,
+                                part_id,
+                                link_id_hint,
+                                len(child_edges),
+                            ),
+                        ]
+                    )
+                ),
             )
         if len(matched_edges) > 1:
             cands = tuple(

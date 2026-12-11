@@ -851,6 +851,109 @@ class PartContextRefactorTests(unittest.TestCase):
             )
             self.assertEqual(stale_anchor.state, PathState.INCOMPLETE)
 
+    def test_locator_reuses_loaded_parent_borrow_context(self):
+        with _support.temp_dir("dt_borrow_context_") as root:
+            store = design_tree.DesignTreeCache(
+                os.path.join(root, "tree.sqlite3"),
+                account_key="192.0.2.1|8900|user1",
+            )
+            port = FakePort()
+            product = ProductRef(20, "P20", "Prod20", ("S1",))
+            port.folders_result = ReadResult(
+                value=({"object_id": 1, "path": "S1", "name": "S1"},),
+                state=ReadState.LOADED,
+                complete=True,
+            )
+            port.folder_products["S1"] = ReadResult(
+                value=(product,),
+                state=ReadState.LOADED,
+                complete=True,
+            )
+            port.root_parts[20] = ReadResult(
+                value=(
+                    PathEdge(
+                        "product",
+                        20,
+                        "part",
+                        200,
+                        ReferenceState.OWNER,
+                        1012,
+                        901,
+                        child_identity="03.20",
+                        child_name="M20",
+                    ),
+                ),
+                state=ReadState.LOADED,
+                source="sql",
+                complete=True,
+            )
+            port.part_products[200] = ReadResult(
+                value=(product,),
+                state=ReadState.LOADED,
+                complete=True,
+            )
+            port.basics[200] = ReadResult(
+                value=PartBasic(part_id=200, identity="03.20", name="M20"),
+                state=ReadState.LOADED,
+                complete=True,
+                freshness=FreshnessState.FRESH,
+            )
+            port.basics[202] = ReadResult(
+                value=PartBasic(part_id=202, identity="04.202", name="Borrowed"),
+                state=ReadState.LOADED,
+                complete=True,
+                freshness=FreshnessState.FRESH,
+            )
+            borrow_edge = PathEdge(
+                "part",
+                200,
+                "part",
+                202,
+                ReferenceState.BORROW,
+                1037,
+                903,
+                parent_identity="03.20",
+                parent_name="M20",
+                child_identity="04.202",
+                child_name="Borrowed",
+            )
+            port.children_pages[(200, PageCursor().cursor_key())] = ReadResult(
+                value=(borrow_edge,),
+                state=ReadState.LOADED,
+                source="sql",
+                complete=True,
+            )
+
+            resolver = PartContextResolver(port)
+            loader = DesignTreeLoader(port, store)
+            locator = DesignTreeLocator(resolver, loader, store)
+            parent_context = resolver.resolve(
+                200,
+                expected_identity="03.20",
+                hints={"name": "M20"},
+                sections=("basic", "products", "owner_chain", "children"),
+            )
+            self.assertTrue(parent_context.children.complete)
+            children_calls_before = sum(
+                1 for name, _args in port.calls if name == "children"
+            )
+
+            located = locator.locate(
+                intent=PathIntent.BORROW_DISPLAY,
+                part_id=202,
+                expected_identity="04.202",
+                hints={"parent_id": 200, "link_id": 903},
+                parent_context=parent_context,
+                prefer_cache=True,
+            )
+
+            self.assertEqual(located.state, PathState.RESOLVED)
+            self.assertTrue(located.node_id.startswith("part-edge:"))
+            self.assertEqual(
+                sum(1 for name, _args in port.calls if name == "children"),
+                children_calls_before,
+            )
+
     def test_v2_cache_schema_automatically_rebuilt_to_v3(self):
         import sqlite3
 

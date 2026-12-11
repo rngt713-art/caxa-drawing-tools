@@ -14,26 +14,29 @@
   （`fix(query): paginate multi-result part search`）。
 - Qt6 查询、设计树和 PartContext 统一架构已完成，现已进入稳定维护阶段。
   当前约束见 [`CORE_CONSTRAINTS.md`](CORE_CONSTRAINTS.md)。
-- 当前测试包为 `v1.4.0-qt6-preview.41`，包含搜索分页、统一
+- 当前测试包为 `v1.4.0-qt6-preview.42`，包含搜索分页、统一
   `DesignTreeLocator.locate()` 入口、搜索 `PartContext` 复用、空缓存逐级加载
-  和 ProductFolder 对象缓存。
-- 本轮只整理文档，不修改运行代码，不重建 EXE，不触及 `main`。
+  ProductFolder 对象缓存，以及借用子项复用父件已加载上下文的定位修复。
+- 本轮已修复“搜索能找到借用子项，但设计树定位报找不到借用关系”的重复查询
+  问题；不改写 CAXA 数据，不触及 `main`。
 
 ## 当前验证与工件
 
-- 最新离线基线：`435` 项单元测试、`4` 套外部验收共 `79` 项、
+- 最新离线基线：`436` 项单元测试、`4` 套外部验收共 `79` 项、
   `compileall`、`git diff --check` 和 Qt6 离屏启动冒烟通过。
 - helper 源码 SHA-256：
   `7ea5835cf2686e4418ab3de1ad5a953b94ff604748d9b8f8aee16a953418ac37`
 - helper EXE SHA-256：
   `dc2f9bc05fc6377628e62b07e0d2c035f4af59f91bdb42992bb8d996b74ac534`
-- preview.41 EXE SHA-256：
-  `0472bff48c5297b91d97723f61e4bba9e58ee3e86172fca60608339522f36852`
-- preview.41 ZIP：
-  `outputs/CAXA-Qt6-preview.41-搜索结果分页版.zip`
-  SHA-256 `d4f9fd041ee31f263f92d42b89d65dc44949033205feb9aa6723bb440ec0e50b`
+- preview.42 EXE SHA-256：
+  `e0a5d2bb5fb1b79a4386b6fe6e7e99bf59a2c5ffe6c00d55d5d68ab03f37a8d7`
+- preview.42 ZIP：
+  `outputs/CAXA-Qt6-preview.42-借用子项定位修复版.zip`
+  SHA-256 `7329967bb67addbad55fad7edb57c37c04ae7268dcd5c0f7a4cba3317176ef8f`
 - 本机真实 CAXA 只读探针已完成：预热后空缓存目标查询约 `0.77–0.80s`；
   OF 系列目录展开约 `10–17ms`；`V1` 的 `366` 项结果可按 `100` 项/页翻看。
+- `03.NA.050200-T01` 下 5 个借用子项全部通过父件上下文复用定位；不再重复
+  查询父件直接子项。
 
 详细验证和现场矩阵见 [`VALIDATION.md`](VALIDATION.md)，构建与验收步骤见
 [`BUILD_AND_TEST.md`](BUILD_AND_TEST.md)。
@@ -56,6 +59,8 @@
 
 - 所有定位经公共 `DesignTreeLocator.locate()`；页面不得自行组合搜索、父链、
   Product 根和 children 查询，也不得选择“快速/慢速”策略。
+- 页面可以把已加载的父件 `PartContext` 作为可选证据交给 Locator；是否复用由
+  Locator 内部校验和决定，页面不得自行拼接借用路径。
 - `part_id` 是账号内 Part 主键；图号用于搜索、显示和一致性校验。
 - 无法证明唯一路径时返回 `AMBIGUOUS` 或 `INCOMPLETE`，不得静默取
   `folder_paths[0]`、`products[0]` 或第一个候选。

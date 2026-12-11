@@ -11,7 +11,7 @@
 | 检查 | 当前结果 |
 | --- | --- |
 | Python 字节码编译 | `python -m compileall -q app` 通过 |
-| 全量单元测试 | `python -m unittest discover -s tests -q`：`435` 项通过，`skipped=2` |
+| 全量单元测试 | `python -m unittest discover -s tests -q`：`436` 项通过，`skipped=2` |
 | 独立验收 | `19` 项通过 |
 | 边界/C# 源码验收 | `9` 项通过 |
 | 真实 Tk UI 验收 | `49` 项通过 |
@@ -36,17 +36,18 @@
 | --- | --- | --- |
 | `app/caxa/caxa_helper/caxa_helper.cs` | `7ea5835cf2686e4418ab3de1ad5a953b94ff604748d9b8f8aee16a953418ac37` | ProductFolder 对象缓存与当前只读查询命令 |
 | `app/caxa/caxa_helper/caxa_helper.exe` | `dc2f9bc05fc6377628e62b07e0d2c035f4af59f91bdb42992bb8d996b74ac534` | 当前 x86 helper |
-| `outputs/release-v1.4.0-qt6-preview.41/CAXA-Drawing-Uploader-Qt6-Preview.exe` | `0472bff48c5297b91d97723f61e4bba9e58ee3e86172fca60608339522f36852` | 搜索结果分页版 |
-| `outputs/CAXA-Qt6-preview.41-搜索结果分页版.zip` | `d4f9fd041ee31f263f92d42b89d65dc44949033205feb9aa6723bb440ec0e50b` | 当前现场验收包 |
+| `outputs/release-v1.4.0-qt6-preview.42/CAXA-Drawing-Uploader-Qt6-Preview.exe` | `e0a5d2bb5fb1b79a4386b6fe6e7e99bf59a2c5ffe6c00d55d5d68ab03f37a8d7` | 借用子项定位修复版 |
+| `outputs/CAXA-Qt6-preview.42-借用子项定位修复版.zip` | `7329967bb67addbad55fad7edb57c37c04ae7268dcd5c0f7a4cba3317176ef8f` | 当前现场验收包 |
 
-代码基线为 `b5532148bfebb92abe33b1376575be3f94d329d7`。本轮只调整文档，
-不改变上述运行工件。
+基础代码基线为 `b5532148bfebb92abe33b1376575be3f94d329d7`；preview.42
+包含其后的借用子项定位修复。helper 未修改。
 
 ## 3. 当前现场状态
 
 | 模块 / 功能 | 当前状态 | 证据或下一步 |
 | --- | --- | --- |
 | 查询页 Part 搜索 | **本机真实 CAXA 只读通过** | `V1` 返回 `366` 项，目标位于第 `295` 项，可在第 3 页选择 |
+| 借用子项搜索结果定位 | **本机真实 CAXA 只读通过** | `03.NA.050200-T01` 下 5 个借用子项全部定位成功，复用父件 `children` 证据 |
 | 空缓存设计树定位 | **本机真实 CAXA 只读通过** | 目录预热后目标查询约 `0.77–0.80s`；不再触发全库 ProductFolder path 扫描 |
 | 定位后父级兄弟集合 | **本机真实 CAXA 只读通过** | 路径上各级补全为 `complete`，目标选中与滚动位置保持 |
 | ProductFolder 展开 | **本机真实 CAXA 只读通过** | 目录索引完成后 `10–17ms`；索引预热约 `2s` |
@@ -90,4 +91,25 @@
 - `git diff --check` 通过；
 - 11 份受影响或新建文档中的 `187` 个相对链接全部存在；
 - 活跃文档中已无“一次性重构授权仍有效”“直接重构实施顺序”等施工期口径；
-- 运行代码、helper、EXE 和 ZIP 均未修改或重建。
+- 文档治理阶段未修改运行代码或 helper；随后完成的定位修复与 preview.42
+  构建单独记录在 §7。
+
+## 7. 2026-12-11 借用子项定位修复
+
+诊断包中的错误为“未在指定父件下找到匹配的借用关系”。只读核查确认搜索阶段
+已经加载了父件的借用子项，但点击子项定位时 Locator 又重复查询一次父件直接
+子项；两次结果不一致时会误报找不到。
+
+现在查询页把搜索阶段已取得的父件 `PartContext` 作为可选证据传入 Locator。
+仅当父件 `part_id`、完整 owner 路径、子件 `part_id`、`link_id`、借用三态和
+图号全部吻合时，Locator 才复用该边；证据不完整、关系变为归属/未知或存在多边
+时仍按严格状态返回 `INCOMPLETE`/`AMBIGUOUS`，不会猜路径。
+
+验证：
+
+- 新增“父件上下文复用后可定位借用子项且不重复查询 children”回归；
+- 全量单元测试 `436` 项通过（`skipped=2`）；
+- 4 套外部验收 `79` 项全部通过；
+- preview.42 已构建并通过 12 秒启动冒烟；
+- 本机真实 CAXA 只读验证 `03.NA.050200-T01` 下 5 个借用子项全部
+  `RESOLVED`。

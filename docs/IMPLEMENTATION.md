@@ -858,6 +858,9 @@ QueryPage：
   点击定位时仍只调用公共 `DesignTreeLocator.locate(context=ctx)`。Locator
   内部复用 Product、owner chain、Product-root 边和 canonical folder，页面
   不选择解析策略，也不维护第二套拼接逻辑；
+- 借用子项定位时，页面把已加载的父件 `PartContext` 作为可选
+  `parent_context` 交给 Locator；父件 owner 路径和完整 children 证据吻合时，
+  Locator 直接复用该借用边，不再重复查询父件直接子项；
 - 树节点点击立即显示已知图号/名称/Object ID，再补 basic、documents、context；
 - 查询结果和设计树定位统一调用 `DesignTreeLocator`；
 - 删除页面 `_nav_cache`、ProductFolder helper、owner/root/children 编排；

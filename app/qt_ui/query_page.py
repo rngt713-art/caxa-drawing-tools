@@ -2510,6 +2510,7 @@ class QtQueryPage(QWidget):
         data = row.get("data") or {}
         intent = PathIntent.OWNER
         target_id = 0
+        parent_context: PartContext | None = None
         identity = ""
         product_id = 0
         folder_path = ""
@@ -2542,6 +2543,7 @@ class QtQueryPage(QWidget):
                 intent = PathIntent.BORROW_DISPLAY
                 hints["parent_id"] = parent_id
                 hints["parent_identity"] = parent_identity
+                parent_context = self._part_contexts.get(parent_id)
                 if int(data.get("link_id") or 0) > 0:
                     hints["link_id"] = int(data["link_id"])
 
@@ -2573,6 +2575,7 @@ class QtQueryPage(QWidget):
                 folder_path=folder_path,
                 hints=hints,
                 context=resolved_context,
+                parent_context=parent_context,
                 prefer_cache=True,
                 token=token,
                 priority=RequestPriority.INTERACTIVE,
