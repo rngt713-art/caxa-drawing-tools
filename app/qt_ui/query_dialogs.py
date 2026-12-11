@@ -93,10 +93,17 @@ class PartSearchChoiceDialog(QDialog):
         parent: QWidget | None,
         query_text: str,
         matches: list[dict[str, Any]],
+        *,
+        has_more: bool = False,
+        total_count: int | None = None,
     ):
         super().__init__(parent)
         self._query_text = str(query_text or "")
         self._matches = [dict(row) for row in matches]
+        self._has_more = bool(has_more)
+        self._total_count = total_count
+        self._page_size = 100
+        self._page_index = 0
         self.selected_identity: str = ""
 
         self.setWindowTitle("选择查询结果（%d 项）" % len(self._matches))
@@ -131,7 +138,7 @@ class PartSearchChoiceDialog(QDialog):
         filter_row.addWidget(QLabel("快速筛选", card))
         self.filter_edit = QLineEdit(card)
         self.filter_edit.setPlaceholderText("输入名称或代号片段过滤…")
-        self.filter_edit.textChanged.connect(self._populate_rows)
+        self.filter_edit.textChanged.connect(self._on_filter_changed)
         self.filter_edit.returnPressed.connect(self._confirm_selection)
         filter_row.addWidget(self.filter_edit, 1)
 
@@ -165,6 +172,19 @@ class PartSearchChoiceDialog(QDialog):
         card_layout.addWidget(self.table, 1)
 
         btn_row = QHBoxLayout()
+        self.previous_button = QPushButton("上一页", card)
+        self.previous_button.clicked.connect(
+            lambda _checked=False: self._change_page(-1)
+        )
+        btn_row.addWidget(self.previous_button)
+        self.page_label = QLabel("", card)
+        self.page_label.setObjectName("MutedLabel")
+        btn_row.addWidget(self.page_label)
+        self.next_button = QPushButton("下一页", card)
+        self.next_button.clicked.connect(
+            lambda _checked=False: self._change_page(1)
+        )
+        btn_row.addWidget(self.next_button)
         btn_row.addStretch(1)
         self.ok_button = QPushButton("确定", card)
         self.ok_button.setObjectName("PrimaryButton")
@@ -181,21 +201,49 @@ class PartSearchChoiceDialog(QDialog):
 
         outer.addWidget(card, 1)
 
-    def _populate_rows(self) -> None:
+    def _on_filter_changed(self, _text: str) -> None:
+        self._page_index = 0
+        self._populate_rows()
+
+    def _filtered_matches(self) -> list[dict[str, Any]]:
         needle = self.filter_edit.text().strip().casefold()
+        if not needle:
+            return list(self._matches)
+        return [
+            match
+            for match in self._matches
+            if needle in str(match.get("name") or "").casefold()
+            or needle in str(match.get("identity") or "").casefold()
+        ]
+
+    def _change_page(self, delta: int) -> None:
+        filtered = self._filtered_matches()
+        page_count = max(
+            1,
+            (len(filtered) + self._page_size - 1) // self._page_size,
+        )
+        self._page_index = max(
+            0,
+            min(page_count - 1, self._page_index + int(delta)),
+        )
+        self._populate_rows()
+
+    def _populate_rows(self) -> None:
+        filtered = self._filtered_matches()
+        page_count = max(
+            1,
+            (len(filtered) + self._page_size - 1) // self._page_size,
+        )
+        self._page_index = min(self._page_index, page_count - 1)
+        start = self._page_index * self._page_size
+        page_matches = filtered[start : start + self._page_size]
         self.table.setSortingEnabled(False)
         self.table.setRowCount(0)
 
         shown = 0
-        for index, match in enumerate(self._matches, 1):
+        for index, match in enumerate(page_matches, start + 1):
             name = str(match.get("name") or "")
             identity = str(match.get("identity") or "")
-            if (
-                needle
-                and needle not in name.casefold()
-                and needle not in identity.casefold()
-            ):
-                continue
             row = self.table.rowCount()
             self.table.insertRow(row)
 
@@ -212,7 +260,21 @@ class PartSearchChoiceDialog(QDialog):
             shown += 1
 
         self.table.setSortingEnabled(True)
-        self.count_label.setText("显示 %d / 共 %d 项" % (shown, len(self._matches)))
+        total_text = (
+            "，CAXA 总数 %d" % int(self._total_count)
+            if self._total_count is not None
+            else ""
+        )
+        limit_text = "；仅载入前 500 项，请细化关键词" if self._has_more else ""
+        self.count_label.setText(
+            "匹配 %d 项%s%s"
+            % (len(filtered), total_text, limit_text)
+        )
+        self.page_label.setText(
+            "第 %d / %d 页" % (self._page_index + 1, page_count)
+        )
+        self.previous_button.setEnabled(self._page_index > 0)
+        self.next_button.setEnabled(self._page_index + 1 < page_count)
         if shown > 0:
             self.table.selectRow(0)
 

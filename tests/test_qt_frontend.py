@@ -961,6 +961,51 @@ class QtFrontendTests(unittest.TestCase):
             window.close()
             window.deleteLater()
 
+    def test_part_search_choice_dialog_paginates_and_reports_incomplete_limit(self):
+        matches = [
+            {
+                "identity": "01.V1.%04d" % index,
+                "name": "V1 零件 %04d" % index,
+            }
+            for index in range(250)
+        ]
+        matches[-1]["identity"] = "01.TARGET.V1"
+        matches[-1]["name"] = "目标零件"
+        dialog = PartSearchChoiceDialog(
+            self.app.activeWindow(),
+            "V1",
+            matches,
+            has_more=True,
+            total_count=366,
+        )
+        try:
+            self.assertEqual(dialog.table.rowCount(), 100)
+            self.assertEqual(dialog.page_label.text(), "第 1 / 3 页")
+            self.assertTrue(dialog.next_button.isEnabled())
+            self.assertFalse(dialog.previous_button.isEnabled())
+            self.assertIn("CAXA 总数 366", dialog.count_label.text())
+            self.assertIn("仅载入前 500 项", dialog.count_label.text())
+
+            dialog.next_button.click()
+            self.assertEqual(dialog.page_label.text(), "第 2 / 3 页")
+            self.assertEqual(dialog.table.item(0, 0).text(), "101")
+
+            dialog.next_button.click()
+            self.assertEqual(dialog.table.rowCount(), 50)
+            self.assertEqual(dialog.page_label.text(), "第 3 / 3 页")
+            self.assertFalse(dialog.next_button.isEnabled())
+
+            dialog.filter_edit.setText("TARGET")
+            self.assertEqual(dialog.table.rowCount(), 1)
+            self.assertEqual(dialog.page_label.text(), "第 1 / 1 页")
+            self.assertEqual(
+                dialog.table.item(0, 2).text(),
+                "01.TARGET.V1",
+            )
+        finally:
+            dialog.close()
+            dialog.deleteLater()
+
     def test_cancel_search_then_design_tree_part_reconnects_cleanly(self):
         with _support.temp_dir("qt_cancel_reconn_") as root:
             snap = _create_mini_snapshot(root)

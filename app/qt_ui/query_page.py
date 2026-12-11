@@ -3213,6 +3213,7 @@ class QtQueryPage(QWidget):
             service.connect(settings)
             sres = resolver.search(
                 query_text,
+                limit=500,
                 token=search_token,
                 priority=RequestPriority.INTERACTIVE,
             )
@@ -3268,7 +3269,13 @@ class QtQueryPage(QWidget):
             matches = outcome[1]
             sres = outcome[2]
             self._set_query_busy(False)
-            dlg = PartSearchChoiceDialog(self, query_text, matches)
+            dlg = PartSearchChoiceDialog(
+                self,
+                query_text,
+                matches,
+                has_more=bool(sres.has_more),
+                total_count=sres.total_count,
+            )
             if (
                 dlg.exec() != QDialog.DialogCode.Accepted
                 or not dlg.selected_identity

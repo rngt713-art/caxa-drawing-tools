@@ -229,6 +229,7 @@ Qt6 预览版在 T7 基础上追加以下检查：
 | **U27** | 空设计树缓存中定位 Product 根零件下的 Part | 直接读取该 Product 的目录成员与 canonical path，不调用全量 `product_folder_paths`；随后逐级加载路径，目标出现后无需手动刷新 |
 | **U28** | 搜索结果已取得 PartContext 后点击定位 | 同一 `part_id` 直接复用 Product、owner chain、root edge 和 canonical folder；Locator 不再调用搜索、父链、Product 或目录查询，只补齐缺失层级的直接子项 |
 | **U29** | 缓存已有目录列表但 helper 会话刚启动，首次展开 `OF系列` 等 ProductFolder | 预热同时建立 `path → folder 对象` 映射；展开时直接枚举 `RelatedProducts`，不再递归查找全部根目录，稳定耗时目标小于 20ms |
+| **U30** | 搜索 `V1` 得到 366 项，目标位于第 295 项 | 多结果窗口按 100 项分页，可翻到第 3 页找到 `01.21.01.V1-01`；超过 500 项明确提示结果未完整 |
 
 ---
 
