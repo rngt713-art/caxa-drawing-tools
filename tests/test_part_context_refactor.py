@@ -851,7 +851,7 @@ class PartContextRefactorTests(unittest.TestCase):
             )
             self.assertEqual(stale_anchor.state, PathState.INCOMPLETE)
 
-    def test_locator_reuses_loaded_parent_borrow_context(self):
+    def test_locator_re_resolves_borrow_child_with_top_level_canonical_folder(self):
         with _support.temp_dir("dt_borrow_context_") as root:
             store = design_tree.DesignTreeCache(
                 os.path.join(root, "tree.sqlite3"),
@@ -927,57 +927,34 @@ class PartContextRefactorTests(unittest.TestCase):
             resolver = PartContextResolver(port)
             loader = DesignTreeLoader(port, store)
             locator = DesignTreeLocator(resolver, loader, store)
-            parent_context = resolver.resolve(
+            search_context = resolver.resolve(
                 200,
                 expected_identity="03.20",
                 hints={"name": "M20"},
                 sections=("basic", "products", "owner_chain", "children"),
             )
-            self.assertTrue(parent_context.children.complete)
-            # Simulate the failing branch not being materialized in the design
-            # tree yet. Re-resolving the parent from scratch may fail, but the
-            # already-resolved search context is sufficient evidence.
+            self.assertTrue(search_context.children.complete)
+            # Simulate the branch not being materialized in the design tree yet.
+            # Canonical Product membership must still make re-resolution work.
             port.folder_products["S1"] = ReadResult(
                 state=ReadState.ERROR,
                 errors=("folder products unavailable",),
                 complete=False,
             )
-            without_context = locator.locate(
-                intent=PathIntent.BORROW_DISPLAY,
-                part_id=202,
-                expected_identity="04.202",
-                hints={"parent_id": 200, "link_id": 903},
-                context=None,
-                parent_context=None,
-                prefer_cache=True,
-            )
-            self.assertNotEqual(
-                without_context.state,
-                PathState.RESOLVED,
-                "test must reproduce a parent path that is not materialized",
-            )
             folder_calls_before = sum(
                 1 for name, _args in port.calls if name == "folder_products"
             )
-            children_calls_before = sum(
-                1 for name, _args in port.calls if name == "children"
-            )
-
             located = locator.locate(
                 intent=PathIntent.BORROW_DISPLAY,
                 part_id=202,
                 expected_identity="04.202",
                 hints={"parent_id": 200, "link_id": 903},
-                parent_context=parent_context,
+                context=None,
                 prefer_cache=True,
             )
 
             self.assertEqual(located.state, PathState.RESOLVED)
             self.assertTrue(located.node_id.startswith("part-edge:"))
-            self.assertEqual(
-                sum(1 for name, _args in port.calls if name == "children"),
-                children_calls_before,
-            )
             self.assertEqual(
                 sum(
                     1
@@ -1117,15 +1094,17 @@ class PartContextRefactorTests(unittest.TestCase):
             self.assertEqual(prod_res.state, PathState.INCOMPLETE)
             self.assertEqual(len(prod_res.candidates), 1)
 
-            # Owner intent: p20/S1 verified, p21 root check failed -> INCOMPLETE (not RESOLVED)
+            # Owner intent: Product 20 has two canonical folders, so the result
+            # must remain AMBIGUOUS rather than choosing one or trusting a
+            # partial folder index.
             owner_res = locator.locate(
                 intent=PathIntent.OWNER,
                 part_id=200,
                 expected_identity="03.20",
                 prefer_cache=False,
             )
-            self.assertEqual(owner_res.state, PathState.INCOMPLETE)
-            self.assertEqual(len(owner_res.candidates), 1)
+            self.assertEqual(owner_res.state, PathState.AMBIGUOUS)
+            self.assertEqual(len(owner_res.candidates), 2)
 
             # With explicit folder hint on S1, Product locate CAN resolve
             hinted_prod = locator.locate(
@@ -1136,6 +1115,56 @@ class PartContextRefactorTests(unittest.TestCase):
             )
             self.assertEqual(hinted_prod.state, PathState.RESOLVED)
             self.assertEqual(hinted_prod.design_path.folder_path, "S1")
+
+    def test_user_supplied_short_folder_hint_is_not_treated_as_canonical(self):
+        with _support.temp_dir("dt_short_hint_") as root:
+            store = design_tree.DesignTreeCache(
+                os.path.join(root, "tree.sqlite3"),
+                account_key="192.0.2.1|8900|user1",
+            )
+            port = FakePort()
+            port.folders_result = ReadResult(
+                value=({"object_id": 1, "path": "S1", "name": "S1"},),
+                state=ReadState.LOADED,
+                source="eap",
+                complete=True,
+                freshness=FreshnessState.FRESH,
+                observed_at=time.time(),
+            )
+            port.folder_paths[20] = ReadResult(
+                value=(),
+                state=ReadState.EMPTY,
+                source="eap",
+                complete=True,
+            )
+            product = ProductRef(20, "P20", "Prod20", ())
+            port.folder_products["W30"] = ReadResult(
+                value=(product,),
+                state=ReadState.LOADED,
+                source="eap",
+                complete=True,
+            )
+
+            locator = DesignTreeLocator(
+                PartContextResolver(port),
+                DesignTreeLoader(port, store),
+                store,
+            )
+            result = locator.locate(
+                intent=PathIntent.PRODUCT,
+                product_id=20,
+                folder_path="W30",
+                prefer_cache=False,
+            )
+
+            self.assertEqual(result.state, PathState.NOT_FOUND)
+            self.assertFalse(
+                any(
+                    name == "folder_products" and args[0] == "W30"
+                    for name, args in port.calls
+                ),
+                "a user-supplied short name must not be used as unique folder proof",
+            )
 
     def test_section_cache_ttl_expiration_lru_eviction_and_5tuple_invalidate(self):
         port = FakePort()

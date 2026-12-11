@@ -14,30 +14,30 @@
   （`fix(query): paginate multi-result part search`）。
 - Qt6 查询、设计树和 PartContext 统一架构已完成，现已进入稳定维护阶段。
   当前约束见 [`CORE_CONSTRAINTS.md`](CORE_CONSTRAINTS.md)。
-- 当前测试包为 `v1.4.0-qt6-preview.42`，包含搜索分页、统一
+- 当前测试包为 `v1.4.0-qt6-preview.44`，包含搜索分页、统一
   `DesignTreeLocator.locate()` 入口、搜索 `PartContext` 复用、空缓存逐级加载
-  ProductFolder 对象缓存，以及借用子项复用父件已加载上下文的定位修复。
+  ProductFolder 对象缓存，以及顶层 canonical folder 的公共重解析修复。
 - 本轮已修复“搜索能找到借用子项，但设计树定位失败”的父件路径重解析问题；
   不改写 CAXA 数据，不触及 `main`。
 
 ## 当前验证与工件
 
-- 最新离线基线：`436` 项单元测试、`4` 套外部验收共 `79` 项、
+- 最新离线基线：`437` 项单元测试、`4` 套外部验收共 `79` 项、
   `compileall`、`git diff --check` 和 Qt6 离屏启动冒烟通过。
 - helper 源码 SHA-256：
   `7ea5835cf2686e4418ab3de1ad5a953b94ff604748d9b8f8aee16a953418ac37`
 - helper EXE SHA-256：
   `dc2f9bc05fc6377628e62b07e0d2c035f4af59f91bdb42992bb8d996b74ac534`
-- preview.42 EXE SHA-256：
-  `e0a5d2bb5fb1b79a4386b6fe6e7e99bf59a2c5ffe6c00d55d5d68ab03f37a8d7`
-- preview.42 ZIP：
-  `outputs/CAXA-Qt6-preview.42-借用子项定位修复版.zip`
-  SHA-256 `7329967bb67addbad55fad7edb57c37c04ae7268dcd5c0f7a4cba3317176ef8f`
+- preview.44 EXE SHA-256：
+  `12f9792ab70c329654909629198842ba82820da66cd47475809f4556c170ff62`
+- preview.44 ZIP：
+  `outputs/CAXA-Qt6-preview.44-顶层目录正规重解析版.zip`
+  SHA-256 `5f8477d742d1e053512f98718f992ee9bd96218b383392124c85462d929024ca`
 - 本机真实 CAXA 只读探针已完成：预热后空缓存目标查询约 `0.77–0.80s`；
   OF 系列目录展开约 `10–17ms`；`V1` 的 `366` 项结果可按 `100` 项/页翻看。
-- `03.NA.050200-T01` 下 5 个借用子项全部通过父件上下文复用定位。重复读取
-  同一父件 `children` 10 次结果完全相同，失败不在服务端返回差异，而在定位时
-  未复用搜索阶段已经解析完成的父件 owner 路径。
+- `03.NA.050200-T01` 下 5 个借用子项在不传例外上下文时全部通过公共重解析定位。
+  重复读取同一父件 `children` 10 次结果完全相同，失败不在服务端返回差异，而在
+  顶层 `NA系列` canonical 路径被错误地要求必须包含 `/`。
 
 详细验证和现场矩阵见 [`VALIDATION.md`](VALIDATION.md)，构建与验收步骤见
 [`BUILD_AND_TEST.md`](BUILD_AND_TEST.md)。

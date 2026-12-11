@@ -97,8 +97,9 @@ DesignTreeLoader、DesignTreeStore、PartReadPort/QueryService、helper 只读�
 ## 6. 性能约束
 
 1. 空缓存展示定位不得同步构建全库 ProductFolder→Product path 索引。
-2. Product 的 canonical folder 应由目标 Product 的目录关系解析；完整路径证据
-   可复用，短路径仍须消歧。
+2. Product 的 canonical folder 应由目标 Product 的目录关系解析；该关系返回的
+   顶层单段路径同样是 membership 证据，可直接用于物化。用户自行输入的短目录
+   名仍须通过 canonical/membership 证据消歧。
 3. 搜索结果已经取得 `PartContext` 时，定位复用其上下文，Locator 不应产生额外
    Product/父链查询。
 4. 查询页和上传页应在后台预热 helper、目录骨架及 folder 对象映射；预热不得

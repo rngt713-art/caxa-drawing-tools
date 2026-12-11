@@ -702,8 +702,10 @@ Resolver 提供的 Product/owner 证据之上生成；`LocateResult` 可携带�
 `part_products_read` 的 `related_objects` 请求同时携带 `folder_paths`。helper
 只在目录骨架索引中维护 `folder_id -> canonical path`，不扫描目录内所有
 Product；返回的完整 Product 路径可直接作为 owner locate 的目录证据。空缓存
-首次定位不得调用 `product_folder_paths` 全库 Product 索引，短叶子目录名仍不得
-绕过完整路径消歧。
+首次定位不得调用 `product_folder_paths` 全库 Product 索引。这里要区分两种
+来源：Product 自身关系返回的 `folder_paths` 是 canonical membership，即使
+顶层目录只有一个路径段，也可直接在空/部分缓存中物化；用户自行输入的短叶子
+名称仍不得绕过完整路径消歧。
 
 `PartReadPort` 不返回裸 `list/dict`。每个只读结果必须使用统一 envelope，至少
 保留 `protocol_version/ok/request_id/data/completeness/source/observed_at/
@@ -750,7 +752,9 @@ complete/errors 和 session generation；Python 缓存重建不能自动假定 h
 路径规则：
 
 1. ProductFolder 只接受完整路径，且 `folder_path_exists()` 验证从 `ROOT_NODE_ID`
-   可达；目录查询结果必须包含目标 Product。
+   可达；目录查询结果必须包含目标 Product。Product 自身关系返回的 canonical
+   路径可作为 membership 证据，即使它是顶层单段路径；用户提供的短名称不享受
+   此放宽。
 2. 多个有效目录路径先采用显式 hint；无 hint 时返回 `AMBIGUOUS`。
 3. 目标本身是 Product root Part 时可直接结束；否则 owner 父级必须逐级闭合。
 4. 零个 owner 父级且未到 root 属于 `INCOMPLETE/NOT_FOUND`；多个 owner 父级属于
@@ -858,9 +862,6 @@ QueryPage：
   点击定位时仍只调用公共 `DesignTreeLocator.locate(context=ctx)`。Locator
   内部复用 Product、owner chain、Product-root 边和 canonical folder，页面
   不选择解析策略，也不维护第二套拼接逻辑；
-- 借用子项定位时，页面把已加载的父件 `PartContext` 作为可选
-  `parent_context` 交给 Locator；父件 owner 路径和完整 children 证据吻合时，
-  Locator 直接复用该借用边，不再重复查询父件直接子项；
 - 树节点点击立即显示已知图号/名称/Object ID，再补 basic、documents、context；
 - 查询结果和设计树定位统一调用 `DesignTreeLocator`；
 - 删除页面 `_nav_cache`、ProductFolder helper、owner/root/children 编排；
