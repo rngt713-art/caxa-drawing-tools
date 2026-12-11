@@ -484,26 +484,28 @@ app/
   `design_tree_sort_mode`；产品按显示名称排序，Part/根零件按图号排序。上传页
   保存配置时会重新读取最新配置，不能覆盖查询页刚写入的排序模式。
 
-## 15. 统一 Part 上下文、设计树定位与查询解析（直接重构方案）
+## 15. 统一 Part 上下文、设计树定位与查询解析
 
-> **落地状态（2026-12-10，`feat/qt6-frontend`，基础重构提交 `06bb619` 并完成交叉审核收口）**：目标架构已按本节契约完整落地并完成双页切换、`FixtureBridge` 对齐、Tk 同名公共接口与 `CaxaQueryService.navigate()` 内部委托 `PartContextResolver`、目录局部刷新旧快照保留、分页跨源切换阻断、Product 唯一性 `AMBIGUOUS`/`INCOMPLETE` 门禁与内存 section TTL/LRU 淘汰等收口；当前仍保留 3 项有意设计的保守边界——① helper `EnsureProductFolderPaths` 遇到任意局部目录异常时保守不固化整份索引，② Schema `v3` 与内存 `freshness` / TTL 参数待真机耗时统计后按需微调，③ 固定只读 `WITH (NOLOCK)` SQL 继续严格排除在上传写前查重/写后回读之外。
+> **状态（2026-12-11 起）**：本节描述 `feat/qt6-frontend` 的现行架构。统一
+> `PartContextResolver` / `DesignTreeLocator` / `DesignTreeLoader` /
+> `DesignTreeStore` 已落地，查询页、上传页、`FixtureBridge`、Tk 同名公共接口
+> 和 `CaxaQueryService.navigate()` 均使用同一解析链。后续变更须遵守
+> [`CORE_CONSTRAINTS.md`](CORE_CONSTRAINTS.md)，保留现有兼容与迁移边界。
 
-本节受 [`CORE_CONSTRAINTS.md`](CORE_CONSTRAINTS.md) 约束：目标架构优先和旧实现
-非约束只适用于尚未正式发版、尚未合并的 Qt6 预览分支；合并/正式发布后该声明
-自动失效。
+仍保留三项有意设计的保守边界：helper `EnsureProductFolderPaths` 遇到局部目录
+异常时不固化整份索引；Schema `v3` 与内存 `freshness` / TTL 参数按现场耗时
+逐步校准；固定只读 `WITH (NOLOCK)` SQL 始终排除在上传写前查重和写后回读之外。
 
-Qt6 预览分支没有需要长期兼容的稳定 API，因此本次采用一次性重构：先建立最终
-领域契约和公共服务，再在同一功能分支内完成查询页、上传页和所有 Qt 调用点的
-直接切换，最后删除旧编排。运行时不保留“新旧两套路径”开关，也不发布只完成
-半套迁移的中间版本。
+当前公共入口已经是稳定维护边界。页面、helper 协议和派生缓存可以继续优化，
+但破坏性调整必须提供兼容或迁移方案，不能用“预览版可随意替换”作为理由删除
+已确认的公共语义。
 
-固定只读 SQL allowlist、EAP 写入边界和上传计划覆盖层继续保留。现有
-`DesignTreeCache` 与 `CaxaQueryService` 只是评估后可以沿用的实现基础，不是
-不可修改的架构边界；页面不得直接依赖它们。若现有 SQLite 结构能通过小范围改造
-满足新契约，就保留实现；若测试证明节点身份、路径或提交版本无法正确表达，则
-直接重构该适配器并重建派生缓存。
+固定只读 SQL allowlist、EAP 写入边界和上传计划覆盖层继续保留。页面依赖
+Resolver/Locator/Loader 及其领域结果，不直接拼接 helper 命令、SQL 表名或缓存
+node ID。`DesignTreeCache` 是实现层；其派生数据可经评审后迁移或重建，上传
+journal 与写后权威回读不属于查询缓存。
 
-### 15.1 已确认的重复与缺陷
+### 15.1 统一架构解决的既有问题
 
 - 查询页搜索拿到候选后放弃已知 `part_id`，重新调用
   `query_part_navigation(identity)`，再串行读取文档。
@@ -522,7 +524,7 @@ Qt6 预览分支没有需要长期兼容的稳定 API，因此本次采用一次
 - `CaxaQueryService.abort()` 是 helper 会话级取消，不能作为跨页面共享任务的
   单个 Future 取消；文件大小补全还会与前台导航争用同一服务锁。
 
-### 15.2 重构决策
+### 15.2 现行架构决策
 
 1. `part_id` 是当前账号内的对象主键；图号只用于搜索、展示和一致性校验。
 2. `PartContext` 只保存 CAXA 只读事实；上传计划、菜单和控件状态不属于领域模型。
@@ -533,9 +535,8 @@ Qt6 预览分支没有需要长期兼容的稳定 API，因此本次采用一次
 7. 查询页和上传页分别拥有 `CaxaQueryService`，共享代码、领域对象和账号 SQLite，
    不共享可被任意页面 `abort()` 的 helper 会话；页面只依赖 `PartReadPort`。
 8. 上传计划覆盖层继续由上传页拥有，只把已确认的真实 Part/路径作为锚点。
-9. `DesignTreeCache` 是实现细节，位于 `DesignTreeStore` 接口之后。保留现有
-   SQLite 结构的前提是它能满足新契约；不承诺旧 schema/API 不变，但也不引入
-   ORM 或通用 Repository 框架。
+9. `DesignTreeCache` 是实现细节，位于 `DesignTreeStore` 接口之后。SQLite
+   schema 调整必须提供迁移或重建路径；不引入 ORM 或通用 Repository 框架。
 10. helper 只增加必要的固定只读命令；不提供任意 SQL、表名或连接参数。
 11. `reference` 使用 `OWNER / BORROW / UNKNOWN` 三态；UNKNOWN 不得进入 owner
     或 borrow 路径。
@@ -557,9 +558,9 @@ Qt6 预览分支没有需要长期兼容的稳定 API，因此本次采用一次
 18. **Tk 同名 API 兼容与内部重写**：`app/query_view.py` 依赖的公共查询接口保留
     同名与相同业务语义；实际内部实现允许重写并收敛至新公共查询架构，且不得
     影响 `main` 主分支与 Tk 验收。
-19. **离线夹具同步重写**：`FixtureBridge`（`app/caxa/fixture_bridge.py`）专为
-    无 CAXA 机器开发与离线回归准备，纳入本次重构范围并随新 `PartReadPort` /
-    helper 协议同步重写。
+19. **离线夹具同步契约**：`FixtureBridge`（`app/caxa/fixture_bridge.py`）专为
+    无 CAXA 机器开发与离线回归准备，必须与 `PartReadPort` 和 helper 只读协议
+    保持同一业务语义。
 
 ### 15.3 目标模块
 
@@ -848,7 +849,7 @@ last_validated_at/source/account_key/session_generation/collection_generation`�
 `INTERACTIVE / VISIBLE_PREFETCH / BACKGROUND`，并加入等待时长 aging 或最大连续
 前台批次，避免后台任务永久饥饿。
 
-### 15.10 Qt 页面直接切换
+### 15.10 Qt 页面公共入口
 
 QueryPage：
 
@@ -883,35 +884,17 @@ membership 和必要关系；scope 不匹配、数据不完整或只存在 stale
 `app/qt_ui/design_tree_presenter.py` 只共享“按路径展开并保留其他分支”的展示
 算法。两页继续保留各自 QTreeWidget、样式、菜单和数据角色。
 
-### 15.11 直接重构实施顺序
+### 15.11 变更与验收入口
 
-目标是“目标架构一次性设计，按依赖分阶段实现与验证”。以下顺序用于同一功能
-分支内的提交安排，不是运行时兼容阶段，也不代表分多次交付；合入预览版前所有
-Qt 调用点必须完成切换，旧路径必须删除。
+查询/设计树变更先确认影响的是领域契约、Resolver、Locator、Loader、Store、
+helper 只读命令、页面投影还是上传计划覆盖层，并把修复放在对应公共组件。
+页面不得复制解析逻辑，helper 新增命令必须同步更新 `READ_COMMANDS`、边界
+校验、`FixtureBridge`、指纹与现场只读探针。
 
-1. **基线与夹具**：记录当前 SHA 和 `394` 项单测基线；补充 canonical 目录、
-   多 owner、多 root、borrow 多 link、同父子多 link、环、legacy bool、分页重放、
-   账号切换和 SQL/EAP 部分成功夹具，并准备同步重写 `FixtureBridge`。
-2. **领域契约与严格解析器**：完成 `ReadResult`、`ReferenceState`、`PathState`、
-   `PartRef/PathEdge/DesignPath/PartContext`、分页 Cursor 和纯逻辑测试；公共
-   模块禁止导入 Qt 页面。
-3. **PartReadPort、helper 与 FixtureBridge**：新增 `part_basic_by_id`（纳入
-   `READ_COMMANDS`），统一 envelope、`ok/complete/errors/source/timing`、link
-   identity、三态 reference 与 helper 重建时 `session_generation` 递增；同步
-   重写 `FixtureBridge` 离线实现，禁止完整 navigation 充当按 ID 父链 fallback。
-4. **缓存 schema**：实现稳定 relation node ID、node write seq、children
-   generation、staging/finalize、freshness、schema version 和账号 scope 校验。
-5. **Loader 与调度**：实现 children/ProductFolder/roots 读取、SQL/EAP 窄回退、
-   single-flight、取消隔离、前台/可见预取/后台优先级与 aging。
-6. **Resolver 与 Locator**：实现 search、按 ID section 解析、OWNER/BORROW/
-   PRODUCT/FOLDER/UPLOAD_ANCHOR 路径意图和完整证据/候选。
-7. **Qt 两页切换、Tk 同名封装与删除旧路径**：先 QueryPage，再
-   UploadDesignTreePanel；替换搜索、点击、冷定位、children lazy load，删除
-   `_nav_cache` 和页面内重复编排，保留现有 Widget、菜单和计划 overlay；同时为
-   Tk `app/query_view.py` 保留同名同语义 API 封装（内部委托新公共实现），并确保
-   不影响 `main` 分支与 Tk 验收。
-8. **完整验收**：全量单测、compileall、helper x86 编译、Qt 启动、4 套外部验收、
-   并发/分页/取消回归、现场只读对比和性能对比；通过后整体切换预览版。
+离线门槛为全量单测、`compileall`、`git diff --check`、适用外部验收和 Qt 启动
+冒烟；修改 helper 时还必须重编 x86 EXE。现场验收按
+[`BUILD_AND_TEST.md`](BUILD_AND_TEST.md) §4.4 的 `U0–U30` 执行，当前基线与
+工件指纹见 [`VALIDATION.md`](VALIDATION.md)。
 
 ### 15.12 不可接受的做法
 
@@ -931,6 +914,6 @@ Qt 调用点必须完成切换，旧路径必须删除。
 - 将上传写前查重、写后 `refresh=True` 回读或借用端点核验接入设计树缓存或
   `WITH (NOLOCK)` 只读 SQL；
 - helper 进程因瞬态错误关闭重建后继续复用旧 `session_generation`；
-- 为本次重构重写上传任务日志（`journal.py`）的 SQLite schema，或顺带拆分
-  PDF、导出、上传状态机等无关模块（`DesignTreeCache` 派生缓存的 SQLite schema
-  允许按 §15.8 重构重建）。
+- 把查询缓存优化扩展到上传任务日志（`journal.py`）的 schema，或顺带拆分
+  PDF、导出、上传状态机等无关模块；`DesignTreeCache` 派生缓存若要调整，必须
+  有明确迁移/重建方案并单独验收。

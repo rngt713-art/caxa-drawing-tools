@@ -23,14 +23,15 @@
 - `feat/qt6-frontend` 预览分支提供 PySide6/Qt6 上传与查询界面；查询页左侧支持
   ProductFolder 首屏、逐级展开的只读设计树、从查询结果反向定位，以及查询中
   可直接取消。
-- PartContext 一次性重构已完成并收口上线于 `feat/qt6-frontend`
+- PartContext、DesignPath 与统一设计树定位架构已完成并进入稳定维护阶段
   （`06bb619` 及后续稳定性补强：`PartContextResolver`、`DesignTreeLoader`、
   `DesignTreeLocator`、`part_basic_by_id`、三态 `ReferenceState`、SQLite Schema `v3`
   分代隔离与部分刷新快照保护、内存 section TTL/LRU、单命令优先级调度闸门
   `_PriorityCommandGate`、helper 重连 `session_generation` 失效机制，以及
   `CaxaQueryService.navigate()` 内部委托 `PartContextResolver`），同时保留
-  [核心约束声明](docs/CORE_CONSTRAINTS.md) 定义的合并/正式发版终止边界与 Tk
-  同名公共 API 兼容。
+  [核心架构约束](docs/CORE_CONSTRAINTS.md) 定义的统一 Locator 入口、缓存身份、
+  写安全边界与 Tk 同名公共 API 兼容。旧的一次性重构授权和评审已移至
+  [重构归档](docs/archive/refactor/README.md)，只用于追溯。
 - 上传端可独立运行，不依赖 Qwen 或识别模块；查询页的 PDF 预览使用
   轻量 `pypdfium2 + Pillow` 逐页渲染，不会引入 Qwen 或 OCR。上传、建对象、关系变更
   和流程写入仍只走 EAP SDK；只有查询页允许通过 helper 复用 CAXA 自带配置和
@@ -235,8 +236,10 @@ python tests\run_external_acceptance.py tests\acceptance\process_only_ui_accepta
   遇到“待核实”，由操作员在上传助手核实。
 
 更完整的信息见 [文档索引](docs/README.md)、
+[现行架构约束](docs/CORE_CONSTRAINTS.md)、
 [业务规则](docs/BUSINESS_REQUIREMENTS.md)、
 [实现说明](docs/IMPLEMENTATION.md)、
+[重构过程归档](docs/archive/refactor/README.md)、
 [CAXA 内部接口与抓包](docs/CAXA_INTERNALS.md)、
 [构建与真机测试](docs/BUILD_AND_TEST.md) 和
 [验证记录](docs/VALIDATION.md)。

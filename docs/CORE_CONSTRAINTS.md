@@ -1,78 +1,149 @@
-# 核心约束声明：Qt6 PartContext 预览分支重构
+# 核心架构约束（稳定维护）
 
-## 0. 本次重构的最高原则
+## 0. 状态与适用范围
 
-**状态：仅在 `feat/qt6-frontend` 尚未正式发版、尚未合并到主分支/稳定分支时有效。**
+**状态：现行有效。生效日期：2026-12-11。**
 
-生效起点：2026-12-10；适用对象：本次 Qt6 PartContext、设计树定位与查询解析
-重构。
+Qt6 PartContext、DesignPath、DesignTreeStore、统一 Locator 和查询/设计树公共
+解析链已经完成落地并通过离线验收。自本文生效起，该能力进入稳定维护阶段：
 
-本声明不是长期兼容承诺，也不是可以反复使用的“推倒重写”授权。它只适用于这次
-Qt6 预览版 PartContext、设计树定位和查询解析的一次性架构重建。首次合并到
-`main`、正式发布 `v1.4.0` 或将该能力转为稳定产品边界后，本声明立即失效，后续
-工作必须遵守稳定 API、兼容迁移和渐进演进要求。
+- 不再引用 2026-12-10 的“预览分支一次性重构授权”作为整体重写依据；旧授权
+  已归档到 [`archive/refactor/2026-12-10_preview_rewrite_gate.md`](archive/refactor/2026-12-10_preview_rewrite_gate.md)。
+- 后续改动必须保护已确认的业务行为、公共入口、缓存身份和写安全边界。
+- 数据结构、协议或调用链的破坏性调整必须作为独立架构变更，完成兼容/迁移、
+  回归和现场验收，不能以“重构尚未结束”为由直接替换。
 
-### 0.1 目标架构优先
+本文约束查询页、上传页设计树、PartContextResolver、DesignTreeLocator、
+DesignTreeLoader、DesignTreeStore、PartReadPort/QueryService、helper 只读协议
+及其测试。CAXA EAP 写入、上传状态机、journal、恢复核实和借用撤回继续受
+[`BUSINESS_REQUIREMENTS.md`](BUSINESS_REQUIREMENTS.md) 约束。
 
-1. 先定义领域模型、数据契约、状态语义、并发边界和验收标准，再决定复用哪些代码。
-2. 旧代码只提供业务知识、已验证的 CAXA 数据访问经验、现场兼容信息、性能基线和
-   回归证据，不构成目标架构约束。
-3. Python API、类结构、模块边界、helper 协议、参数/返回格式、缓存 schema、
-   SQLite 表结构、node ID 和查询流程均允许重新设计或整体替换。
-4. 可以删除旧接口并让全部 Qt 调用点一次性切换；不保留长期双轨、兼容开关或
-   没有实际调用价值的兼容层。
-5. 现有 SQLite 缓存是派生数据。新模型需要时可以废弃旧库并从 CAXA 重建，不要求
-   迁移历史缓存。
-6. Resolver、Locator、Loader、Store、Port 只是候选职责名，不是强制架构。更简单
-   的结构若能完整满足契约，应优先简化，不为抽象而抽象。
-7. 不以“改动范围大”或“旧代码已经存在”为理由，保留错误模型、重复查询、模糊
-   状态或不可靠缓存写入。
-8. 分阶段实施用于控制依赖和验证风险，不代表渐进兼容。合入预览版前必须完成全部
-   调用点切换并删除旧路径。
+## 1. 单一公共解析边界
 
-### 0.2 必须保护的是业务语义
+1. Part 查询、Product/ProductFolder 解析、owner/borrow 路径判定和设计树节点
+   定位必须通过公共 `PartContextResolver` 与 `DesignTreeLocator` 完成。
+2. 查询页和上传页不得自行组合 `search -> navigation -> parents -> roots ->
+   children`，不得各自维护一套图号拼接或 `folder_paths[0]` 规则。
+3. 页面依赖领域结果和窄接口，不直接依赖 helper 命令、SQL 表名、缓存 schema
+   或稳定 node ID 的构造算法。
+4. `DesignTreeLocator.locate()` 是唯一定位入口。`PartContext` 作为可选输入；
+   Locator 内部选择“复用已解析上下文”或“执行完整解析”。页面不得选择快速/
+   慢速策略，不得绕过 Locator。
+5. 已有完整上下文时必须复用 basic、Product、owner chain、Product-root edge
+   和 canonical folder；不得重新搜索、重读父链或重新解析 Product。
+6. 上传计划节点、计划关系和文档变更覆盖层继续由上传页拥有。覆盖层只引用
+   已确认的现网锚点，不得写入基础设计树缓存。
 
-以下边界继续作为硬要求：
+## 2. 领域模型与状态语义
 
-- 查询页的搜索、选择、树节点点击、属性、文档、版本、流程、PDF 预览和批量导出。
-- 上传页设计树搜索、定位、懒加载、分页和选择同步。
-- 上传计划 overlay、计划关系、菜单、拖放和计划虚拟节点仍由上传侧拥有。
-- 上传计划节点不得写入基础设计树缓存。
-- CAXA 写操作继续走既有 EAP 写边界；只读解析层不得执行上传、建对象、借文档、
-  建/删关系或流程写入。
-- 主分支成熟上传状态机、journal、恢复核实和借用撤回不在这次重构范围内，且本次
-  重构不得影响 `main` 主分支。
-- Tk 查询页（`app/query_view.py`）在本分支仍依赖的公共查询方法必须保留同名且
-  作用一致的对外 API（其内部实现允许重写并委托到新公共架构）。
+1. `part_id` 是同一账号内 Part 的主键；图号用于搜索、显示和实测一致性校验。
+2. `reference` 使用 `OWNER / BORROW / UNKNOWN` 三态。UNKNOWN 不得被猜成 owner
+   或 borrow；无法证明唯一路径时返回 `INCOMPLETE` 或 `AMBIGUOUS`。
+3. `ReadResult` 必须区分 `NOT_REQUESTED / LOADED / EMPTY / PARTIAL / ERROR /
+   CANCELLED`，并保留 source、complete、freshness、warnings、errors、timing
+   和 generation。
+4. 路径结论使用 `RESOLVED / AMBIGUOUS / NOT_FOUND / INCOMPLETE / CYCLE /
+   CANCELLED`。空列表不能同时表示“确认不存在”和“读取失败”。
+5. 同一图号多个 Part、同一 Part 多个 owner 父级、多个有效 ProductFolder 或
+   无法唯一复核的借用位置，均不得静默取第一个候选。
+6. `complete` 表示本次读取流程完成，不等于数据仍新鲜；freshness 必须单独记录。
 
-### 0.3 旧实现的正确用途
+## 3. 设计树与缓存约束
 
-审查旧代码时只回答：
+1. ProductFolder 必须使用 canonical display path，并验证其从设计树根可达。
+2. Part-Part 与 Product-Part 边使用稳定关系身份。node ID 必须由边类型、
+   parent、link class 和 link ID 构造，不能依赖结果到达顺序。
+3. `node_write_seq` 保护节点事实；`children_generation` 保护直接子项集合；
+   children 分页先写 staging，完整、同源、游标前进且身份校验通过后原子切换。
+4. 新 generation 失败时保留旧 active snapshot，并标记 stale；旧请求不得覆盖
+   新快照。账号、cache path 或 session generation 不匹配的提交必须拒绝。
+5. 路径定位只写入所需的路径骨架；展开时由同一 Loader/Direct SQL 补齐真实
+   直接子项。定位完成后必须补齐路径上每个 ProductFolder/Product/Part 层级，
+   表现与逐级手工展开一致，不能停在只显示目标行的骨架状态。
+6. 父级补载结果若不包含刚定位的目标，必须中止缓存换代并保留旧骨架，不能清空
+   用户当前定位。
+7. 刷新 Product 根零件时只删除真正消失或关系身份变化的子树；仍存在的节点应
+   保留已加载子项，避免逐级补全过程中破坏目标路径。
+8. 预检结果可增量种入系列目录、Product 和整机 Part，但必须标记为 stale/partial，
+   只用于即时展示与锚点，不能冒充完整的现网设计树。
+9. ProductFolder 索引必须缓存 canonical path、folder ID 和 folder 对象映射。
+   展开目录直接复用对象读取直接 Product，禁止每次点击重新从根目录递归查找。
 
-- 业务实际需要哪些数据？
-- 哪些 CAXA/EAP/COM 调用已在现场验证可用？
-- 哪些读取存在性能成本、线程限制或已知边界？
-- 哪些测试、fixture、日志和现场样本可以作为回归证据？
+## 4. 并发、取消与调度
 
-不得从“当前已有某函数、某表或某命令”直接推导出“新架构必须继续使用它”。
+1. QueryPage 与上传页各自拥有查询服务和 helper 会话；可共享代码与账号 SQLite，
+   不得共享一个能被任一页面 `abort()` 的单例会话。
+2. 普通选择切换使用请求级 `CancellationToken`；只有会话所有者关闭/重建连接
+   时才终止 helper。
+3. section single-flight 键至少包含账号、Part、session generation 和 section；
+   waiter 取消只解除自己的订阅，不影响其他订阅者。
+4. 文件大小补全、预取和后台刷新不得长期阻塞 basic、documents、locator 或
+   children 等交互请求。调度需保留优先级和 aging。
+5. helper 瞬态失败重建后必须递增 session generation，旧缓存、旧 single-flight
+   和旧 UI 回包全部失效。
 
-### 0.4 生效与终止条件
+## 5. 读写与数据库边界
 
-本声明在以下任一条件发生时终止：
+1. 上传、创建对象、关系写入、流程写入、写前权威查重和写后权威回读只走 CAXA
+   EAP SDK。
+2. 公共查询路径只允许代码内固定只读 SQL。当前 allowlist 必须集中维护，任何
+   新入口都需要单独评审、参数校验、EAP 回退和回归测试。
+3. helper 不得接受任意 SQL、表名、连接串或数据库凭据；数据库配置和密码解密
+   继续由 CAXA 自带组件完成。
+4. `WITH (NOLOCK)` 查询结果只用于展示、搜索和派生缓存，不得替代上传安全校验。
+5. 短目录名、短图号或名称前缀不能直接证明唯一路径；需要 canonical/membership
+   证据。
 
-- `feat/qt6-frontend` 合并到 `main` 或稳定分支；
-- `v1.4.0` 或其他包含本次重构的版本正式发布；
-- 项目明确宣布该查询/设计树能力进入稳定维护阶段。
+## 6. 性能约束
 
-终止后：
+1. 空缓存展示定位不得同步构建全库 ProductFolder→Product path 索引。
+2. Product 的 canonical folder 应由目标 Product 的目录关系解析；完整路径证据
+   可复用，短路径仍须消歧。
+3. 搜索结果已经取得 `PartContext` 时，定位复用其上下文，Locator 不应产生额外
+   Product/父链查询。
+4. 查询页和上传页应在后台预热 helper、目录骨架及 folder 对象映射；预热不得
+   阻塞首屏绘制。
+5. 设计树展开优先使用固定只读 SQL；EAP 仅作窄回退。目录已缓存时的首次展开目标
+   为百毫秒以内，映射命中后应达到毫秒级。
+6. 搜索结果超过单页时必须提供分页/明确截断提示。当前 helper 搜索上限为 500，
+   UI 每页 100 项；达到上限必须要求细化关键词。
 
-- 不得再以“预览分支没有历史包袱”为由整体替换公共 API、helper 协议、缓存 schema
-  或调用链；
-- 必须保护稳定行为，使用兼容迁移、版本化协议、缓存迁移或明确的破坏性升级流程；
-- 新的整体架构调整应作为单独架构项目重新论证，不得继续引用本声明。
+## 7. 兼容与变更控制
 
-### 0.5 交付口径
+1. 稳定维护阶段必须优先兼容现有调用者和缓存；破坏性变更需版本化协议、迁移
+   方案、回滚策略和明确发布说明。
+2. Tk 查询页仍依赖的公共 API 必须保留同名、同语义的窄封装。
+3. helper 协议新增命令必须同步更新 `READ_COMMANDS`/写命令边界、FixtureBridge、
+   helper 指纹、构建记录和验收矩阵。
+4. SQLite 派生缓存可以在明确迁移/重建方案下调整 schema；上传 journal 的执行
+   语义和恢复证据不得作为查询重构的附带改动。
+5. 任何修复必须优先落在公共组件，不能先修一个页面再复制到另一个页面。
 
-目标架构一次定稿，旧路径一次性退场；
-实现按依赖分阶段完成，每个阶段有自动化测试；
-全部阶段验收通过后，作为完整预览版本整体交付。
+## 8. 验证门槛
+
+涉及查询/设计树的行为改动至少完成：
+
+- 相关定向回归；
+- 全量单元测试；
+- `compileall` 和 `git diff --check`；
+- 适用的独立、边界、UI、工艺 UI 外部验收；
+- Qt 启动冒烟；
+- 修改 helper 时重编 x86 EXE、校验源码/EXE 指纹并执行真实 CAXA 只读探针；
+- 涉及上传锚点、关系、流程时完成相应写边界回归和现场小批验收。
+
+历史重构过程、评审正文、逐日验证记录和临时施工规范统一归档到
+[`archive/refactor/`](archive/refactor/)。活跃文档只保留当前规则、现行架构、
+当前验证状态和未完成事项。
+
+## 9. 不可接受的做法
+
+- 在页面重新拼接 ProductFolder/root/parent/children；
+- 以图号代替 `part_id` 作为缓存和解析主键；
+- 假设 `part_id -> node_id` 一对一；
+- 使用 `folder_paths[0]`、`products[0]`、`find_part_nodes()[0]` 静默消歧；
+- 将计划节点写入基础设计树缓存；
+- 把 stale/partial 预检缓存当作权威设计树；
+- 用文件大小下载或后台全量索引阻塞交互导航；
+- 只补目标行而不加载真实父级兄弟集合；
+- 对 `ok=true + errors`、`complete=false` 或 UNKNOWN reference 退化成成功空集合；
+- 以旧“一次性重写”授权否定当前稳定 API、缓存和兼容要求。

@@ -19,7 +19,8 @@ Before changing behavior, refactoring, or acting on an external review:
    `docs/VALIDATION.md` in the same change with the date, requirement,
    implementation status, and validation evidence. Mark superseded historical
    values as historical instead of presenting them as current.
-7. `docs/CORE_CONSTRAINTS.md` authorizes target-architecture-first redesign only
-   while the Qt6 PartContext work remains an unmerged, unreleased preview branch.
-   It expires when that work merges into `main`/a stable branch or is formally
-   released. Never cite it to justify wholesale rewrites after that point.
+7. `docs/CORE_CONSTRAINTS.md` is the current stable-maintenance architecture
+   contract for query and design-tree work. The former one-time preview-branch
+   rewrite authorization has been archived; never cite it to justify wholesale
+   rewrites. Preserve established public entry points, cache identities,
+   migration paths, and write-safety boundaries when changing the architecture.
