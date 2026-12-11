@@ -925,6 +925,8 @@ class CaxaUploader:
         machine: str,
         product_name: str = "",
         product_folder: str = "",
+        *,
+        allow_full_index: bool = True,
     ):
         """Resolve a 03 Product by machine code, then exact series name.
 
@@ -1051,6 +1053,17 @@ class CaxaUploader:
                     )
                 )
                 return product
+
+        # Exact Part, Product identity and optional exact-name+folder lookups
+        # have all completed. A missing match means the supplied name is a
+        # creation name; a full Product/ProductFolder scan cannot prove a
+        # different Product and can take tens of seconds.
+        if not part_candidates and not allow_full_index:
+            self.log(
+                "未找到整机产品 %s（图号、零件、名称和目录精确复核均未命中）"
+                % machine
+            )
+            return None
 
         index = self.load_product_index()
         identity_matches = [

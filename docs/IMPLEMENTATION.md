@@ -78,6 +78,10 @@ app/
 ### 3.2 `03` 整机查找与系列目录索引
 
 - **整机 Part 优先**：`find_existing_machine_part()` 在预检和上传前先按 `03.*` 图号精确查询 Part；唯一命中直接复用，多条命中以 `machine_part_duplicate` 阻止；仅未命中时才走 `find_product_for_machine()`（先 `ProductPartLink` 反查，再回退精确 `IdentityNo` 与 `名称 + ProductFolder` 消歧）。
+- **有界 Product 复核**：预检和写前检查中，精确 Part、Product identity、
+  `名称 + ProductFolder` 均未命中时，用户填写的名称视为拟创建名称，直接计划
+  创建 Product；该路径不得加载全量 Product 索引。全量根零件反查只保留给已有
+  Part、Product identity 异常的兼容场景。
 - **会话缓存系列目录**：helper 只读命令 `product_folder_index` 在会话内递归一次 ProductFolder 树（不扫描目录下 Product），Python 端 `load_series_folder_index()` 与 `resolve_series_product_folder()` 动态匹配实际目录名与别名组（`OM/OV/OW → OW系列`、`LSYZ`、`GPZ`、`QT`、精确 `NS`、`SFC/SFD`、`HT合同特殊/HGB系列` 等），`03.W6.*` 留白交人工指定。
 
 ### 3.3 已有原件与真实关系预检
@@ -897,7 +901,7 @@ helper 只读命令、页面投影还是上传计划覆盖层，并把修复放�
 
 离线门槛为全量单测、`compileall`、`git diff --check`、适用外部验收和 Qt 启动
 冒烟；修改 helper 时还必须重编 x86 EXE。现场验收按
-[`BUILD_AND_TEST.md`](BUILD_AND_TEST.md) §4.4 的 `U0–U30` 执行，当前基线与
+[`BUILD_AND_TEST.md`](BUILD_AND_TEST.md) §4.4 的 `U0–U32` 执行，当前基线与
 工件指纹见 [`VALIDATION.md`](VALIDATION.md)。
 
 ### 15.12 不可接受的做法

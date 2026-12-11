@@ -1253,6 +1253,8 @@ class TestUploadSideDesignTreeLinkage(unittest.TestCase, _IsolatedEnvMixin):
             "planned_parent_warnings": [],
         }
         try:
+            page.ip_edit.clear()
+            page.user_edit.clear()
             with (
                 patch.object(page, "refresh_tree") as refresh,
                 patch.object(
@@ -1261,9 +1263,23 @@ class TestUploadSideDesignTreeLinkage(unittest.TestCase, _IsolatedEnvMixin):
                 ) as seed_cache,
                 patch("qt_ui.upload_page.QMessageBox"),
             ):
-                page._on_precheck_done({}, info)
+                page._on_precheck_done(
+                    {},
+                    info,
+                    {
+                        "ip": "192.0.2.1",
+                        "port": 8900,
+                        "user": "tester",
+                        "password": "pw",
+                    },
+                )
             self.assertEqual(refresh.call_count, 1)
             seed_cache.assert_called_once_with(page._last_precheck_info)
+            self.assertEqual(
+                page.current_connection_settings()["user"],
+                "tester",
+            )
+            self.assertEqual(page._build_settings()["ip"], "192.0.2.1")
         finally:
             page.shutdown()
             page.deleteLater()

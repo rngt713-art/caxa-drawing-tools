@@ -11,7 +11,7 @@
 | 检查 | 当前结果 |
 | --- | --- |
 | Python 字节码编译 | `python -m compileall -q app` 通过 |
-| 全量单元测试 | `python -m unittest discover -s tests -q`：`437` 项通过，`skipped=2` |
+| 全量单元测试 | `python -m unittest discover -s tests -q`：`439` 项通过，`skipped=2` |
 | 独立验收 | `19` 项通过 |
 | 边界/C# 源码验收 | `9` 项通过 |
 | 真实 Tk UI 验收 | `49` 项通过 |
@@ -36,11 +36,12 @@
 | --- | --- | --- |
 | `app/caxa/caxa_helper/caxa_helper.cs` | `7ea5835cf2686e4418ab3de1ad5a953b94ff604748d9b8f8aee16a953418ac37` | ProductFolder 对象缓存与当前只读查询命令 |
 | `app/caxa/caxa_helper/caxa_helper.exe` | `dc2f9bc05fc6377628e62b07e0d2c035f4af59f91bdb42992bb8d996b74ac534` | 当前 x86 helper |
-| `outputs/release-v1.4.0-qt6-preview.44/CAXA-Drawing-Uploader-Qt6-Preview.exe` | `12f9792ab70c329654909629198842ba82820da66cd47475809f4556c170ff62` | 顶层目录正规重解析版 |
-| `outputs/CAXA-Qt6-preview.44-顶层目录正规重解析版.zip` | `5f8477d742d1e053512f98718f992ee9bd96218b383392124c85462d929024ca` | 当前现场验收包 |
+| `outputs/release-v1.4.0-qt6-preview.45/CAXA-Drawing-Uploader-Qt6-Preview.exe` | `fa2d6b9818fa57da738f961ce30ac58b545c627d3684453f71bbb854f02f2049` | 预检快速复核与定位修复版 |
+| `outputs/CAXA-Qt6-preview.45-预检快速复核与定位修复版.zip` | `78232cb480db49a5d448b1acdc93b902920795833ae381d1702c3a9a66ca29a2` | 当前现场验收包 |
 
-基础代码基线为 `b5532148bfebb92abe33b1376575be3f94d329d7`；preview.44
-包含其后的顶层 canonical folder 重解析修复。helper 未修改。
+基础代码基线为 `b5532148bfebb92abe33b1376575be3f94d329d7`；preview.45
+包含其后的顶层 canonical folder 重解析和预检有界 Product 复核修复。
+helper 未修改。
 
 ## 3. 当前现场状态
 
@@ -61,7 +62,7 @@
 ## 4. 当前验收入口
 
 查询和设计树在现场按 [`BUILD_AND_TEST.md`](BUILD_AND_TEST.md) §4.4 的
-`U0–U30` 执行。重点包括：
+`U0–U32` 执行。重点包括：
 
 1. 连续切换 Part、目录、搜索结果和左右设计树，不出现旧结果覆盖新选择；
 2. 查询中取消后立即重查，且只关闭必要的请求或会话；
@@ -91,7 +92,7 @@
 - `git diff --check` 通过；
 - 11 份受影响或新建文档中的 `187` 个相对链接全部存在；
 - 活跃文档中已无“一次性重构授权仍有效”“直接重构实施顺序”等施工期口径；
-- 文档治理阶段未修改运行代码或 helper；随后完成的定位修复与 preview.44
+- 文档治理阶段未修改运行代码或 helper；随后完成的定位修复与 preview.45
   构建单独记录在 §7。
 
 ## 7. 2026-12-11 借用子项定位修复
@@ -127,8 +128,41 @@ Product `1394`、root edge `1394 → 32799` 和 canonical folder `NA系列`；�
   依赖目录节点已经物化；
 - 回归新增顶层单段 canonical folder 的重解析成功路径，并继续断言用户手输短
   folder hint 不会被直接查询；
-- 全量单元测试 `437` 项通过（`skipped=2`）；
+- 全量单元测试 `439` 项通过（`skipped=2`）；
 - 4 套外部验收 `79` 项全部通过；
-- preview.44 已构建并通过 12 秒启动冒烟；
+- preview.45 已构建并通过 12 秒启动冒烟；
 - 本机真实 CAXA 只读验证 `03.NA.050200-T01` 下 5 个借用子项全部
   `RESOLVED`。
+
+## 8. 2026-12-11 预检有界复核、计划定位与连接快照修复
+
+诊断包显示，首次预检已命中目录 `03.HT.HSG10-37 → HT合同特殊`，但填写系列
+产品名称后再次预检会加载 `1727` 个 Product。根因是精确 Part、Product
+identity、名称和目录均未命中后，代码仍把全量 Product 索引当作必要的否定证据。
+
+现在产品名称明确视为“拟创建名称”：
+
+- 精确 Part、Product identity 和 `name + ProductFolder` 查完即结束；
+- 均未命中且目录存在时返回 `requires_product_name=false`；
+- Product/Part 标记为待创建，不再调用 `list_products`；
+- 全量根零件反查只保留给已有 Part、Product identity 异常的兼容上传场景。
+
+预检结果同时写回清单项的 Product/Part/Folder 状态，即使临时预检对象丢失，
+定位仍可直接落到已确认 ProductFolder。成功预检的连接 settings 作为会话内快照
+保留；UI 连接控件意外为空时可复用该快照，账号或服务器发生新输入时立即失效。
+
+真实验收：
+
+- 任务 `T20261211164122-288d63` 已完成；
+- Product：`2056 / 03.HT.HSG10-37 / HSG10-37`，目录 `HT合同特殊`；
+- 整机 Part：`44808 / 03.HT.HSG10-37`；
+- 工艺文档：`15477 / P03.HT.HSG10-37.pdf / CappDocument / a.1`；
+- “审核打印”流程：`16517`，状态“运行中”；
+- 独立只读回读确认 ProductFolder、Part、文档和流程关系均存在；
+- 创建完成后同目标预检约 `3.9s`；
+- 回归覆盖新品名未命中时不触发全量 `list_products`；
+- 全量单元测试 `439` 项通过（`skipped=2`），4 套外部验收 `79` 项通过；
+- preview.45 已构建并通过 12 秒启动冒烟。
+
+查询页本轮没有代码修改。用户已完成查询页真机测试，除“借用粘贴”和
+“为此图纸升版”外，其余功能均通过；这两项继续列为待验收。

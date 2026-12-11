@@ -970,6 +970,42 @@ class OwnBorrowTests(unittest.TestCase):
             any(call.get("cmd") == "list_products" for call in bridge.calls)
         )
 
+    def test_missing_part_and_product_name_miss_never_scans_full_index(self):
+        class NewProductBridge(RuleBridge):
+            def call(self, cmd, timeout=240.0, idempotent=None):
+                name = cmd.get("cmd")
+                self.calls.append(cmd)
+                if name == "query_parts":
+                    return {"ok": True, "items": []}
+                if name == "query_objects":
+                    return {"ok": True, "items": []}
+                if name == "query_product":
+                    return {"ok": True, "items": []}
+                if name == "find_product_in_folder":
+                    return {"ok": True, "found": []}
+                if name == "list_products":
+                    self.fail(
+                        "a product to be created must not trigger the full index"
+                    )
+                return super().call(cmd, timeout, idempotent)
+
+        bridge = NewProductBridge()
+        uploader = CaxaUploader(bridge)
+        product = uploader.find_product_for_machine(
+            "03.HT.HSG10-37",
+            product_name="HSG10-37",
+            product_folder="HT合同特殊",
+            allow_full_index=False,
+        )
+        self.assertIsNone(product)
+        self.assertFalse(
+            any(call.get("cmd") == "list_products" for call in bridge.calls)
+        )
+        self.assertNotIn(
+            "find_product_in_folder",
+            [call.get("cmd") for call in bridge.calls],
+        )
+
     def test_existing_machine_part_skips_product_resolution(self):
         class ExistingPartBridge(RuleBridge):
             def call(self, cmd, timeout=240.0, idempotent=None):
@@ -1101,6 +1137,17 @@ class OwnBorrowTests(unittest.TestCase):
     def test_partial_product_index_cannot_report_an_authoritative_miss(self):
         class PartialIndexBridge(RuleBridge):
             def call(self, cmd, timeout=240.0, idempotent=None):
+                if cmd.get("cmd") == "query_parts":
+                    return {
+                        "ok": True,
+                        "items": [
+                            {
+                                "object_id": 44510,
+                                "identity": "03.HX21.E20H-03L",
+                                "name": "呼吸空气压缩机",
+                            }
+                        ],
+                    }
                 if cmd.get("cmd") == "query_objects":
                     return {"ok": True, "items": []}
                 if cmd.get("cmd") == "list_products":
@@ -1337,7 +1384,7 @@ class MachineAndClassTests(unittest.TestCase):
         self.assertEqual(row["code"], "03.HW.025400-11T01")
         self.assertFalse(row["product_exists"])
         self.assertFalse(row["part_exists"])
-        self.assertTrue(row["requires_product_name"])
+        self.assertFalse(row["requires_product_name"])
         self.assertFalse(row["has_machine_drawing"])
         self.assertEqual(row["requested_name"], "HW2.5-40")
         self.assertEqual(info["missing_product_parts"], [])

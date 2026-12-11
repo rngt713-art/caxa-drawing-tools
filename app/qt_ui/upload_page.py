@@ -100,6 +100,7 @@ class QtUploadPage(QWidget):
         self._last_identity: tuple[str, int, str] | None = None
         self._last_result: dict | None = None
         self._last_precheck_info: dict | None = None
+        self._last_precheck_settings: dict | None = None
         self._series_product_required_codes: set[str] = set()
         self._batch_id = ""
 
@@ -130,6 +131,25 @@ class QtUploadPage(QWidget):
 
     def current_connection_settings(self) -> dict:
         """Return live CAXA connection values for shared query reuse."""
+        if (
+            not self.ip_edit.text().strip()
+            and not self.user_edit.text().strip()
+            and self._last_precheck_settings
+        ):
+            return {
+                "server_ip": str(
+                    self._last_precheck_settings.get("ip") or ""
+                ).strip(),
+                "server_port": str(
+                    self._last_precheck_settings.get("port") or ""
+                ).strip(),
+                "user": str(
+                    self._last_precheck_settings.get("user") or ""
+                ).strip(),
+                "password": str(
+                    self._last_precheck_settings.get("password") or ""
+                ),
+            }
         return {
             "server_ip": self.ip_edit.text().strip(),
             "server_port": self.port_edit.text().strip(),
@@ -142,6 +162,7 @@ class QtUploadPage(QWidget):
 
     def shutdown(self) -> None:
         self._closed = True
+        self._last_precheck_settings = None
         for timer in (
             self._daily_update_timer,
             self._relaunch_timer,
@@ -1279,6 +1300,7 @@ class QtUploadPage(QWidget):
             self.tree.cancel_inline_edit()
             self._series_product_required_codes.clear()
             self._last_precheck_info = None
+            self._last_precheck_settings = None
             self.manifest_path = manifest_path
             self.bundle = bundle
             self._ensure_batch_id()
@@ -1942,11 +1964,12 @@ class QtUploadPage(QWidget):
     # ------------------------------------------------------------------
 
     def _build_settings(self) -> dict:
+        connection = self.current_connection_settings()
         return ui_logic.snapshot_settings(
-            ip=self.ip_edit.text(),
-            port=self.port_edit.text(),
-            user=self.user_edit.text(),
-            password=self.password_edit.text(),
+            ip=connection["server_ip"],
+            port=connection["server_port"],
+            user=connection["user"],
+            password=connection["password"],
             duplicate_policy=ui_logic.duplicate_policy_value(
                 self.duplicate_combo.currentText()
             ),
@@ -1986,6 +2009,7 @@ class QtUploadPage(QWidget):
         key = ui_logic.identity_key(settings)
         if self._last_identity is not None and key != self._last_identity:
             self._last_precheck_info = None
+            self._last_precheck_settings = None
             changed = ui_logic.invalidate_successes(
                 self.items, "服务器/账号已变更，需重新上传"
             )
@@ -2503,7 +2527,11 @@ class QtUploadPage(QWidget):
             lambda: precheck_with_caxa(
                 snapshot, ui_logic.account_from(settings), log=self.log
             ),
-            on_result=lambda info: self._on_precheck_done(snapshot, info),
+            on_result=lambda info: self._on_precheck_done(
+                snapshot,
+                info,
+                settings,
+            ),
             on_error=lambda exc: self._on_task_error(
                 "预检失败 %s: %s" % (type(exc).__name__, exc)
             ),
@@ -2511,10 +2539,16 @@ class QtUploadPage(QWidget):
             name="caxa-qt-precheck",
         )
 
-    def _on_precheck_done(self, snapshot: dict, info: dict) -> None:
+    def _on_precheck_done(
+        self,
+        snapshot: dict,
+        info: dict,
+        settings: dict,
+    ) -> None:
         if self._closed:
             return
         self._last_precheck_info = dict(info) if isinstance(info, dict) else {}
+        self._last_precheck_settings = dict(settings)
         if hasattr(self, "side_design_tree"):
             self.side_design_tree.apply_precheck_info(self._last_precheck_info)
         ui_logic.apply_precheck_items(self.items, snapshot)

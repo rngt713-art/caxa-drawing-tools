@@ -302,15 +302,27 @@ def find_machine_product(
     machine: str,
     product_name: str = "",
     product_folder: str = "",
+    *,
+    allow_full_index: bool = True,
 ):
     """Resolve a 03 Product with the same identity/name rules as uploads."""
     resolver = getattr(uploader, "find_product_for_machine", None)
     if callable(resolver):
-        return resolver(
-            machine,
-            product_name=product_name,
-            product_folder=product_folder,
-        )
+        try:
+            return resolver(
+                machine,
+                product_name=product_name,
+                product_folder=product_folder,
+                allow_full_index=allow_full_index,
+            )
+        except TypeError as exc:
+            if "allow_full_index" not in str(exc):
+                raise
+            return resolver(
+                machine,
+                product_name=product_name,
+                product_folder=product_folder,
+            )
     return uploader.find_product(machine)
 
 
@@ -1610,15 +1622,12 @@ def upload_bundle(manifest: dict, account: dict, *, on_duplicate: str = "append_
                 requested_name = str(
                     target.get("series_product_name") or ""
                 ).strip()
-                product = (
-                    find_machine_product(
-                        uploader,
-                        machine_code,
-                        product_name=requested_name,
-                        product_folder=requested_folder,
-                    )
-                    if requested_name
-                    else None
+                product = find_machine_product(
+                    uploader,
+                    machine_code,
+                    product_name=requested_name,
+                    product_folder=requested_folder,
+                    allow_full_index=False,
                 )
                 folder_name = (
                     str((product or {}).get("folder_path") or "").strip()
@@ -1640,8 +1649,13 @@ def upload_bundle(manifest: dict, account: dict, *, on_duplicate: str = "append_
                     if product is not None and str(product.get("name") or "").strip():
                         item["series_product_name"] = str(product.get("name") or "").strip()
                     item["series_product_exists"] = product is not None
+                    item["series_machine_exists"] = part is not None
                     item["series_product_part_exists"] = part is not None
+                    item["series_product_part_id"] = (
+                        (part or {}).get("object_id")
+                    )
                     item["series_product_folder_exists"] = folder is not None
+                    item["series_product_folder_will_create"] = False
                     item["series_product_folder_will_create"] = False
                 if product is None and not requested_name:
                     raise CaxaError(
@@ -2623,6 +2637,7 @@ def _find_machine_product_with_cache(
         machine_code,
         product_name=product_name,
         product_folder=product_folder,
+        allow_full_index=False,
     )
 
 
@@ -2792,18 +2807,14 @@ def precheck_with_caxa(
             requested_name = str(
                 target.get("series_product_name") or ""
             ).strip()
-            product = (
-                _find_machine_product_with_cache(
-                    uploader,
-                    active_cache,
-                    machine_code,
-                    product_name=requested_name,
-                    product_folder=requested_folder,
-                    log=log,
-                    cache_stats=cache_stats,
-                )
-                if requested_name
-                else None
+            product = _find_machine_product_with_cache(
+                uploader,
+                active_cache,
+                machine_code,
+                product_name=requested_name,
+                product_folder=requested_folder,
+                log=log,
+                cache_stats=cache_stats,
             )
             folder_name = (
                 str((product or {}).get("folder_path") or "").strip()
@@ -2822,6 +2833,16 @@ def precheck_with_caxa(
             for item in target["members"]:
                 item["series_product_folder"] = folder_name
                 item["series_product_folder_requested"] = requested_folder
+                item["series_product_exists"] = product is not None
+                item["series_machine_exists"] = part is not None
+                item["series_product_part_exists"] = part is not None
+                item["series_product_part_id"] = (
+                    (part or {}).get("object_id")
+                )
+                item["series_product_folder_exists"] = (
+                    folder is not None if folder_name else True
+                )
+                item["series_product_folder_will_create"] = False
                 if product is not None and str(product.get("name") or "").strip():
                     item["series_product_name"] = str(
                         product.get("name") or ""
@@ -2846,7 +2867,9 @@ def precheck_with_caxa(
                     "requested_name": str(
                         target.get("series_product_name") or ""
                     ).strip(),
-                    "requires_product_name": product is None,
+                    "requires_product_name": (
+                        product is None and not requested_name
+                    ),
                     "has_machine_drawing": bool(
                         target.get("has_machine_drawing")
                     ),

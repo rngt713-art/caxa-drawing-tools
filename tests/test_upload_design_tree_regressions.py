@@ -563,6 +563,35 @@ class UploadDesignTreeRegressionTests(unittest.TestCase):
         data = parent.data(0, Qt.ItemDataRole.UserRole)
         self.assertEqual((data["object_id"], data["identity"]), (101, "LEGACY-PRODUCT"))
 
+    def test_missing_product_precheck_item_locates_folder_without_live_info(self):
+        code = "03.HT.HSG10-37"
+        item = {
+            "code": code,
+            "kind": "machine_drawing",
+            "prechecked": True,
+            "series_product_name": "电驱螺杆天然气压缩机组",
+            "series_product_folder": "HT合同特殊",
+            "series_product_exists": False,
+            "series_product_part_exists": False,
+            "series_product_folder_exists": True,
+        }
+
+        target = upload_design_tree.resolve_upload_tree_target(
+            code,
+            [item],
+            [],
+            {},
+            None,
+        )
+
+        self.assertEqual(target["mode"], "planned_new")
+        self.assertEqual(target["anchor_kind"], "folder")
+        self.assertEqual(target["anchor_folder"], "HT合同特殊")
+        self.assertEqual(
+            target["hints"]["folder_path"],
+            "HT合同特殊",
+        )
+
     def test_precheck_machine_seed_preserves_existing_siblings(self):
         self._seed_parts()
         folder_node = design_tree.folder_node_id(self.folder)
