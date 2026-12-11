@@ -225,7 +225,8 @@ Qt6 预览版在 T7 基础上追加以下检查：
 | **U23** | `part_parents_sql` 返回父信息但 edge child identity/name 为空 | 路径骨架使用 owner-chain chain_nodes 回填，所有中间/目标节点显示真实图号名称，不出现 `(未命名)` |
 | **U24** | 设计树已有 Product 节点，搜索结果需要定位 | 按 product_id 复用 SQLite Product+父目录，不调用全量 product_folder_paths；stale 展示可完成，上传锚点/显式刷新仍强制实时校验 |
 | **U25** | 现场 `01.62.15.1690` 搜索定位性能 | 登录后搜索约 60ms、context 约 100ms、Locator 约 20ms；完整链显示 `01.62 标准件 → 01.62.15 全螺纹螺柱 → 01.62.15.1690 全螺纹螺柱` |
-| **U26** | 从查询结果或上传行定位到路径骨架中的 Part/文档变更 | 定位后补齐目标真实父级的全部直接子项并保持目标选中；补载结果若不含目标则中止缓存换代并保留旧骨架 |
+| **U26** | 从查询结果或上传行定位到路径骨架中的 Part/文档变更 | 定位后逐级补齐路径上所有 ProductFolder/Product/Part 的直接子项并保持目标选中；父级补载结果不含目标时中止缓存换代并保留旧骨架 |
+| **U27** | 空设计树缓存中定位 Product 根零件下的 Part | 直接读取该 Product 的目录成员与 canonical path，不调用全量 `product_folder_paths`；随后逐级加载路径，目标出现后无需手动刷新 |
 
 ---
 

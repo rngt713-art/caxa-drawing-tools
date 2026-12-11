@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import threading
+from collections.abc import Callable
 from typing import Any
 
 from PySide6.QtCore import QItemSelectionModel, QMetaMethod, Qt, QTimer, Signal  # noqa: E402
@@ -2245,6 +2246,9 @@ class QtQueryPage(QWidget):
         item: QTreeWidgetItem,
         *,
         select_node_id: str = "",
+        required_child_node_id: str = "",
+        update_view: bool = True,
+        after_complete: Callable[[], None] | None = None,
     ) -> None:
         row = item.data(0, Qt.ItemDataRole.UserRole)
         if not isinstance(row, dict) or row.get("cycle"):
@@ -2301,7 +2305,7 @@ class QtQueryPage(QWidget):
                     node_id,
                     part_id,
                     page_limit=200,
-                    required_child_node_id=select_node_id,
+                    required_child_node_id=required_child_node_id,
                     token=token,
                     priority=RequestPriority.INTERACTIVE,
                 )
@@ -2328,8 +2332,8 @@ class QtQueryPage(QWidget):
             if current is not None:
                 if updated_row is not None:
                     current.setData(0, Qt.ItemDataRole.UserRole, updated_row)
-                if select_node_id and not any(
-                    str(child.get("node_id") or "") == select_node_id
+                if required_child_node_id and not any(
+                    str(child.get("node_id") or "") == required_child_node_id
                     for child in cached_children
                 ):
                     self._design_loading = False
@@ -2338,15 +2342,16 @@ class QtQueryPage(QWidget):
                         "已定位目标，但父级直接子项中未找到该节点；保留路径骨架。"
                     )
                     return
-                self._mount_design_children(current, cached_children)
-                current.setExpanded(True)
-                selected = self._design_nodes.get(select_node_id)
-                if selected is not None:
-                    self.design_tree.setCurrentItem(selected)
-                    self.design_tree.scrollToItem(
-                        selected,
-                        QAbstractItemView.ScrollHint.PositionAtCenter,
-                    )
+                if update_view:
+                    self._mount_design_children(current, cached_children)
+                    current.setExpanded(True)
+                    selected = self._design_nodes.get(select_node_id)
+                    if selected is not None:
+                        self.design_tree.setCurrentItem(selected)
+                        self.design_tree.scrollToItem(
+                            selected,
+                            QAbstractItemView.ScrollHint.PositionAtCenter,
+                        )
             self._design_loading = False
             self._update_design_busy_ui()
             via_sql = "通过 CAXA 只读数据库" if "readonly" in str(source) else ""
@@ -2360,6 +2365,8 @@ class QtQueryPage(QWidget):
                     "已%s加载 %s 的 %d 个直接子项。"
                     % (via_sql, row.get("identity") or row.get("name") or "", fetched_count)
                 )
+            if after_complete is not None:
+                QTimer.singleShot(0, after_complete)
 
         def _error(exc):
             if self._closed or request_id != self._design_request:
@@ -2656,20 +2663,56 @@ class QtQueryPage(QWidget):
                 or target.text(0)
             )
         )
-        parent = target.parent()
-        if parent is None:
+        self._hydrate_design_ancestors(node_id)
+
+    def _hydrate_design_ancestors(self, node_id: str) -> None:
+        """Hydrate every incomplete folder/product/part level above a target."""
+        cache = self._design_cache
+        if cache is None or self._closed:
             return
-        parent_row = parent.data(0, Qt.ItemDataRole.UserRole)
-        if not isinstance(parent_row, dict):
+        with cache.batch():
+            path = cache.ancestor_path(node_id)
+        missing: dict[str, Any] | None = None
+        for row in path[:-1]:
+            if row.get("kind") not in ("folder", "product", "part"):
+                continue
+            if str(row.get("children_state") or "unknown") != "complete":
+                missing = row
+                break
+        if missing is None:
             return
-        if parent_row.get("kind") not in ("folder", "product", "part"):
+
+        missing_node_id = str(missing.get("node_id") or "")
+        item = self._design_nodes.get(missing_node_id)
+        if item is None:
+            self._render_design_tree(preserve_expanded=True)
+            item = self._design_nodes.get(missing_node_id)
+        if item is None:
+            self.design_status_label.setText(
+                "定位链中的上级节点尚未挂载，无法继续补齐：%s"
+                % (missing.get("identity") or missing.get("name") or missing_node_id)
+            )
             return
-        if str(parent_row.get("children_state") or "unknown") == "complete":
-            return
-        # Locator intentionally writes only the target path skeleton. Once the
-        # target is selected, hydrate its parent so the user sees the same full
-        # sibling set as a normal design-tree expansion.
-        self._load_design_network_children(parent, select_node_id=node_id)
+        self._load_design_network_children(
+            item,
+            update_view=(
+                len(path) >= 2
+                and missing_node_id == str(path[-2].get("node_id") or "")
+            ),
+            select_node_id=(
+                node_id
+                if len(path) >= 2
+                and missing_node_id == str(path[-2].get("node_id") or "")
+                else ""
+            ),
+            required_child_node_id=(
+                node_id
+                if len(path) >= 2
+                and missing_node_id == str(path[-2].get("node_id") or "")
+                else ""
+            ),
+            after_complete=lambda: self._hydrate_design_ancestors(node_id),
+        )
 
     def _set_initial_pane_split(self) -> None:
         if self._pane_initialized:

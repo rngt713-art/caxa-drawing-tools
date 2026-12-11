@@ -697,6 +697,12 @@ Resolver 提供的 Product/owner 证据之上生成；`LocateResult` 可携带�
 - ProductFolder：继续使用受控目录接口并做 canonical/membership 校验；
 - 文档：`query_part_documents` 仅服务 `documents` section。
 
+`part_products_read` 的 `related_objects` 请求同时携带 `folder_paths`。helper
+只在目录骨架索引中维护 `folder_id -> canonical path`，不扫描目录内所有
+Product；返回的完整 Product 路径可直接作为 owner locate 的目录证据。空缓存
+首次定位不得调用 `product_folder_paths` 全库 Product 索引，短叶子目录名仍不得
+绕过完整路径消歧。
+
 `PartReadPort` 不返回裸 `list/dict`。每个只读结果必须使用统一 envelope，至少
 保留 `protocol_version/ok/request_id/data/completeness/source/observed_at/
 warnings/errors/timing`。`ok=false` 必须是 `ERROR`；`ok=true` 但存在未解决

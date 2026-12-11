@@ -1181,11 +1181,7 @@ class DesignTreeCache:
                     if folder_node_id_value == ROOT_NODE_ID
                     else folder_node_id_value.removeprefix("folder:")
                 )
-                connection.execute(
-                    "DELETE FROM nodes WHERE parent_id=? AND kind='product'",
-                    (folder_node_id_value,),
-                )
-                self._delete_orphans_recursive(connection)
+                desired_products: list[tuple[str, int, dict]] = []
                 for value in product_rows:
                     product_id = int(value.get("object_id") or 0)
                     if product_id <= 0:
@@ -1194,6 +1190,21 @@ class DesignTreeCache:
                         product_id,
                         folder_path_key_val,
                     )
+                    desired_products.append((node_id, product_id, value))
+                desired_node_ids = {node_id for node_id, _pid, _value in desired_products}
+                existing_node_ids = {
+                    str(row["node_id"])
+                    for row in connection.execute(
+                        "SELECT node_id FROM nodes "
+                        "WHERE parent_id=? AND kind='product'",
+                        (folder_node_id_value,),
+                    ).fetchall()
+                }
+                stale_node_ids = existing_node_ids - desired_node_ids
+                if stale_node_ids:
+                    self._delete_subtree(connection, stale_node_ids)
+                    self._delete_orphans_recursive(connection)
+                for node_id, product_id, value in desired_products:
                     data = dict(value)
                     paths_list = list(value.get("folder_paths") or [])
                     if folder_display and not paths_list:
@@ -1224,6 +1235,7 @@ class DesignTreeCache:
                         source=source,
                         freshness=FreshnessState.FRESH,
                         session_generation=session_generation,
+                        preserve_children_meta=True,
                     )
                     inserted_count += 1
                 subfolders_count = int(
@@ -1278,14 +1290,7 @@ class DesignTreeCache:
             connection.execute("BEGIN IMMEDIATE")
             try:
                 for product_node in product_nodes:
-                    children = connection.execute(
-                        "SELECT node_id FROM nodes WHERE parent_id=?",
-                        (product_node,),
-                    ).fetchall()
-                    child_ids = [row["node_id"] for row in children]
-                    if child_ids:
-                        self._delete_subtree(connection, child_ids)
-                    inserted_count = 0
+                    desired_roots: list[tuple[str, dict]] = []
                     for value in part_rows:
                         part_id = int(
                             value.get("object_id")
@@ -1306,6 +1311,35 @@ class DesignTreeCache:
                             part_id,
                             link_id=link_id,
                             link_class_id=link_class_id,
+                        )
+                        desired_roots.append((node_id, value))
+                    desired_node_ids = {
+                        node_id for node_id, _value in desired_roots
+                    }
+                    existing_node_ids = {
+                        str(row["node_id"])
+                        for row in connection.execute(
+                            "SELECT node_id FROM nodes WHERE parent_id=?",
+                            (product_node,),
+                        ).fetchall()
+                    }
+                    stale_node_ids = existing_node_ids - desired_node_ids
+                    if stale_node_ids:
+                        self._delete_subtree(connection, stale_node_ids)
+                        self._delete_orphans_recursive(connection)
+                    inserted_count = 0
+                    for node_id, value in desired_roots:
+                        part_id = int(
+                            value.get("object_id")
+                            or value.get("part_id")
+                            or 0
+                        )
+                        link_id = int(value.get("link_id") or 0)
+                        link_class_id = int(value.get("link_class_id") or 1012)
+                        ref_state = parse_reference_state(
+                            value.get("reference")
+                            if "reference" in value
+                            else False
                         )
                         data = dict(value)
                         data.update(
@@ -1338,6 +1372,7 @@ class DesignTreeCache:
                             source=source,
                             freshness=FreshnessState.FRESH,
                             session_generation=session_generation,
+                            preserve_children_meta=True,
                         )
                         inserted_count += 1
                         written += 1

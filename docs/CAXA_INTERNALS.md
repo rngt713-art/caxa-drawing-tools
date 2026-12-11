@@ -340,3 +340,9 @@ EAP SDK 中对应的只读能力：
 3. **稳定边身份（`link_id` / `link_class_id`）**：`product_root_parts_sql` / `product_root_parts` 与 `part_parents_sql` / `part_children_sql` 统一返回 `link_id` 与 `link_class_id`，使缓存层可直接以稳定边节点 ID（`product-root:` / `part-edge:`）防重放覆盖。
 4. **搜索截断指示（`search_parts_sql`）**：使用固定 `TOP (limit + 1)` 准确输出 `truncated` 与 `has_more` 标志，供 Python 搜索层在列表截断时禁止自动盲选。
 5. **目录索引新鲜度与会话代数**：`EnsureProductFolderPaths` 暴露 `built_at`、`session_generation` 与 `force_refresh` 参数，存在任意目录错误时不固化 `_productFolderPathIndex`；Python `CaxaBridge` 在因瞬态错误（如 `"行为传播执行被终止"`）销毁并重建 helper 进程重新登录时递增 `session_generation`，使内存 single-flight 键与 helper 侧会话索引同步失效。
+6. **`related_objects` 的 Product canonical folder**：查询
+   `TopAssemblyInProd` 时可请求 `folder_paths`。helper 不展开 ProductFolder
+   下的所有 Product，而是在目录骨架索引中缓存
+   `folder_id -> canonical path`，再按目标 Product 的
+   `RelatedProductFolders()` 返回完整路径。禁止把只有叶子名的短路径
+   （如 `V1`）直接当作唯一设计树路径；短路径仍须经过完整路径消歧。

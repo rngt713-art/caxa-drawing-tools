@@ -313,6 +313,7 @@ class PartReadPortEnvelopeTests(unittest.TestCase):
                     raise CaxaError("RPC error", stage="related_objects")
                 if oid == 21:
                     return {"ok": True, "items": [], "complete": True}
+                self.assertIn("folder_paths", cmd["properties"])
                 return {
                     "ok": True,
                     "items": [
@@ -321,6 +322,7 @@ class PartReadPortEnvelopeTests(unittest.TestCase):
                             "object_id": 300,
                             "IdentityNo": "01",
                             "name": "通用件",
+                            "folder_paths": ["V1"],
                         }
                     ],
                     "complete": True,
@@ -396,6 +398,7 @@ class PartReadPortEnvelopeTests(unittest.TestCase):
             pr_ok = svc.part_products_read(22)
             self.assertEqual(pr_ok.state, ReadState.LOADED)
             self.assertEqual(pr_ok.value[0].product_id, 300)
+            self.assertEqual(pr_ok.value[0].folder_paths, ("V1",))
 
             # product_folders_read: ok=true + complete=false + items -> PARTIAL
             folders_res = svc.product_folders_read()

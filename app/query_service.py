@@ -2205,7 +2205,7 @@ class CaxaQueryService:
                 "class_id": 1019,
                 "object_id": pid,
                 "role_name": "TopAssemblyInProd",
-                "properties": ["IdentityNo", "name"],
+                "properties": ["IdentityNo", "name", "folder_paths"],
             },
             timeout=60.0,
             token=token,

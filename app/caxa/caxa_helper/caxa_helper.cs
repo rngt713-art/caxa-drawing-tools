@@ -70,6 +70,7 @@ class CaxaHelper
     static int _productFolderPathSessionGeneration = 0;
     static List<object> _productFolderIndexRows;
     static List<object> _productFolderIndexErrors;
+    static Dictionary<int, string> _productFolderPathById;
     static double _productFolderIndexBuiltAt = 0;
     static int _productFolderIndexSessionGeneration = 0;
     static readonly Dictionary<int, PartChildrenCursor> _partChildrenCursors =
@@ -845,6 +846,7 @@ class CaxaHelper
         _productFolderPathSessionGeneration = 0;
         _productFolderIndexRows = null;
         _productFolderIndexErrors = null;
+        _productFolderPathById = null;
         _productFolderIndexBuiltAt = 0;
         _productFolderIndexSessionGeneration = 0;
         try
@@ -880,6 +882,7 @@ class CaxaHelper
         _productFolderPathSessionGeneration = 0;
         _productFolderIndexRows = null;
         _productFolderIndexErrors = null;
+        _productFolderPathById = null;
         _productFolderIndexBuiltAt = 0;
         _productFolderIndexSessionGeneration = 0;
         ClearPartChildrenCursors();
@@ -1272,12 +1275,13 @@ class CaxaHelper
             return;
         _productFolderIndexRows = new List<object>();
         _productFolderIndexErrors = new List<object>();
+        _productFolderPathById = new Dictionary<int, string>();
         foreach (var root in _svc.GetAllRootProductFolders() ??
                  new IEAPProductFolderEntity[0])
         {
             IndexSeriesFolder(
                 root, "", new List<string>(), _productFolderIndexRows,
-                _productFolderIndexErrors);
+                _productFolderIndexErrors, _productFolderPathById);
         }
     }
 
@@ -1298,13 +1302,14 @@ class CaxaHelper
         }
         var rows = new List<object>();
         errors = new List<object>();
+        var pathById = new Dictionary<int, string>();
         try
         {
             foreach (var root in _svc.GetAllRootProductFolders() ??
                      new IEAPProductFolderEntity[0])
             {
                 IndexSeriesFolder(
-                    root, "", new List<string>(), rows, errors);
+                    root, "", new List<string>(), rows, errors, pathById);
             }
         }
         catch (Exception ex)
@@ -1321,6 +1326,7 @@ class CaxaHelper
         _productFolderIndexBuiltAt = builtAt;
         _productFolderIndexSessionGeneration = _helperSessionGeneration;
         _productFolderIndexRows = errors.Count == 0 ? rows : null;
+        _productFolderPathById = errors.Count == 0 ? pathById : null;
         return rows;
     }
 
@@ -1329,10 +1335,13 @@ class CaxaHelper
         string parentPath,
         List<string> parentNames,
         List<object> rows,
-        List<object> errors)
+        List<object> errors,
+        Dictionary<int, string> pathById = null)
     {
         if (folder == null) return;
         string path = NormalizeProductFolderPath(parentPath + "/" + folder.Name);
+        if (pathById != null && folder.ObjectID > 0)
+            pathById[folder.ObjectID] = path;
         var names = new List<string>(parentNames);
         names.Add(Convert.ToString(folder.Name));
         rows.Add(new Dictionary<string, object>
@@ -1350,7 +1359,8 @@ class CaxaHelper
             foreach (var child in folder.Children ??
                      new IEAPProductFolderEntity[0])
             {
-                IndexSeriesFolder(child, path, names, rows, errors);
+                IndexSeriesFolder(
+                    child, path, names, rows, errors, pathById);
             }
         }
         catch (Exception ex)
@@ -4130,7 +4140,26 @@ class CaxaHelper
                     };
                     foreach (string propertyName in propertyNames)
                     {
-                        try { item[propertyName] = relObj.GetValueAsString(propertyName); }
+                        try
+                        {
+                            if (propertyName == "folder_paths" &&
+                                string.Equals(
+                                    relObj.ClassName,
+                                    "Product",
+                                    StringComparison.OrdinalIgnoreCase))
+                            {
+                                IEAPProductEntity product =
+                                    _svc.GetProduct(relObj.ObjectId);
+                                item[propertyName] = CanonicalProductFolderPaths(
+                                    product
+                                ).Cast<object>().ToList();
+                            }
+                            else
+                            {
+                                item[propertyName] =
+                                    relObj.GetValueAsString(propertyName);
+                            }
+                        }
                         catch (Exception ex) { item[propertyName] = "ERROR: " + ex.Message; }
                     }
                     items.Add(item);
@@ -5150,6 +5179,96 @@ class CaxaHelper
         }
         catch { }
         return paths;
+    }
+
+    static List<string> CanonicalProductFolderPaths(
+        IEAPProductEntity product,
+        List<string> errors = null)
+    {
+        var paths = new List<string>();
+        if (product == null) return paths;
+        var targetFolderIds = new HashSet<int>();
+        try
+        {
+            foreach (var folder in product.RelatedProductFolders() ??
+                     new IEAPProductFolderEntity[0])
+            {
+                if (folder != null && folder.ObjectID > 0)
+                    targetFolderIds.Add(folder.ObjectID);
+            }
+        }
+        catch (Exception ex)
+        {
+            if (errors != null)
+                errors.Add("读取 Product 所属目录失败: " + ex.Message);
+            return paths;
+        }
+        if (targetFolderIds.Count == 0) return paths;
+        try
+        {
+            if (_productFolderPathById == null)
+                EnsureSeriesFolderIndex();
+            if (_productFolderPathById != null)
+            {
+                foreach (int folderId in targetFolderIds)
+                {
+                    string path;
+                    if (_productFolderPathById.TryGetValue(folderId, out path) &&
+                        !string.IsNullOrEmpty(path) &&
+                        !paths.Any(value => string.Equals(
+                            value, path, StringComparison.OrdinalIgnoreCase)))
+                    {
+                        paths.Add(path);
+                    }
+                }
+            }
+            if (paths.Count > 0) return paths;
+            foreach (var root in _svc.GetAllRootProductFolders() ??
+                     new IEAPProductFolderEntity[0])
+            {
+                CollectProductFolderPathsById(
+                    root,
+                    "",
+                    targetFolderIds,
+                    paths
+                );
+            }
+        }
+        catch (Exception ex)
+        {
+            if (errors != null)
+                errors.Add("解析 ProductFolder 完整路径失败: " + ex.Message);
+        }
+        return paths;
+    }
+
+    static void CollectProductFolderPathsById(
+        IEAPProductFolderEntity folder,
+        string parentPath,
+        HashSet<int> targetIds,
+        List<string> paths)
+    {
+        if (folder == null) return;
+        string path = NormalizeProductFolderPath(
+            parentPath + "/" + (folder.Name ?? "")
+        );
+        if (targetIds.Contains(folder.ObjectID) &&
+            !string.IsNullOrEmpty(path) &&
+            !paths.Any(value => string.Equals(
+                value, path, StringComparison.OrdinalIgnoreCase)))
+        {
+            paths.Add(path);
+        }
+        foreach (var child in folder.Children ??
+                 new IEAPProductFolderEntity[0])
+        {
+            CollectProductFolderPathsById(
+                child,
+                path,
+                targetIds,
+                paths
+            );
+        }
     }
 
     static void AddNavigationProduct(

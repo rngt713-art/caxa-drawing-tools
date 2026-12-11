@@ -878,6 +878,20 @@ class QtFrontendTests(unittest.TestCase):
                     identities,
                     {"01.QT.CHILD", "01.QT.SIBLING"},
                 )
+                target_row = (
+                    _located_item().data(0, Qt.ItemDataRole.UserRole) or {}
+                )
+                with page._design_cache.batch():
+                    ancestors = page._design_cache.ancestor_path(
+                        str(target_row.get("node_id") or "")
+                    )
+                for ancestor in ancestors[:-1]:
+                    if ancestor.get("kind") in ("folder", "product", "part"):
+                        self.assertEqual(
+                            ancestor.get("children_state"),
+                            "complete",
+                            msg="unhydrated ancestor: %r" % (ancestor,),
+                        )
                 self.assertEqual(
                     _located_item().data(0, Qt.ItemDataRole.UserRole).get(
                         "object_id"
@@ -924,6 +938,28 @@ class QtFrontendTests(unittest.TestCase):
             0,
             msg=f"qt_main.main([]) failed: stdout={proc.stdout!r} stderr={proc.stderr!r}",
         )
+
+    def test_main_window_prewarms_query_helper_once(self):
+        window = qt_main.MainWindow()
+        try:
+            with patch.object(
+                window.query_page, "on_tab_selected"
+            ) as prewarm:
+                window.show()
+                self.assertTrue(
+                    _wait_until(
+                        self.app,
+                        lambda: prewarm.call_count == 1,
+                        timeout=1.0,
+                    )
+                )
+                window.hide()
+                window.show()
+                _pump_events(self.app, cycles=20)
+                self.assertEqual(prewarm.call_count, 1)
+        finally:
+            window.close()
+            window.deleteLater()
 
     def test_cancel_search_then_design_tree_part_reconnects_cleanly(self):
         with _support.temp_dir("qt_cancel_reconn_") as root:

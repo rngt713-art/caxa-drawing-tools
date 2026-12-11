@@ -277,6 +277,16 @@ class UploadDesignTreeRegressionTests(unittest.TestCase):
         else:
             on_result(result)
 
+    def _wait_for(self, predicate, timeout=5.0):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            self.app.processEvents()
+            if predicate():
+                return True
+            time.sleep(0.01)
+        self.app.processEvents()
+        return bool(predicate())
+
     def _part_id(self, product_id, folder, part_id):
         return design_tree.part_node_id(design_tree.product_node_id(product_id, folder), part_id)
 
@@ -818,7 +828,16 @@ class UploadDesignTreeRegressionTests(unittest.TestCase):
         self.assertIn(("part_basic_by_id", child_id), self.service.calls)
         self.assertIn(("part_parents_read", child_id), self.service.calls)
         self.assertIn(("product_root_parts_read", 101), self.service.calls)
-        self.assertIn(("products_in_folder_read", self.folder), self.service.calls)
+        self.assertTrue(
+            any(
+                name == "products_in_folder_read"
+                for name, _value in self.service.calls
+            )
+        )
+        self.assertNotIn(
+            "product_folder_paths_read",
+            {name for name, _value in self.service.calls},
+        )
 
     def test_locate_hydrates_target_parent_siblings_and_keeps_selection(self):
         child_code = "01.10.0007"
@@ -919,6 +938,46 @@ class UploadDesignTreeRegressionTests(unittest.TestCase):
                 if row is not None
             )
         )
+        def _ancestors_complete():
+            target_nodes = self.cache.find_part_nodes(child_id)
+            if len(target_nodes) != 1:
+                return False
+            root_nodes = self.cache.find_part_nodes(self.root_part_id)
+            if len(root_nodes) != 1:
+                return False
+            with self.cache.batch():
+                path = self.cache.ancestor_path(target_nodes[0]["node_id"])
+                root_children = self.cache.children(root_nodes[0]["node_id"])
+            root_item = self.panel._nodes.get(root_nodes[0]["node_id"])
+            ui_identities = (
+                {
+                    (
+                        root_item.child(index).data(
+                            0, Qt.ItemDataRole.UserRole
+                        )
+                        or {}
+                    ).get("identity")
+                    for index in range(root_item.childCount())
+                }
+                if root_item is not None
+                else set()
+            )
+            return (
+                len(path) >= 4
+                and len(root_children) >= 2
+                and not self.panel._loading
+                and {child_code, sibling_code}.issubset(ui_identities)
+                and all(
+                ancestor.get("children_state") == "complete"
+                for ancestor in path[:-1]
+                if ancestor.get("kind") in ("folder", "product", "part")
+                )
+            )
+
+        self.assertTrue(
+            self._wait_for(_ancestors_complete),
+            msg=self.panel.locate_status_label.text(),
+        )
         root_items = self.cache.find_part_nodes(self.root_part_id)
         self.assertTrue(root_items)
         root_item = self.panel._nodes.get(root_items[0]["node_id"])
@@ -946,6 +1005,17 @@ class UploadDesignTreeRegressionTests(unittest.TestCase):
                 )
                 + " status="
                 + self.panel.locate_status_label.text()
+                + " load_status="
+                + self.panel.status_label.text()
+                + " db_root_children="
+                + repr(
+                    [
+                        child.get("identity")
+                        for child in self.cache.children(
+                            root_items[0]["node_id"]
+                        )
+                    ]
+                )
             ),
         )
         self.assertIn(("part_children_read", self.root_part_id), self.service.calls)

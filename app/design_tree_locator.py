@@ -182,6 +182,7 @@ class DesignTreeLocator:
         *,
         product_id: int = 0,
         folder_products_cache: dict[str, Any] | None = None,
+        membership_verified: bool = False,
         token: CancellationToken | None = None,
         priority: RequestPriority = RequestPriority.INTERACTIVE,
     ) -> tuple[str | None, bool, tuple[str, ...], tuple[str, ...]]:
@@ -189,9 +190,42 @@ class DesignTreeLocator:
         norm = normalize_folder_path(raw_path)
         if not norm:
             return (None, True, (), ())
+        if membership_verified and product_id > 0 and "/" in norm:
+            return (norm, True, (), ())
+        direct_warnings: list[str] = []
+        direct_errors: list[str] = []
+        if not self._store.folder_path_exists(norm) and "/" in norm:
+            # Resolve a missing/short path directly against one ProductFolder
+            # before rebuilding the full ProductFolder catalogue. The helper
+            # returns the canonical rooted display path and its direct products.
+            direct_res = self._resolver.port.products_in_folder_read(
+                norm,
+                token=token,
+                priority=priority,
+            )
+            direct_warnings.extend(direct_res.warnings)
+            direct_errors.extend(direct_res.errors)
+            if direct_res.state == ReadState.CANCELLED:
+                return (None, False, tuple(direct_warnings), ("__CANCELLED__",))
+            if direct_res.complete and direct_res.state != ReadState.ERROR:
+                canonical = normalize_folder_path(
+                    direct_res.metadata.get("folder_path") or norm
+                )
+                products = tuple(direct_res.value or ())
+                if product_id <= 0 or any(
+                    product.product_id == product_id for product in products
+                ):
+                    return (
+                        canonical or None,
+                        True,
+                        tuple(direct_warnings),
+                        tuple(direct_errors),
+                    )
         ok, warnings, errors = self._ensure_folders_loaded(
             token=token, priority=priority
         )
+        warnings = (*direct_warnings, *warnings)
+        errors = (*direct_errors, *errors)
         if not ok:
             return (None, False, warnings, errors)
 
@@ -988,27 +1022,6 @@ class DesignTreeLocator:
         valid_paths: list[DesignPath] = []
         any_incomplete = False
 
-        ok, fw, fe = self._ensure_folders_loaded(
-            force=not prefer_cache, token=token, priority=priority
-        )
-        all_warnings.extend(fw)
-        if not ok:
-            if "__CANCELLED__" in fe:
-                return LocateResult(
-                    state=PathState.CANCELLED,
-                    intent=PathIntent.OWNER,
-                    context=ctx,
-                    errors=("请求已取消",),
-                )
-            all_errors.extend(fe)
-            return LocateResult(
-                state=PathState.INCOMPLETE,
-                intent=PathIntent.OWNER,
-                context=ctx,
-                warnings=tuple(dict.fromkeys(all_warnings)),
-                errors=tuple(dict.fromkeys(all_errors)),
-            )
-
         owner_folder_products_cache: dict[str, Any] = {}
         cached_product_folder_keys: set[str] = set()
         for prod in candidate_products:
@@ -1040,12 +1053,15 @@ class DesignTreeLocator:
                 continue
 
             raw_folders: list[str] = []
+            verified_folder_keys: set[str] = set()
             if norm_folder_hint:
                 raw_folders.append(norm_folder_hint)
             for fp in prod.folder_paths:
                 nfp = normalize_folder_path(fp)
                 if nfp and nfp not in raw_folders:
                     raw_folders.append(nfp)
+                if nfp and "/" in nfp:
+                    verified_folder_keys.add(folder_path_key(nfp))
             if prefer_cache:
                 for product_node in self._store.find_product_nodes(prod.product_id):
                     ancestors = self._store.ancestor_path(
@@ -1111,6 +1127,9 @@ class DesignTreeLocator:
                             candidate_fp,
                             product_id=prod.product_id,
                             folder_products_cache=owner_folder_products_cache,
+                            membership_verified=(
+                                candidate_key in verified_folder_keys
+                            ),
                             token=token,
                             priority=priority,
                         )

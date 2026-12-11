@@ -115,6 +115,7 @@ class MainWindow(QMainWindow):
         self._diag_exporting = False
         self._closed = False
         self._resolved_theme = "light"
+        self._query_prewarm_scheduled = False
 
         app = QApplication.instance()
         if app is not None:
@@ -244,6 +245,12 @@ class MainWindow(QMainWindow):
                 self, self._resolved_theme == "dark"
             ),
         )
+        if not self._query_prewarm_scheduled:
+            self._query_prewarm_scheduled = True
+            # The query tab owns a separate helper session. Warm it after the
+            # first window paint so the user's first query does not pay the
+            # roughly 2-second CAXA login cost.
+            QTimer.singleShot(100, self.query_page.on_tab_selected)
 
     def _locate_code_in_query(self, code: str) -> None:
         self.tabs.setCurrentWidget(self.query_page)

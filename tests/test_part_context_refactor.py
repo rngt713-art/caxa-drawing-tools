@@ -169,6 +169,112 @@ class FakePort:
 
 
 class PartContextRefactorTests(unittest.TestCase):
+    def test_cold_owner_locator_uses_verified_product_path_without_full_index(self):
+        with _support.temp_dir("dt_direct_folder_") as root:
+            port = FakePort()
+            store = design_tree.DesignTreeCache(
+                os.path.join(root, "tree.sqlite3"),
+                account_key=port.account_key,
+            )
+            resolver = PartContextResolver(port)
+            locator = DesignTreeLocator(
+                resolver,
+                DesignTreeLoader(port, store),
+                store,
+            )
+            product = ProductRef(
+                9,
+                "V1311000",
+                "V131",
+                folder_paths=("W6系列/V1",),
+            )
+            port.basics[500] = ReadResult(
+                value=PartBasic(500, "V1311011-02", "一级水套"),
+                state=ReadState.LOADED,
+                source="eap",
+                complete=True,
+                session_generation=port.session_generation,
+            )
+            port.parents[500] = ReadResult(
+                value=(
+                    PathEdge(
+                        parent_kind="part",
+                        parent_id=400,
+                        child_kind="part",
+                        child_id=500,
+                        reference_state=ReferenceState.OWNER,
+                        link_class_id=1037,
+                        link_id=77,
+                        parent_identity="V1311000",
+                        parent_name="主机结构部件",
+                    ),
+                ),
+                state=ReadState.LOADED,
+                source="sql",
+                complete=True,
+                session_generation=port.session_generation,
+            )
+            port.parents[400] = ReadResult(
+                value=(),
+                state=ReadState.EMPTY,
+                source="sql",
+                complete=True,
+                session_generation=port.session_generation,
+            )
+            port.part_products[400] = ReadResult(
+                value=(product,),
+                state=ReadState.LOADED,
+                source="eap",
+                complete=True,
+                session_generation=port.session_generation,
+            )
+            port.root_parts[9] = ReadResult(
+                value=(
+                    PathEdge(
+                        parent_kind="product",
+                        parent_id=9,
+                        child_kind="part",
+                        child_id=400,
+                        reference_state=ReferenceState.OWNER,
+                        link_class_id=1036,
+                        link_id=12,
+                        child_identity="V1311000",
+                        child_name="主机结构部件",
+                    ),
+                ),
+                state=ReadState.LOADED,
+                source="sql",
+                complete=True,
+                session_generation=port.session_generation,
+            )
+            port.folder_products["W6系列/V1"] = ReadResult(
+                value=(product,),
+                state=ReadState.LOADED,
+                source="eap",
+                complete=True,
+                session_generation=port.session_generation,
+                metadata={"folder_path": "W6系列/V1"},
+            )
+
+            result = locator.locate(
+                intent=PathIntent.OWNER,
+                part_id=500,
+                expected_identity="V1311011-02",
+                prefer_cache=True,
+            )
+
+            self.assertEqual(result.state, PathState.RESOLVED)
+            self.assertEqual(result.design_path.folder_path, "W6系列/V1")
+            self.assertNotIn(
+                "folder_products",
+                {name for name, _args in port.calls},
+            )
+            self.assertNotIn(
+                "folder_paths",
+                {name for name, _args in port.calls},
+            )
+            self.assertNotIn("folders", {name for name, _args in port.calls})
+
     def test_path_skeleton_uses_chain_names_when_parent_edges_lack_child_names(self):
         with _support.temp_dir("dt_path_names_") as root:
             store = design_tree.DesignTreeCache(

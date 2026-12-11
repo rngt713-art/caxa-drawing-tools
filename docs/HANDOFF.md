@@ -113,7 +113,7 @@
   section force refresh、TTL/LRU 和写后失效均已补强。
 - 查询顶部搜索先显示 basic + documents，再后台加载 products、owner chain 和
   children；owner chain 发现的 Product 会回填 products section。
-- 最新验证基线为 `432` 项单测、`79` 项外部验收、`compileall`、helper 依赖
+- 最新验证基线为 `434` 项单测、`79` 项外部验收、`compileall`、helper 依赖
   PlanOnly 和真实 CAXA 只读探针通过；`01.62.15.1690` 定位约 21ms，下一步只做
   工作机小批真机验收。
 - 详细设计与验收仍见 [`IMPLEMENTATION.md`](IMPLEMENTATION.md) §15、
@@ -131,6 +131,30 @@
   ZIP `outputs/CAXA-Qt6-preview.36-定位同级补全版.zip`
   SHA-256 `ea35e7cfdf886b42b5d09d9047fbfa0051fd6c1917d3dac026114249641fa911`；
   12 秒启动冒烟通过（父进程 + onefile 子进程共 2 个实例）。
+
+### 2026-12-11 空缓存定位、逐级加载与 preview.37
+
+- 用户确认原报告中的约 `2s` 不是实际量级；空缓存 `V1311011-02` 实际接近
+  `10s`，原生 CAXA 同样没有本地模型。按空 SQLite 缓存复现后，旧 Locator 为
+  `36.1–37.9s`，其中 `product_folder_paths` 占 `34.2–36.2s`。
+- `related_objects` 现为目标 Product 返回 canonical `folder_paths`，helper
+  仅使用目录骨架的 `folder_id -> path` 映射；完整路径可直接作为定位证据，
+  短路径仍禁止直接查询。启动时预热查询 helper 和目录骨架，避免首个查询承担
+  登录与目录索引。
+- 定位改为逐级补全路径上每个 ProductFolder/Product/Part，并保留同一根零件的
+  已加载子树；中间层只写缓存、不重绘，目标直接父级完成后一次挂载并恢复选中。
+- 预热后现场只读复测：搜索 `42.5ms`、basic+documents `168.2ms`、context
+  `58.8ms`、Locator `12ms`、全路径补全 `484.6ms`，合计约 `0.77s`。最终
+  `W6系列 → W6系列/V1 → V1311000 → V1311010 → V1311011 → V1311011-02`
+  各级均 `complete`，无需刷新。
+- helper 源码 SHA-256
+  `0b4273abb0321399a6fdacef40df399d3d422dadafa57d7f7464e5c5e6cf4d43`；
+  EXE `72ef1ffb02e250a346a05a73688bb88e69ed808db9984fceec0ce6261cd6c93f`。
+- preview.37 EXE SHA-256
+  `9f547f5ac50c3580a8fdfbf6ec5076f12c4cbff185c9b2dfe5fd7f282dbbaeab`；
+  ZIP `outputs/CAXA-Qt6-preview.37-空缓存定位与逐级加载版.zip`
+  SHA-256 `24a34c09f3cfd126fb4529c498c6fc544a5a4fac1397e5b0001f1ea94612ab23`；
+  12 秒启动冒烟通过。
 
 ### 远端新增修复 `22a2c30`
 

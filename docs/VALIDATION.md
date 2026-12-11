@@ -1068,10 +1068,10 @@
   - 后台装配阶段共 `44.1ms`，其中 4 级 `part_parents_sql` 合计约 `7.5ms`，
     其余为 Product 与直接子项读取；
   - 登录后交互合计约 `277.1ms`；冷启动连接/登录单次约 `1.9s`。
-- 结论：此前 `product_folder_paths` 约 35 秒的全量索引回归没有再次出现；当前
-  热路径的主要固定成本是首个 helper 登录和文档查询，而不是父链 SQL 或子项
-  SQL。后续现场性能投诉必须记录“冷/热连接、搜索、定位、取消、连续切换”分段，
-  才能与 CAXA 原生应用做同口径比较。
+- 历史结论修正：上述 `277ms` 只覆盖已缓存设计树的热路径，不能代表无缓存
+  定位。用户现场确认无缓存 `V1311011-02` 实际接近 10 秒，原生 CAXA 也没有
+  本地模型；后续 §2.49 复测确认慢点仍是 Locator 的全量 ProductFolder path
+  索引，而不是登录或父链 SQL。
 - 验证：全量单测 `432` 项、4 套外部验收 `79` 项、`compileall` 和
   `git diff --check` 全部通过。
 - preview.36：
@@ -1080,6 +1080,48 @@
   - ZIP
     `outputs/CAXA-Qt6-preview.36-定位同级补全版.zip`
     SHA-256 `ea35e7cfdf886b42b5d09d9047fbfa0051fd6c1917d3dac026114249641fa911`
+  - 12 秒启动冒烟通过。
+
+### 2.49 2026-12-11 空缓存 V1311011-02 定位与逐级补全修复
+
+- 复现使用完全空的 SQLite 设计树缓存。修复前 Locator `36.1–37.9s`，命令耗时
+  显示 `product_folder_index` 约 `1.6s`、`product_folder_paths` 约
+  `34.2–36.2s`；搜索、`basic + documents` 和 owner chain 合计不足 `400ms`。
+- 根因：`part_products_read -> related_objects` 只返回 Product ID/图号/名称，
+  `ProductRef.folder_paths` 为空，Locator 因此调用全库 ProductFolder path
+  索引。之前“已有 Product 节点时不走全量索引”的修复不覆盖空缓存路径。
+- Helper 修复：`related_objects` 请求 Product 的 `folder_paths` 时，通过
+  `_svc.GetProduct(product_id)` 取得 Product 所属目录 ID；目录骨架索引同时
+  缓存 `folder_id -> canonical path`，返回完整路径 `W6系列/V1`。后续查询直接
+  命中该映射，不再构建 ProductFolder 全库 Product path 索引。
+- Locator 修复：完整 canonical path 来自 Product 自身所属目录关系，可作为
+  membership 证据直接定位；短路径 `V1` 仍然禁止直接查询。只有完整路径证据
+  缺失或校验失败时才回退目录枚举。
+- 空缓存现场只读复测：
+  - 目录骨架预热后，搜索 `42.5ms`、`basic + documents` `168.2ms`、
+    owner chain `58.8ms`；
+  - Locator `12.0ms`，仅调用一次
+    `product_root_parts_sql` `1.6ms`，不再出现 `product_folder_paths`；
+  - 逐级补全 `W6系列`、`W6系列/V1`、Product `V1311000`、
+    `V1311000 → V1311010 → V1311011 → V1311011-02` 共 `484.6ms`；
+  - 启动预热已完成时，用户查询动作合计约 `0.77s`；完全冷进程仍需登录和
+    首次目录骨架预热，约 `4s`，但不再出现 10–36 秒索引。
+- 缓存修复：刷新 Product 下的根零件时只删除真正消失或关系身份变化的子树；
+  相同根零件保留其已加载子项。逐级补全先写缓存、暂不重绘上层，最后直接父级
+  完成后一次挂载，避免目标路径在中间层被清空后依赖手动刷新。
+- 最终路径所有祖先均为 `complete`：
+  `根 → W6系列 → W6系列/V1 → V1311000 → V1311000 → V1311010 →
+  V1311011 → V1311011-02`。
+- 验证：全量单测 `434` 项、4 套外部验收 `79` 项、`compileall` 和
+  `git diff --check` 全部通过。
+- Helper 指纹：源码
+  `0b4273abb0321399a6fdacef40df399d3d422dadafa57d7f7464e5c5e6cf4d43`；
+  EXE `72ef1ffb02e250a346a05a73688bb88e69ed808db9984fceec0ce6261cd6c93f`。
+- preview.37：
+  - EXE SHA-256
+    `9f547f5ac50c3580a8fdfbf6ec5076f12c4cbff185c9b2dfe5fd7f282dbbaeab`
+  - ZIP `outputs/CAXA-Qt6-preview.37-空缓存定位与逐级加载版.zip`
+    SHA-256 `24a34c09f3cfd126fb4529c498c6fc544a5a4fac1397e5b0001f1ea94612ab23`
   - 12 秒启动冒烟通过。
 
 ## 3. 真机验证状态矩阵
@@ -1097,7 +1139,7 @@
 | 自动覆盖更新器（`update_checker.py`） | 已在 `v1.2.0+` Release 链验证思路 | **待回归确认** | 本轮加固了 HTTPS 校验与替换失败回滚；待下一正式 Release 实测 |
 | **Qt6 设计树、名称搜索与取消** | 2026-12-01 已在公司 CAXA 客户端完成只读验证 | **功能完成，待业务现场小批验收** | 名称搜索、`01.10` 子项加载和取消已现场验证；仍需按 [`BUILD_AND_TEST.md`](BUILD_AND_TEST.md) §4.3 完成目录、回退、缓存和反向定位验收 |
 | **重复 Drawing 文件代号回退与名称归一化** | 2026-12-09 已用现场只读数据确认 `drawno` 有值、汇总 `DrawNo` 为空 | **离线夹具完成，待真机升版复测** | 必须用新包验证已有 Drawing 先命中文件代号，再进入“追加新的版次”；取消任务保持待核实且禁止重传 |
-| **PartContext + DesignPath + DesignTreeStore 统一查询架构与重构后 helper** | 本机真实 CAXA 已完成 `01.21.01.V1-01-14` 只读热路径分段复测 | **核心热路径通过，待业务现场验收** | `432` 项单测 + `79` 项外部验收 + `compileall` 全通；登录后搜索约 `69ms`、basic+documents 约 `164ms`、装配上下文约 `44ms`，冷登录约 `1.9s`；须按 [`BUILD_AND_TEST.md`](BUILD_AND_TEST.md) §4.4 `U0–U26` 完成现场连续切换、取消、上传锚点与定位同级展示验收 |
+| **PartContext + DesignPath + DesignTreeStore 统一查询架构与重构后 helper** | 本机真实 CAXA 已完成 `01.21.01.V1-01-14` 热路径及空缓存 `V1311011-02` 全路径复测 | **空缓存定位与逐级加载通过，待业务现场验收** | `434` 项单测 + `79` 项外部验收 + `compileall` 全通；预热完成后 `V1311011-02` 查询动作约 `0.77s`，全路径各级均 `complete`，不再依赖刷新；须按 [`BUILD_AND_TEST.md`](BUILD_AND_TEST.md) §4.4 `U0–U27` 完成现场连续切换、取消、上传锚点和跨账号验收 |
 
 ---
 

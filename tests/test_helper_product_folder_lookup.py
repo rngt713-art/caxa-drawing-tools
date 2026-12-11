@@ -390,6 +390,7 @@ class SeriesFolderIndexTest
     static List<object> _productFolderPathErrors;
     static List<object> _productFolderIndexRows;
     static List<object> _productFolderIndexErrors;
+    static Dictionary<int, string> _productFolderPathById;
 
     static Dictionary<string, object> Ok(Dictionary<string, object> result)
     {
