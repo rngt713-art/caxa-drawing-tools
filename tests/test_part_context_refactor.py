@@ -934,6 +934,31 @@ class PartContextRefactorTests(unittest.TestCase):
                 sections=("basic", "products", "owner_chain", "children"),
             )
             self.assertTrue(parent_context.children.complete)
+            # Simulate the failing branch not being materialized in the design
+            # tree yet. Re-resolving the parent from scratch may fail, but the
+            # already-resolved search context is sufficient evidence.
+            port.folder_products["S1"] = ReadResult(
+                state=ReadState.ERROR,
+                errors=("folder products unavailable",),
+                complete=False,
+            )
+            without_context = locator.locate(
+                intent=PathIntent.BORROW_DISPLAY,
+                part_id=202,
+                expected_identity="04.202",
+                hints={"parent_id": 200, "link_id": 903},
+                context=None,
+                parent_context=None,
+                prefer_cache=True,
+            )
+            self.assertNotEqual(
+                without_context.state,
+                PathState.RESOLVED,
+                "test must reproduce a parent path that is not materialized",
+            )
+            folder_calls_before = sum(
+                1 for name, _args in port.calls if name == "folder_products"
+            )
             children_calls_before = sum(
                 1 for name, _args in port.calls if name == "children"
             )
@@ -952,6 +977,14 @@ class PartContextRefactorTests(unittest.TestCase):
             self.assertEqual(
                 sum(1 for name, _args in port.calls if name == "children"),
                 children_calls_before,
+            )
+            self.assertEqual(
+                sum(
+                    1
+                    for name, _args in port.calls
+                    if name == "folder_products"
+                ),
+                folder_calls_before,
             )
 
     def test_v2_cache_schema_automatically_rebuilt_to_v3(self):
