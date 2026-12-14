@@ -14,30 +14,31 @@
   （`fix(query): paginate multi-result part search`）。
 - Qt6 查询、设计树和 PartContext 统一架构已完成，现已进入稳定维护阶段。
   当前约束见 [`CORE_CONSTRAINTS.md`](CORE_CONSTRAINTS.md)。
-- 当前测试包为 `v1.4.0-qt6-preview.46`，包含搜索分页、统一
+- 当前测试包为 `v1.4.0-qt6-preview.47`，包含搜索分页、统一
   `DesignTreeLocator.locate()` 入口、搜索 `PartContext` 复用、空缓存逐级加载
   ProductFolder 对象缓存、顶层 canonical folder 重解析，以及预检/上传的
   有界 Product 复核。
-- 本轮修复了“填写新品名后再次预检仍扫描全量 Product 索引”、预检后定位仍
-  要求预检、已成功预检却提示缺少连接配置三个问题，以及单图升版两个 CAXA
-  对话框未自动确认的问题；不触及 `main`。
+- 本轮修复了“填写新品名后再次预检仍扫描全量 Product 索引”和预检后无法按
+  已确认锚点定位的问题，以及单图升版两个 CAXA 对话框未自动确认的问题。
+  preview.47 还修复了上传锚点复核把上传设置 `ip/port` 直接传给查询服务
+  `server_ip/server_port` 入口的问题；周五增加的预检 settings 快照回退已撤销。
 - 查询页主搜索和设计树逻辑没有修改。用户已完整真机测试查询页；除“借用粘贴”
   和“为此图纸升版”外，其余部分均通过。“借用粘贴”继续待验收；“为此图纸升版”
-  已完成升版，但弹窗自动确认问题在 preview.46 修复后仍需真机复测。
+  已完成升版，但弹窗自动确认问题仍需用 preview.47 真机复测。
 
 ## 当前验证与工件
 
-- 最新离线基线：`441` 项单元测试、`4` 套外部验收共 `79` 项、
+- 最新离线基线：`442` 项单元测试、`4` 套外部验收共 `79` 项、
   `compileall`、`git diff --check` 和 Qt6 离屏启动冒烟通过。
 - helper 源码 SHA-256：
   `7ea5835cf2686e4418ab3de1ad5a953b94ff604748d9b8f8aee16a953418ac37`
 - helper EXE SHA-256：
   `dc2f9bc05fc6377628e62b07e0d2c035f4af59f91bdb42992bb8d996b74ac534`
-- preview.46 EXE SHA-256：
-  `baf062c862eb247a59d91354b413f28266949e129c0e43d0437fcf7835573a18`
-- preview.46 ZIP：
-  `outputs/CAXA-Qt6-preview.46-单图升版弹窗自动确认修复版.zip`
-  SHA-256 `524956362f3c35374f40583487ef9eedc809e3c38a1d32f4061cac210387cce4`
+- preview.47 EXE SHA-256：
+  `7d3650bdc953e1527471cf8013f2f3a6ec515cbe70c636b502c783de7e34d6c0`
+- preview.47 ZIP：
+  `outputs/CAXA-Qt6-preview.47-上传连接参数修复版.zip`
+  SHA-256 `8beef3c33952debc03cde8f77108c4a00403424b1d7a905f1989e27cd1ce9451`
 - 本机真实 CAXA 只读探针已完成：预热后空缓存目标查询约 `0.77–0.80s`；
   OF 系列目录展开约 `10–17ms`；`V1` 的 `366` 项结果可按 `100` 项/页翻看。
 - `03.NA.050200-T01` 下 5 个借用子项在不传例外上下文时全部通过公共重解析定位。
@@ -62,7 +63,7 @@
    现场验收，重点是连续切换、取消后重查、空缓存定位、搜索结果分页、
    上传锚点和跨账号缓存隔离。
 2. 查询页“借用粘贴”仍需单独真机验收。“为此图纸升版”的弹窗自动确认已修复，
-   待用 preview.46 真机复测。
+   待用 preview.47 真机复测。
 3. 复测 helper 瞬态错误 `"行为传播执行被终止"` 触发的会话重建与
    `session_generation` 失效；旧结果不得覆盖新会话或新请求。
 4. 在业务现场完成上传页设计树的连续操作验收，确认定位后父级兄弟

@@ -11,7 +11,7 @@
 | 检查 | 当前结果 |
 | --- | --- |
 | Python 字节码编译 | `python -m compileall -q app` 通过 |
-| 全量单元测试 | `python -m unittest discover -s tests -q`：`441` 项通过，`skipped=2` |
+| 全量单元测试 | `python -m unittest discover -s tests -q`：`442` 项通过，`skipped=2` |
 | 独立验收 | `19` 项通过 |
 | 边界/C# 源码验收 | `9` 项通过 |
 | 真实 Tk UI 验收 | `49` 项通过 |
@@ -36,12 +36,12 @@
 | --- | --- | --- |
 | `app/caxa/caxa_helper/caxa_helper.cs` | `7ea5835cf2686e4418ab3de1ad5a953b94ff604748d9b8f8aee16a953418ac37` | ProductFolder 对象缓存与当前只读查询命令 |
 | `app/caxa/caxa_helper/caxa_helper.exe` | `dc2f9bc05fc6377628e62b07e0d2c035f4af59f91bdb42992bb8d996b74ac534` | 当前 x86 helper |
-| `outputs/release-v1.4.0-qt6-preview.46/CAXA-Drawing-Uploader-Qt6-Preview.exe` | `baf062c862eb247a59d91354b413f28266949e129c0e43d0437fcf7835573a18` | 单图升版弹窗自动确认修复版 |
-| `outputs/CAXA-Qt6-preview.46-单图升版弹窗自动确认修复版.zip` | `524956362f3c35374f40583487ef9eedc809e3c38a1d32f4061cac210387cce4` | 当前现场验收包 |
+| `outputs/release-v1.4.0-qt6-preview.47/CAXA-Drawing-Uploader-Qt6-Preview.exe` | `7d3650bdc953e1527471cf8013f2f3a6ec515cbe70c636b502c783de7e34d6c0` | 上传连接参数映射修复版 |
+| `outputs/CAXA-Qt6-preview.47-上传连接参数修复版.zip` | `8beef3c33952debc03cde8f77108c4a00403424b1d7a905f1989e27cd1ce9451` | 当前现场验收包 |
 
-基础代码基线为 `b5532148bfebb92abe33b1376575be3f94d329d7`；preview.46
-包含其后的顶层 canonical folder 重解析、预检有界 Product 复核和单图升版弹窗
-自动确认修复。helper 未修改。
+基础代码基线为 `b5532148bfebb92abe33b1376575be3f94d329d7`；preview.47
+包含其后的顶层 canonical folder 重解析、预检有界 Product 复核、单图升版弹窗
+自动确认和上传连接参数映射修复。helper 未修改。
 
 ## 3. 当前现场状态
 
@@ -138,7 +138,7 @@ Product `1394`、root edge `1394 → 32799` 和 canonical folder `NA系列`；�
 - 本机真实 CAXA 只读验证 `03.NA.050200-T01` 下 5 个借用子项全部
   `RESOLVED`。
 
-## 8. 2026-12-11 预检有界复核、计划定位与连接快照修复
+## 8. 2026-12-11 预检有界复核与计划定位修复
 
 诊断包显示，首次预检已命中目录 `03.HT.HSG10-37 → HT合同特殊`，但填写系列
 产品名称后再次预检会加载 `1727` 个 Product。根因是精确 Part、Product
@@ -152,8 +152,10 @@ identity、名称和目录均未命中后，代码仍把全量 Product 索引当
 - 全量根零件反查只保留给已有 Part、Product identity 异常的兼容上传场景。
 
 预检结果同时写回清单项的 Product/Part/Folder 状态，即使临时预检对象丢失，
-定位仍可直接落到已确认 ProductFolder。成功预检的连接 settings 作为会话内快照
-保留；UI 连接控件意外为空时可复用该快照，账号或服务器发生新输入时立即失效。
+定位仍可直接落到已确认 ProductFolder。
+
+当时还尝试增加“预检 settings 会话内快照，控件为空时回退”的连接修复。该假设
+已被 2026-12-14 的诊断推翻，相关快照逻辑和测试已撤销；真实原因见 §10。
 
 真实验收：
 
@@ -201,3 +203,32 @@ skip scope_denied(... upload=True,auto=False,allow_dup=False)
 - 全量 `441` 项单测、4 套外部验收 `79` 项通过；
 - preview.46 已构建并通过 12 秒启动冒烟；
 - “为此图纸升版”仍需用 preview.46 做一次真机弹窗回归。
+
+## 10. 2026-12-14 上传锚点复核连接参数映射修复
+
+现场截图中所有连接字段均已填写，预检日志也确认成功连接
+`192.168.1.28:8900`，但点击上传后仍出现
+`QueryServiceError: 请填写 CAXA 服务器地址`。诊断包中的配置快照同样包含完整
+服务器、端口、用户名和加密密码，上传日志停在预检完成之后，没有进入 CAXA 写入。
+
+根因是两套 settings schema 在边界处混用：
+
+- 预检和上传任务使用 `ip / port / user / password`；
+- 只读查询服务使用 `server_ip / server_port / user / password`；
+- 上传锚点复核把上传 settings 直接交给 `CaxaQueryService.connect()`，导致
+  `server_ip` 被读成空值。
+
+修复：
+
+- 在 `upload_ui_logic.query_connection_settings()` 集中完成 schema 映射；
+- 上传锚点准备和 `service.connect()` 使用同一份映射结果；
+- 撤销周五新增的 `_last_precheck_settings` 快照及空控件回退逻辑；
+- 新增“上传锚点复核收到 `server_ip/server_port`”回归。
+
+验证：
+
+- 定向 Qt 回归 `18` 项通过；
+- 全量单元测试 `442` 项通过（`skipped=2`）；
+- 4 套外部验收 `79` 项通过；
+- preview.47 已构建并通过 12 秒离屏启动冒烟；
+- 需在工作机用 preview.47 复测“预检完成后开始上传”。

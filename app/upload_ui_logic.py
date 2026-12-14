@@ -213,6 +213,21 @@ def account_from(settings: dict) -> dict:
     }
 
 
+def query_connection_settings(settings: dict) -> dict:
+    """Map upload settings onto the read-only query service schema."""
+    raw_port = settings.get("server_port")
+    if raw_port is None or raw_port == "":
+        raw_port = settings.get("port")
+    return {
+        "server_ip": str(
+            settings.get("server_ip") or settings.get("ip") or ""
+        ).strip(),
+        "server_port": raw_port,
+        "user": str(settings.get("user") or "").strip(),
+        "password": str(settings.get("password") or ""),
+    }
+
+
 def identity_key(settings: dict) -> tuple[str, int, str]:
     return (str(settings["ip"]), int(settings["port"]), str(settings["user"]))
 

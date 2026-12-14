@@ -1253,8 +1253,6 @@ class TestUploadSideDesignTreeLinkage(unittest.TestCase, _IsolatedEnvMixin):
             "planned_parent_warnings": [],
         }
         try:
-            page.ip_edit.clear()
-            page.user_edit.clear()
             with (
                 patch.object(page, "refresh_tree") as refresh,
                 patch.object(
@@ -1263,23 +1261,9 @@ class TestUploadSideDesignTreeLinkage(unittest.TestCase, _IsolatedEnvMixin):
                 ) as seed_cache,
                 patch("qt_ui.upload_page.QMessageBox"),
             ):
-                page._on_precheck_done(
-                    {},
-                    info,
-                    {
-                        "ip": "192.0.2.1",
-                        "port": 8900,
-                        "user": "tester",
-                        "password": "pw",
-                    },
-                )
+                page._on_precheck_done({}, info)
             self.assertEqual(refresh.call_count, 1)
             seed_cache.assert_called_once_with(page._last_precheck_info)
-            self.assertEqual(
-                page.current_connection_settings()["user"],
-                "tester",
-            )
-            self.assertEqual(page._build_settings()["ip"], "192.0.2.1")
         finally:
             page.shutdown()
             page.deleteLater()
@@ -1434,6 +1418,77 @@ class TestUploadSideDesignTreeLinkage(unittest.TestCase, _IsolatedEnvMixin):
         finally:
             page.shutdown()
             page.deleteLater()
+
+    def test_upload_anchor_verification_maps_upload_settings_to_query_schema(self):
+        page = QtUploadPage()
+        settings = {
+            "ip": "192.0.2.1",
+            "port": 8900,
+            "user": "tester",
+            "password": "pw",
+            "duplicate_policy": "append_iteration",
+            "start_workflow": False,
+            "performer": "",
+        }
+        options = {
+            "template_id": 1,
+            "template_instance_id": 31,
+            "process_def_id": "2",
+            "activity_def_id": "4",
+            "default_performer": "",
+        }
+        connected: list[dict] = []
+        service = SimpleNamespace(
+            connect=lambda cfg: connected.append(dict(cfg))
+        )
+        locator = object()
+        requests = [{"part_id": 123, "expected_identity": "03.TEST.001"}]
+
+        def run_now(worker, **_kwargs):
+            if _kwargs.get("pass_progress"):
+                return worker(lambda *_args: None)
+            return worker()
+
+        try:
+            with (
+                patch.object(
+                    page.side_design_tree,
+                    "prepare_upload_anchor_verification",
+                    return_value=(service, locator, requests),
+                ) as prepare,
+                patch.object(
+                    page.side_design_tree,
+                    "verify_upload_anchor_requests",
+                    return_value={"ok": True, "checked": 1, "total": 1, "errors": []},
+                ),
+                patch(
+                    "qt_ui.upload_page.upload_bundle",
+                    return_value={"ok": True},
+                ),
+                patch(
+                    "qt_ui.upload_page.run_in_daemon",
+                    side_effect=run_now,
+                ),
+            ):
+                page._launch_upload_worker(
+                    {},
+                    settings,
+                    options,
+                    "",
+                    verify_anchors=True,
+                )
+        finally:
+            page.shutdown()
+            page.deleteLater()
+
+        expected = {
+            "server_ip": "192.0.2.1",
+            "server_port": 8900,
+            "user": "tester",
+            "password": "pw",
+        }
+        self.assertEqual(prepare.call_args.args[0], expected)
+        self.assertEqual(connected, [expected])
 
     def test_upload_page_coalesces_selection_and_current_item_changed(self):
         page = QtUploadPage()
