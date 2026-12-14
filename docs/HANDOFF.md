@@ -1,6 +1,6 @@
 # 项目交接（HANDOFF）
 
-> 当前快照日期：2026-12-11。开始修改查询、设计树、helper 或上传写链路前，
+> 当前快照日期：2026-12-14。开始修改查询、设计树、helper 或上传写链路前，
 > 先读 [`CORE_CONSTRAINTS.md`](CORE_CONSTRAINTS.md)、
 > [`BUSINESS_REQUIREMENTS.md`](BUSINESS_REQUIREMENTS.md)、
 > [`IMPLEMENTATION.md`](IMPLEMENTATION.md)；涉及 C# helper 时加读

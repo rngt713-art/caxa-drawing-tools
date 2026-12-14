@@ -735,14 +735,14 @@ complete/errors 和 session generation；Python 缓存重建不能自动假定 h
 
 - `part_basic_by_id` 必须纳入 `CaxaBridge.READ_COMMANDS`（仅只读 allowlist 允许
   幂等重放，写命令严禁重试）。
-- `dc4d8af` 针对 CAXA EAP 瞬态错误 `"行为传播执行被终止"` 的只读重试是施工方案
-  定稿后补入的临时兼容修复：实测在原 helper 会话内该错误会持续失败，关闭并重建
-  helper 进程后可恢复。重构后，一旦 `CaxaBridge` 因该瞬态错误或会话重建丢弃并
-  重起 helper 进程，`PartReadPort` / `CaxaQueryService` **必须递增
+- `dc4d8af` 针对 CAXA EAP 瞬态错误 `"行为传播执行被终止"` 的只读重试是兼容修复：
+  实测在原 helper 会话内该错误会持续失败，关闭并重建 helper 进程后可恢复。当前
+  版本中，一旦 `CaxaBridge` 因该瞬态错误或会话重建丢弃并重起 helper 进程，
+  `PartReadPort` / `CaxaQueryService` **必须递增
   `session_generation`**，使旧会话的 single-flight 键
   `(account_key, part_id, session_generation, section_name)` 与 helper 内部
   `ProductFolder` 索引代次同步失效。
-- `FixtureBridge` 须同步重写并补齐新命令集（含 `part_basic_by_id`、
+- `FixtureBridge` 须同步更新并覆盖当前命令集（含 `part_basic_by_id`、
   `part_parents_sql`、`product_root_parts_sql`、`query_product`）、统一
   envelope、稳定 link identity 与三态 `reference`。
 
@@ -794,9 +794,10 @@ complete/errors 和 session generation；Python 缓存重建不能自动假定 h
 
 ### 15.8 缓存提交与并发
 
-缓存是派生数据，可按新领域模型重新设计 schema。若现有表无法同时表达对象、
-稳定关系边、DesignNode 路径实例和 children generation，应直接改表并从 CAXA
-重建；不为旧 schema 保留兼容读写分支。
+缓存是派生数据。现有表必须能同时表达对象、稳定关系边、DesignNode 路径实例
+和 children generation。schema 调整须作为独立的派生缓存变更，提供明确的迁移
+或重建方案、版本判断、回滚边界和回归验证；不得在无关修复中顺带改变 schema，
+也不得让旧进程、旧账号或旧 session 的数据写入新结构。
 
 - `node_write_seq` 保护节点字段事实；
 - `children_generation` 保护某父节点的直接关系集合；
