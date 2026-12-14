@@ -1388,6 +1388,53 @@ class TestUploadSideDesignTreeLinkage(unittest.TestCase, _IsolatedEnvMixin):
             win.close()
             win.deleteLater()
 
+    def test_single_upgrade_enables_scoped_dialog_auto_confirm(self):
+        page = QtUploadPage()
+        item = {
+            "code": "01.10.01.001",
+            "kind": "component",
+            "explicit_upgrade": True,
+            "source": "upgrade.pdf",
+        }
+        snapshot = {
+            "items": [item],
+            "relations": [],
+            "force_new_task": True,
+        }
+        settings = {
+            "ip": "192.0.2.1",
+            "port": 8900,
+            "user": "tester",
+            "password": "pw",
+            "start_workflow": False,
+            "performer": "",
+        }
+        try:
+            with (
+                patch(
+                    "qt_ui.upload_page.upload_bundle",
+                    return_value={"ok": True},
+                ) as upload,
+                patch(
+                    "qt_ui.upload_page.run_in_daemon",
+                    side_effect=lambda worker, **_kwargs: worker(),
+                ),
+            ):
+                page._launch_single_upgrade(
+                    snapshot,
+                    settings,
+                    {},
+                    item,
+                )
+            self.assertEqual(
+                upload.call_args.kwargs["auto_confirm"],
+                "append_iteration",
+            )
+            self.assertTrue(snapshot["items"][0]["explicit_upgrade"])
+        finally:
+            page.shutdown()
+            page.deleteLater()
+
     def test_upload_page_coalesces_selection_and_current_item_changed(self):
         page = QtUploadPage()
         page.items = [

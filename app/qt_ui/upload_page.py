@@ -2246,7 +2246,7 @@ class QtUploadPage(QWidget):
                 ),
                 log=self.log,
                 force_new_task=True,
-                auto_confirm="yes",
+                auto_confirm="append_iteration",
             )
 
         def done(result: dict) -> None:

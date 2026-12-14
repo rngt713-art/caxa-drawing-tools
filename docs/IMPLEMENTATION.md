@@ -199,6 +199,10 @@ app/
     `BM_GETCHECK == 1` 回读成功为准；
   - 导入确认按钮改用 `PostMessageW`，自动确认轮询在启用期间缩短到 80ms，避免
     同步 `BM_CLICK` 阻塞轮询或与人工点击抢点。
+- **单图升版自动确认**：`explicit_upgrade=True` 随清单项传到上传器；即使旧
+  Drawing 预读暂时漏匹配，用户明确选择“为此图纸升版”也会授权重复对象框选择
+  “追加新的版次”。单图升版传给 helper 的 `auto_confirm` 必须为
+  `append_iteration`，普通新图上传仍禁止自动追加。
 
 ---
 
@@ -901,7 +905,7 @@ helper 只读命令、页面投影还是上传计划覆盖层，并把修复放�
 
 离线门槛为全量单测、`compileall`、`git diff --check`、适用外部验收和 Qt 启动
 冒烟；修改 helper 时还必须重编 x86 EXE。现场验收按
-[`BUILD_AND_TEST.md`](BUILD_AND_TEST.md) §4.4 的 `U0–U32` 执行，当前基线与
+[`BUILD_AND_TEST.md`](BUILD_AND_TEST.md) §4.4 的 `U0–U33` 执行，当前基线与
 工件指纹见 [`VALIDATION.md`](VALIDATION.md)。
 
 ### 15.12 不可接受的做法

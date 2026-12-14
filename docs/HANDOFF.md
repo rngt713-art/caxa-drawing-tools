@@ -14,28 +14,30 @@
   （`fix(query): paginate multi-result part search`）。
 - Qt6 查询、设计树和 PartContext 统一架构已完成，现已进入稳定维护阶段。
   当前约束见 [`CORE_CONSTRAINTS.md`](CORE_CONSTRAINTS.md)。
-- 当前测试包为 `v1.4.0-qt6-preview.45`，包含搜索分页、统一
+- 当前测试包为 `v1.4.0-qt6-preview.46`，包含搜索分页、统一
   `DesignTreeLocator.locate()` 入口、搜索 `PartContext` 复用、空缓存逐级加载
   ProductFolder 对象缓存、顶层 canonical folder 重解析，以及预检/上传的
   有界 Product 复核。
 - 本轮修复了“填写新品名后再次预检仍扫描全量 Product 索引”、预检后定位仍
-  要求预检、已成功预检却提示缺少连接配置三个问题；不触及 `main`。
-- 查询页本轮没有逻辑修改。用户已完整真机测试查询页；除“借用粘贴”和
-  “为此图纸升版”外，其余部分均通过。未通过的两项继续保留为待验收。
+  要求预检、已成功预检却提示缺少连接配置三个问题，以及单图升版两个 CAXA
+  对话框未自动确认的问题；不触及 `main`。
+- 查询页主搜索和设计树逻辑没有修改。用户已完整真机测试查询页；除“借用粘贴”
+  和“为此图纸升版”外，其余部分均通过。“借用粘贴”继续待验收；“为此图纸升版”
+  已完成升版，但弹窗自动确认问题在 preview.46 修复后仍需真机复测。
 
 ## 当前验证与工件
 
-- 最新离线基线：`439` 项单元测试、`4` 套外部验收共 `79` 项、
+- 最新离线基线：`441` 项单元测试、`4` 套外部验收共 `79` 项、
   `compileall`、`git diff --check` 和 Qt6 离屏启动冒烟通过。
 - helper 源码 SHA-256：
   `7ea5835cf2686e4418ab3de1ad5a953b94ff604748d9b8f8aee16a953418ac37`
 - helper EXE SHA-256：
   `dc2f9bc05fc6377628e62b07e0d2c035f4af59f91bdb42992bb8d996b74ac534`
-- preview.45 EXE SHA-256：
-  `fa2d6b9818fa57da738f961ce30ac58b545c627d3684453f71bbb854f02f2049`
-- preview.45 ZIP：
-  `outputs/CAXA-Qt6-preview.45-预检快速复核与定位修复版.zip`
-  SHA-256 `78232cb480db49a5d448b1acdc93b902920795833ae381d1702c3a9a66ca29a2`
+- preview.46 EXE SHA-256：
+  `baf062c862eb247a59d91354b413f28266949e129c0e43d0437fcf7835573a18`
+- preview.46 ZIP：
+  `outputs/CAXA-Qt6-preview.46-单图升版弹窗自动确认修复版.zip`
+  SHA-256 `524956362f3c35374f40583487ef9eedc809e3c38a1d32f4061cac210387cce4`
 - 本机真实 CAXA 只读探针已完成：预热后空缓存目标查询约 `0.77–0.80s`；
   OF 系列目录展开约 `10–17ms`；`V1` 的 `366` 项结果可按 `100` 项/页翻看。
 - `03.NA.050200-T01` 下 5 个借用子项在不传例外上下文时全部通过公共重解析定位。
@@ -46,16 +48,21 @@
   CappDocument `15477`；“审核打印”流程实例 `16517` 已运行。
 - 创建后的同目标预检约 `3.9s`；预检和写前 Product 复核均不再加载
   `1727` 个 Product 的全量索引。
+- 单图升版日志已确认旧包使用 `auto_confirm=yes`，helper 实际记录
+  `auto=False / allow_dup=False`，导致导入确认和重复对象框都需手工点击。
+  preview.46 改为 `append_iteration`，并把用户明确选择的升版意图作为允许追加
+  版次的证据；待真机复测弹窗自动处理。
 
 详细验证和现场矩阵见 [`VALIDATION.md`](VALIDATION.md)，构建与验收步骤见
 [`BUILD_AND_TEST.md`](BUILD_AND_TEST.md)。
 
 ## 下一验证事项
 
-1. 按 [`BUILD_AND_TEST.md`](BUILD_AND_TEST.md) §4.4 完成工作机 `U0–U32`
+1. 按 [`BUILD_AND_TEST.md`](BUILD_AND_TEST.md) §4.4 完成工作机 `U0–U33`
    现场验收，重点是连续切换、取消后重查、空缓存定位、搜索结果分页、
    上传锚点和跨账号缓存隔离。
-2. 查询页“借用粘贴”和“为此图纸升版”两项仍需单独真机验收。
+2. 查询页“借用粘贴”仍需单独真机验收。“为此图纸升版”的弹窗自动确认已修复，
+   待用 preview.46 真机复测。
 3. 复测 helper 瞬态错误 `"行为传播执行被终止"` 触发的会话重建与
    `session_generation` 失效；旧结果不得覆盖新会话或新请求。
 4. 在业务现场完成上传页设计树的连续操作验收，确认定位后父级兄弟

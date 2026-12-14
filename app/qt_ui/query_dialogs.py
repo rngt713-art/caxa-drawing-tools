@@ -1720,6 +1720,7 @@ class QtUpgradeDrawingDialog(QDialog):
             "ok": True,
             "upload_sel": True,
             "existing_original": True,
+            "explicit_upgrade": True,
             "upgrade_only": self._target_kind == "component",
             "series_product_name": self._series_product_name,
             "series_product_folder": self._series_product_folder,

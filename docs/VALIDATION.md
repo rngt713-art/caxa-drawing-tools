@@ -11,7 +11,7 @@
 | 检查 | 当前结果 |
 | --- | --- |
 | Python 字节码编译 | `python -m compileall -q app` 通过 |
-| 全量单元测试 | `python -m unittest discover -s tests -q`：`439` 项通过，`skipped=2` |
+| 全量单元测试 | `python -m unittest discover -s tests -q`：`441` 项通过，`skipped=2` |
 | 独立验收 | `19` 项通过 |
 | 边界/C# 源码验收 | `9` 项通过 |
 | 真实 Tk UI 验收 | `49` 项通过 |
@@ -36,12 +36,12 @@
 | --- | --- | --- |
 | `app/caxa/caxa_helper/caxa_helper.cs` | `7ea5835cf2686e4418ab3de1ad5a953b94ff604748d9b8f8aee16a953418ac37` | ProductFolder 对象缓存与当前只读查询命令 |
 | `app/caxa/caxa_helper/caxa_helper.exe` | `dc2f9bc05fc6377628e62b07e0d2c035f4af59f91bdb42992bb8d996b74ac534` | 当前 x86 helper |
-| `outputs/release-v1.4.0-qt6-preview.45/CAXA-Drawing-Uploader-Qt6-Preview.exe` | `fa2d6b9818fa57da738f961ce30ac58b545c627d3684453f71bbb854f02f2049` | 预检快速复核与定位修复版 |
-| `outputs/CAXA-Qt6-preview.45-预检快速复核与定位修复版.zip` | `78232cb480db49a5d448b1acdc93b902920795833ae381d1702c3a9a66ca29a2` | 当前现场验收包 |
+| `outputs/release-v1.4.0-qt6-preview.46/CAXA-Drawing-Uploader-Qt6-Preview.exe` | `baf062c862eb247a59d91354b413f28266949e129c0e43d0437fcf7835573a18` | 单图升版弹窗自动确认修复版 |
+| `outputs/CAXA-Qt6-preview.46-单图升版弹窗自动确认修复版.zip` | `524956362f3c35374f40583487ef9eedc809e3c38a1d32f4061cac210387cce4` | 当前现场验收包 |
 
-基础代码基线为 `b5532148bfebb92abe33b1376575be3f94d329d7`；preview.45
-包含其后的顶层 canonical folder 重解析和预检有界 Product 复核修复。
-helper 未修改。
+基础代码基线为 `b5532148bfebb92abe33b1376575be3f94d329d7`；preview.46
+包含其后的顶层 canonical folder 重解析、预检有界 Product 复核和单图升版弹窗
+自动确认修复。helper 未修改。
 
 ## 3. 当前现场状态
 
@@ -62,7 +62,7 @@ helper 未修改。
 ## 4. 当前验收入口
 
 查询和设计树在现场按 [`BUILD_AND_TEST.md`](BUILD_AND_TEST.md) §4.4 的
-`U0–U32` 执行。重点包括：
+`U0–U33` 执行。重点包括：
 
 1. 连续切换 Part、目录、搜索结果和左右设计树，不出现旧结果覆盖新选择；
 2. 查询中取消后立即重查，且只关闭必要的请求或会话；
@@ -92,7 +92,7 @@ helper 未修改。
 - `git diff --check` 通过；
 - 11 份受影响或新建文档中的 `187` 个相对链接全部存在；
 - 活跃文档中已无“一次性重构授权仍有效”“直接重构实施顺序”等施工期口径；
-- 文档治理阶段未修改运行代码或 helper；随后完成的定位修复与 preview.45
+- 文档治理阶段未修改运行代码或 helper；随后完成的定位修复与 preview.46
   构建单独记录在 §7。
 
 ## 7. 2026-12-11 借用子项定位修复
@@ -128,9 +128,9 @@ Product `1394`、root edge `1394 → 32799` 和 canonical folder `NA系列`；�
   依赖目录节点已经物化；
 - 回归新增顶层单段 canonical folder 的重解析成功路径，并继续断言用户手输短
   folder hint 不会被直接查询；
-- 全量单元测试 `439` 项通过（`skipped=2`）；
+- 全量单元测试 `441` 项通过（`skipped=2`）；
 - 4 套外部验收 `79` 项全部通过；
-- preview.45 已构建并通过 12 秒启动冒烟；
+- preview.46 已构建并通过 12 秒启动冒烟；
 - 本机真实 CAXA 只读验证 `03.NA.050200-T01` 下 5 个借用子项全部
   `RESOLVED`。
 
@@ -161,8 +161,39 @@ identity、名称和目录均未命中后，代码仍把全量 Product 索引当
 - 独立只读回读确认 ProductFolder、Part、文档和流程关系均存在；
 - 创建完成后同目标预检约 `3.9s`；
 - 回归覆盖新品名未命中时不触发全量 `list_products`；
-- 全量单元测试 `439` 项通过（`skipped=2`），4 套外部验收 `79` 项通过；
-- preview.45 已构建并通过 12 秒启动冒烟。
+- 当时全量单元测试 `439` 项通过（`skipped=2`），4 套外部验收 `79` 项通过；
+- 当时 preview.45 已构建并通过 12 秒启动冒烟。
 
-查询页本轮没有代码修改。用户已完成查询页真机测试，除“借用粘贴”和
-“为此图纸升版”外，其余功能均通过；这两项继续列为待验收。
+查询页主搜索和设计树逻辑没有修改。用户已完成查询页真机测试，除“借用粘贴”
+外，其余功能均通过；“为此图纸升版”已成功升版，但发现两个 CAXA 弹窗未自动
+处理，该问题记录在下节并已修复，仍需用 preview.46 真机复测。
+
+## 9. 2026-12-14 单图升版弹窗自动确认修复
+
+本机 `caxa_autoconfirmer.log` 在 `2026-12-14 14:45:49` 记录重复对象框：
+
+```text
+skip scope_denied(... upload=True,auto=False,allow_dup=False)
+```
+
+代码核查确认单图升版向 `upload_bundle()` 传入的是旧值
+`auto_confirm="yes"`，而 helper 仅在 `auto_confirm="append_iteration"` 时启用
+自动确认。因此“导入文件确认”和“重复对象”两个弹窗都不会被处理。
+
+修复：
+
+- 单图升版改为 `auto_confirm="append_iteration"`；
+- `QtUpgradeDrawingDialog` 生成清单项时写入 `explicit_upgrade=True`；
+- 上传器即使旧 Drawing 预读漏匹配，也把用户明确选择的升版意图作为允许重复框
+  追加新版次的证据；
+- 普通新图上传仍禁止自动追加版次；
+- 组件、整机图纸、02/03 工艺文档的所有 `attach_file()` 分支均传递显式升版意图。
+
+验证：
+
+- 新增“预读漏匹配但显式单图升版仍允许 duplicate append”回归；
+- 新增“单图升版向 worker 传入 append_iteration auto-confirm”Qt 回归；
+- 定向 `66 + 17 + 9` 项测试通过；
+- 全量 `441` 项单测、4 套外部验收 `79` 项通过；
+- preview.46 已构建并通过 12 秒启动冒烟；
+- “为此图纸升版”仍需用 preview.46 做一次真机弹窗回归。

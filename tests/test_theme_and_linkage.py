@@ -721,6 +721,7 @@ class QtThemeAndLinkageTests(unittest.TestCase):
                 self.assertEqual(item["code"], "01.HX21.E20H-01")
                 self.assertEqual(item["target"], "01.HX21.E20H-01 部件A.pdf")
                 self.assertTrue(item["existing_original"])
+                self.assertTrue(item["explicit_upgrade"])
                 self.assertTrue(item["upgrade_only"])
                 self.assertEqual(
                     drawing_bundle.item_problems(item, check_content=True), []

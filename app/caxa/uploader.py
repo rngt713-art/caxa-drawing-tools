@@ -1740,7 +1740,8 @@ class CaxaUploader:
         return refreshed
 
     def attach_file(self, part_id, file_path, drawing_type, name, draw_no="",
-                    on_duplicate: str = "", kind: str = ""):
+                    on_duplicate: str = "", kind: str = "",
+                    explicit_upgrade: bool = False):
         effective_dup = on_duplicate or self.on_duplicate
         if not self.last_upload_trace:
             self._reset_upload_trace()
@@ -1789,6 +1790,10 @@ class CaxaUploader:
             part_id, before_drawings, name
         )
         existing_dr = self._find_matching_drawing(before_drawings, name, draw_no)
+        append_iteration_intent = bool(
+            effective_dup == "append_iteration"
+            and (existing_dr is not None or explicit_upgrade)
+        )
         self._trace_upload(
             "pre_read_match",
             matched=existing_dr is not None,
@@ -1808,7 +1813,7 @@ class CaxaUploader:
             baseline = {
                 "target_filename": name,
                 "append_iteration": (
-                    existing_dr is not None and effective_dup == "append_iteration"
+                    append_iteration_intent
                 ),
             }
             if baseline["append_iteration"]:
@@ -1826,9 +1831,7 @@ class CaxaUploader:
         # append confirmation is restricted to existing-drawing upgrades so a
         # brand-new upload can never silently stack extra iterations.
         auto_enabled = False
-        allow_dup_append = (
-            existing_dr is not None and effective_dup == "append_iteration"
-        )
+        allow_dup_append = append_iteration_intent
         if (
             self.auto_confirm == "append_iteration"
             and effective_dup == "append_iteration"
@@ -2226,6 +2229,10 @@ class CaxaUploader:
         name = str(item.get("name") or "").strip()
         machine = drawing_bundle.normalize_code(item.get("machine"))
         kind = str(item.get("kind") or "")
+        explicit_upgrade = bool(
+            item.get("explicit_upgrade")
+            or item.get("allow_duplicate_append")
+        )
         relation_type = relations.normalize_link_type(relation_type)
         self._trace_upload(
             "item_start",
@@ -2310,6 +2317,7 @@ class CaxaUploader:
                     file_name,
                     draw_no=code,
                     kind=kind,
+                    explicit_upgrade=explicit_upgrade,
                 )
                 caxa_path = "产品「02 半成品」→ 零件 %s → 工艺文档 %s" % (
                     machine,
@@ -2339,7 +2347,13 @@ class CaxaUploader:
             # drawing code (03.*), never the process-document code.
             self.ensure_part_material_code(part_id, machine)
             result = self.attach_file(
-                part_id, staged.path, drawing_type, file_name, draw_no=code, kind=kind
+                part_id,
+                staged.path,
+                drawing_type,
+                file_name,
+                draw_no=code,
+                kind=kind,
+                explicit_upgrade=explicit_upgrade,
             )
             product_folder = str((product or {}).get("folder_path") or "")
             caxa_path = "%s产品 %s（%s）→ 整机零件 %s → 文档 %s" % (
@@ -2378,7 +2392,13 @@ class CaxaUploader:
             part_id = machine_part.get("object_id") or machine_part.get("part_id")
             self.ensure_part_material_code(part_id, code)
             result = self.attach_file(
-                part_id, staged.path, drawing_type, file_name, draw_no=code, kind=kind
+                part_id,
+                staged.path,
+                drawing_type,
+                file_name,
+                draw_no=code,
+                kind=kind,
+                explicit_upgrade=explicit_upgrade,
             )
             product_folder = str((product or {}).get("folder_path") or "")
             caxa_path = "%s产品 %s（%s）→ 整机零件 %s → 文档 %s" % (
@@ -2414,6 +2434,7 @@ class CaxaUploader:
                 file_name,
                 draw_no=code,
                 kind=kind,
+                explicit_upgrade=explicit_upgrade,
             )
             return {
                 "target": "半成品 %s 图纸" % code,
@@ -2516,7 +2537,13 @@ class CaxaUploader:
                 ) from ex
         self.ensure_part_material_code(part["object_id"], code)
         result = self.attach_file(
-            part["object_id"], staged.path, drawing_type, file_name, draw_no=code, kind=kind
+            part["object_id"],
+            staged.path,
+            drawing_type,
+            file_name,
+            draw_no=code,
+            kind=kind,
+            explicit_upgrade=explicit_upgrade,
         )
         # Everything below is display-only: a failed lookup must not turn a
         # confirmed upload into a replayable failure.

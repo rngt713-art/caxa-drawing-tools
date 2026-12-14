@@ -2515,6 +2515,90 @@ class MachineAndClassTests(unittest.TestCase):
         self.assertTrue(enable_call["enabled"])
         self.assertTrue(enable_call["allow_duplicate_append"])
 
+    def test_explicit_single_upgrade_allows_duplicate_append_when_pre_read_misses(self):
+        class ExplicitUpgradeBridge(RuleBridge):
+            def __init__(self):
+                super().__init__(
+                    upload_result={
+                        "ok": True,
+                        "attached": True,
+                        "new_version": True,
+                        "object_id": 801,
+                        "class_name": "Drawing",
+                        "class_id": 1002,
+                        "iterator_no": "b.2",
+                        "method": "append_iteration",
+                    }
+                )
+                self.auto_confirm_details = []
+                self.drawings_calls = 0
+
+            def set_auto_confirm(
+                self,
+                enabled,
+                mode="",
+                request_id="",
+                target_name="",
+                allow_duplicate_append=True,
+            ):
+                self.auto_confirm_details.append(
+                    {
+                        "enabled": enabled,
+                        "mode": mode,
+                        "allow_duplicate_append": bool(
+                            allow_duplicate_append
+                        ),
+                    }
+                )
+                return {"ok": True, "enabled": enabled}
+
+            def call(self, cmd, timeout=240.0, idempotent=None):
+                if cmd.get("cmd") == "part_drawings":
+                    self.calls.append(cmd)
+                    self.drawings_calls += 1
+                    if self.drawings_calls == 1:
+                        return {"ok": True, "drawings": []}
+                    return {
+                        "ok": True,
+                        "drawings": [
+                            {
+                                "object_id": 801,
+                                "name": "01.02-01 零件.pdf",
+                                "file_name": "01.02-01 零件.pdf",
+                                "draw_no": "01.02-01",
+                                "class_id": 1002,
+                                "class_name": "Drawing",
+                                "iterator_no": "b.2",
+                                "history_count": 2,
+                                "state": "设计",
+                            }
+                        ],
+                    }
+                return super().call(cmd, timeout=timeout, idempotent=idempotent)
+
+        bridge = ExplicitUpgradeBridge()
+        uploader = RuleUploader(bridge, parts={"01.02": 12, "01.02-01": 99})
+        uploader.auto_confirm = "append_iteration"
+        uploader.on_duplicate = "append_iteration"
+        item = component(
+            code="01.02-01",
+            file_path=self.make_file("01.02-01 零件.pdf"),
+        )
+        item["explicit_upgrade"] = True
+
+        uploader.upload_item(
+            item,
+            {"01.02-01"},
+            None,
+            explicit_parent="01.02",
+            relation_type="own",
+        )
+
+        enable_call = bridge.auto_confirm_details[0]
+        self.assertTrue(enable_call["enabled"])
+        self.assertEqual(enable_call["mode"], "append_iteration")
+        self.assertTrue(enable_call["allow_duplicate_append"])
+
     def test_safe_json_dumps_breaks_cycles_without_marking_shared_refs(self):
         shared = {"tag": "shared"}
         cyclic = {"ok": True, "shared_a": shared, "shared_b": shared}
