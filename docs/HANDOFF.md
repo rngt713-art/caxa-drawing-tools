@@ -22,19 +22,22 @@
   已确认锚点定位的问题，以及单图升版两个 CAXA 对话框未自动确认的问题。
   preview.47 还修复了上传锚点复核把上传设置 `ip/port` 直接传给查询服务
   `server_ip/server_port` 入口的问题；周五增加的预检 settings 快照回退已撤销。
+- **2026-12-14 批量上传第 9 张起变慢诊断与优化（已合入最新 `caxa_helper.exe`，待打包下一预览版并在工作机小批复测）**：
+  - `CAXA-诊断包-20261214_165814.zip`（任务 `T20261214165156-a93a8c`，12 张有效图总耗时 `4m09s`）实证：12 张 PDF 上传合计仅 `34.5s`、6 条借用建链 + 回读仅 `3s`，但第 7~12 张新建 `04.*` 组件挂接大父级（`04.06` 322 子项 `18.4s`、`04.08` 463 子项 `27.1s`、`04.10` 452 子项 `27.3s`、`04.13` 1,164 子项 `67.2s`、`04.19` `19.6s`、`04.22` `39.6s`）合计耗时 `199.2s`（约 **`58 ms/子件`**），根因是 [`app/caxa/caxa_helper/caxa_helper.cs`](../app/caxa/caxa_helper/caxa_helper.cs) `CmdLinkPartCore` 调用 `FindPart2PartChild()` 对父节点枚举全量 `parent.Children(null)`。
+  - 已实现并重编：新增 `TryFindPart2PartLinkByChildQuery()`，在 `CmdLinkPartCore` 建链前查重与 `LinkSubPart` 异常恢复时优先走子件侧权威 EAP 查询 `ObjectStore.NewQuery()`（`QueriedClassID=1037`、`QueryRoleB` 匹配 `child.IdentityNo`，严格校验 `RoleAObject.ObjectId == parentId && RoleBObject.ObjectId == childId` 与 `reference`），仅当子件查询不可用或字段无法解析时回退 `FindPart2PartChild()`，并将失败安全语义（不可读端点抛异常阻断重复插入）完整保留。[`tests/test_helper_link_readback.py`](../tests/test_helper_link_readback.py) 已补充 O(1) 离线回归。
 - 查询页主搜索和设计树逻辑没有修改。用户已完整真机测试查询页；除“借用粘贴”
   和“为此图纸升版”外，其余部分均通过。“借用粘贴”继续待验收；“为此图纸升版”
   已完成升版，但弹窗自动确认问题仍需用 preview.47 真机复测。
 
 ## 当前验证与工件
 
-- 最新离线基线：`442` 项单元测试、`4` 套外部验收共 `79` 项、
-  `compileall`、`git diff --check` 和 Qt6 离屏启动冒烟通过。
+- 最新离线基线：`443` 项单元测试（`skipped=2`）、`4` 套外部验收共 `79` 项、
+  `compileall` 通过（`caxa_helper.exe` 已按 O(1) 建链查重优化重编，需重打 Qt 预览包后真机验证大父级挂接耗时）。
 - helper 源码 SHA-256：
-  `7ea5835cf2686e4418ab3de1ad5a953b94ff604748d9b8f8aee16a953418ac37`
+  `1d5772878cc65fa634f01c141a42a9cfa2da96acea7a3cd131e6ba77b69b0a07`
 - helper EXE SHA-256：
-  `dc2f9bc05fc6377628e62b07e0d2c035f4af59f91bdb42992bb8d996b74ac534`
-- preview.47 EXE SHA-256：
+  `34038002d2f4f758298ee43608916d1b11005a9adace06e6744d6e23a11e85aa`
+- 上一预览包 preview.47 EXE SHA-256（不含本次 helper 性能优化）：
   `7d3650bdc953e1527471cf8013f2f3a6ec515cbe70c636b502c783de7e34d6c0`
 - preview.47 ZIP：
   `outputs/CAXA-Qt6-preview.47-上传连接参数修复版.zip`

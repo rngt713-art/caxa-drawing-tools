@@ -37,9 +37,46 @@ namespace CAXA.A5.EAP.CommonLibrary.MetaInfo {
     }
 }
 namespace CAXA.A5.EAP.CommonLibrary.Session.ObjectStore {
+    enum EnumQueryRoleTypes { QueryRoleA = 1, QueryRoleB = 2 }
+    enum EnumWhereOperatorTypes { OP_Equal = 1 }
+    class FakeLinkClass { public short ClassId = 1037; }
+    class FakeRawWhere {
+        public string queried_class_role_name, class_name, role_name, property_name;
+    }
+    class FakeQueryWhere {
+        public EnumQueryRoleTypes QueryRoleType;
+        public string ClassName, PropertyName, OperatorValue;
+        public EnumWhereOperatorTypes OperatorType;
+        public FakeRawWhere RawQueryWhere = new FakeRawWhere();
+    }
+    class FakeQueryCondition {
+        public short QueriedClassID;
+        public List<FakeQueryWhere> Wheres = new List<FakeQueryWhere>();
+        public void AddWhere(FakeQueryWhere w) { Wheres.Add(w); }
+    }
+    class FakeQueryResult {
+        public object[] Items = new object[0];
+        public System.Collections.IEnumerable GetAllObjectBases() { return Items; }
+    }
+    class FakeQuery {
+        public FakeQueryCondition QueryCondition = new FakeQueryCondition();
+        public FakeQueryResult QueryResult = new FakeQueryResult();
+        public FakeStore Store;
+        public bool Run() {
+            QueryResult.Items = Store.ChildQueryLinks.ToArray();
+            return true;
+        }
+    }
     class ICaxObject { public int ObjectId; }
     class ICaxLinkObject : ICaxObject {
         public ICaxObject RoleAObject, RoleBObject;
+        public FakeLinkClass RefLinkClass = new FakeLinkClass();
+        public bool Reference;
+        public string GetValueAsString(string key) {
+            if (string.Equals(key, "reference", StringComparison.OrdinalIgnoreCase))
+                return Reference ? "true" : "false";
+            return "";
+        }
         public void SetValue(string name, object value) {
             if (name == "Reference" && CAXA.A5.EAP.CommonLibrary.EAPLibEngine.Store.ReferenceSetFails)
                 throw new Exception("injected Reference assignment failure");
@@ -54,7 +91,14 @@ namespace CAXA.A5.EAP.CommonLibrary.Session.ObjectStore {
         public int Inserts;
         public bool InsertResult = true;
         public bool ReferenceSetFails;
+        public bool UseChildQuery;
+        public List<object> ChildQueryLinks = new List<object>();
         public Dictionary<int, ICaxObject> Objects = new Dictionary<int, ICaxObject>();
+        public FakeQuery NewQuery() {
+            if (!UseChildQuery) return null;
+            return new FakeQuery { Store = this };
+        }
+        public FakeQueryWhere NewQueryWhere() { return new FakeQueryWhere(); }
         public ICaxObject RetrieveObject(short cls, int id) {
             return Objects.ContainsKey(id) ? Objects[id] : null;
         }
@@ -74,12 +118,14 @@ class IEAPPart2PartEntity {
 }
 class IEAPPartEntity : ICaxObject {
     public int ObjectID { get { return ObjectId; } }
+    public string IdentityNo { get; set; }
     public int HighCalls;
+    public int ChildrenCalls;
     public bool RefreshFails;
     public List<IEAPPart2PartEntity> Links = new List<IEAPPart2PartEntity>();
     public Func<IEAPPart2PartEntity> OnLink;
     public void Refresh() { if (RefreshFails) throw new Exception("injected refresh failure"); }
-    public IEAPPart2PartEntity[] Children(object ignored) { return Links.FindAll(x => !x.Deleted).ToArray(); }
+    public IEAPPart2PartEntity[] Children(object ignored) { ChildrenCalls++; return Links.FindAll(x => !x.Deleted).ToArray(); }
     public IEAPPart2PartEntity LinkSubPart(IEAPPartEntity child, IEAPPart2PartEntity condition) {
         HighCalls++;
         return OnLink == null ? null : OnLink();
@@ -211,6 +257,46 @@ DRIVER = r"""
                 _svc.Parent.Links.Add(link);
                 Check(!(bool)CmdUnlinkPartRelation(request)["ok"] && !link.Deleted, "removed the wrong class");
                 break;
+            case "child-query-confirmed-absence":
+                store.UseChildQuery = true;
+                _svc.Child.IdentityNo = "04.CHILD";
+                Check((bool)CmdLinkPart(request)["ok"], "child-query insert failed");
+                Check(_svc.Parent.ChildrenCalls == 0, "scanned parent.Children(null) unnecessarily");
+                Check(store.Inserts == 1, "low-level insert skipped");
+                break;
+            case "child-query-existing":
+                store.UseChildQuery = true;
+                _svc.Child.IdentityNo = "04.CHILD";
+                store.ChildQueryLinks.Add(new ICaxLinkObject {
+                    ObjectId = 98, RoleAObject = _svc.Parent, RoleBObject = _svc.Child, Reference = false
+                });
+                var existingRes = CmdLinkPart(request);
+                Check((bool)existingRes["ok"] && (bool)existingRes["existing"], "did not detect existing child-query link");
+                Check((int)existingRes["link_id"] == 98 && (short)existingRes["link_class_id"] == 1037, "wrong link metadata");
+                Check(_svc.Parent.ChildrenCalls == 0 && store.Inserts == 0, "touched parent.Children or inserted duplicate");
+                break;
+            case "child-query-exception-recovery":
+                store.UseChildQuery = true;
+                _svc.Child.IdentityNo = "04.CHILD";
+                _svc.Parent.OnLink = () => {
+                    store.ChildQueryLinks.Add(new ICaxLinkObject {
+                        ObjectId = 98, RoleAObject = _svc.Parent, RoleBObject = _svc.Child, Reference = false
+                    });
+                    throw new Exception("after write");
+                };
+                var recRes = CmdLinkPart(request);
+                Check((bool)recRes["ok"] && (int)recRes["link_id"] == 98 && (bool)recRes["recovered_after_exception"], "failed O(1) recovery");
+                Check(_svc.Parent.ChildrenCalls == 0 && store.Inserts == 0, "touched parent.Children or inserted duplicate");
+                break;
+            case "child-query-unreadable-endpoint":
+                store.UseChildQuery = true;
+                _svc.Child.IdentityNo = "04.CHILD";
+                store.ChildQueryLinks.Add(new ICaxLinkObject {
+                    ObjectId = 99, RoleAObject = null, RoleBObject = _svc.Child
+                });
+                var unRes = CmdLinkPart(request);
+                Check((bool)unRes["uncertain"] && store.Inserts == 0 && _svc.Parent.ChildrenCalls == 0, "unreadable endpoint must fail closed without inserting");
+                break;
             default:
                 return 1;
         }
@@ -262,6 +348,14 @@ class HelperLinkReadbackTests(unittest.TestCase):
 
     def test_hidden_unlink_requires_readback_and_exact_relation_identity(self):
         self.check_cases("unlink-folder-readback", "unlink-product-part-readback", "unlink-wrong-class")
+
+    def test_child_query_avoids_parent_children_enumeration(self):
+        self.check_cases(
+            "child-query-confirmed-absence",
+            "child-query-existing",
+            "child-query-exception-recovery",
+            "child-query-unreadable-endpoint",
+        )
 
     def check_cases(self, *cases):
         for case in cases:

@@ -70,7 +70,8 @@
 - **最终安全策略**：
   1. **只走独立低层借用**：多父级借用（`reference=True`）固定调用低层 `NewOneLevelLink(1037, parent, child)` 插入独立 `Part2Part` 关系，禁止替换为 `LinkSubPart`。
   2. **新零件归属建链（`CmdLinkPartCore`）**：
-     - 调用 `LinkSubPart` 前先刷新父 Part 并通过 `FindPart2PartChild()` 检查是否已存在目标子关系，存在则直接复用返回；
+     - 建链前与 `LinkSubPart` 异常恢复时**优先从子件侧执行 O(1) 权威 EAP 关系查询**（`ObjectStore.NewQuery()` 查询 `Part2Part(1037)`，条件固定为 `QueryRoleB` = `SubAssemblyPart` / `child.IdentityNo`），严格校验 `RoleAObject.ObjectId == parentId && RoleBObject.ObjectId == childId` 且端点可读；若遇到不可读端点仍 fail-closed 报错并保留 `uncertain`，仅当子件侧查询不可用或 `reference` 文本无法解析时回退 `FindPart2PartChild(parent, childId)`。
+     - **2026-12-14 现场性能实证**：过去建链前统一调用 `FindPart2PartChild` 扫描 `parent.Children(null)`，耗时与父级已有子项数呈线性正比（约 `58 ms/子件`）；`T20261214165156-a93a8c` 批中 6 个新建 `04.*` 子件挂接到 `04.06`(322)/`04.08`(463)/`04.10`(452)/`04.13`(1,164)/`04.19`/`04.22` 等大父级共消耗 **`199.2s`**（占整批 `249s` 的 80%），而从新建子件侧查询边数仅为 `0` 或个位数；
      - `LinkSubPart` 抛异常时**必须先刷新并回读**父子关系：确认已存在则返回现有 link ID；确认不存在才允许安全走 `NewOneLevelLink(1037, ...)` 回退；回读仍异常则保留 `WriteError`（`uncertain`）交上层人工核实。
 - **撤回边界（`CmdUnlinkPartRelation`）**：仅凭经核实的 `parent_id`/`child_id`/`link_id` 在服务端复核后删除指定 `Part2Part` 链接，批内原地撤回场景强制传入 `require_reference=true` 验证为借用边。
 

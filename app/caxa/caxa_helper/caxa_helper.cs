@@ -7174,6 +7174,197 @@ class CaxaHelper
         return null;
     }
 
+    static bool SetMemberValue(object target, string memberName, object value)
+    {
+        if (target == null || string.IsNullOrEmpty(memberName)) return false;
+        var type = target.GetType();
+        var prop = type.GetProperty(memberName);
+        if (prop != null && prop.CanWrite)
+        {
+            object coerced = value;
+            if (value != null && prop.PropertyType.IsEnum && value is string)
+                coerced = Enum.Parse(prop.PropertyType, (string)value);
+            else if (value != null && prop.PropertyType != typeof(object) && !prop.PropertyType.IsInstanceOfType(value))
+                coerced = Convert.ChangeType(value, prop.PropertyType);
+            prop.SetValue(target, coerced, null);
+            return true;
+        }
+        var field = type.GetField(memberName);
+        if (field != null)
+        {
+            object coerced = value;
+            if (value != null && field.FieldType.IsEnum && value is string)
+                coerced = Enum.Parse(field.FieldType, (string)value);
+            else if (value != null && field.FieldType != typeof(object) && !field.FieldType.IsInstanceOfType(value))
+                coerced = Convert.ChangeType(value, field.FieldType);
+            field.SetValue(target, coerced);
+            return true;
+        }
+        return false;
+    }
+
+    static object GetMemberValue(object target, string memberName)
+    {
+        if (target == null || string.IsNullOrEmpty(memberName)) return null;
+        var type = target.GetType();
+        var prop = type.GetProperty(memberName);
+        if (prop != null) return prop.GetValue(target, null);
+        var field = type.GetField(memberName);
+        if (field != null) return field.GetValue(target);
+        return null;
+    }
+
+    static bool TryFindPart2PartLinkByChildQuery(
+        int parentId,
+        IEAPPartEntity child,
+        out short linkClassId,
+        out int linkId,
+        out bool linkReference,
+        out bool found)
+    {
+        linkClassId = 1037;
+        linkId = 0;
+        linkReference = false;
+        found = false;
+        if (child == null || parentId <= 0) return false;
+        int childId = child.ObjectID;
+        if (childId <= 0) return false;
+
+        string childIdentity = "";
+        try
+        {
+            child.Refresh();
+            childIdentity = Convert.ToString(GetMemberValue(child, "IdentityNo")) ?? "";
+        }
+        catch
+        {
+            return false;
+        }
+        if (string.IsNullOrEmpty(childIdentity)) return false;
+
+        System.Collections.IEnumerable values = null;
+        try
+        {
+            var engine = CAXA.A5.EAP.CommonLibrary.EAPLibEngine.Instance;
+            var session = engine != null ? engine.CurSession : null;
+            object store = session != null ? GetMemberValue(session, "ObjectStore") : null;
+            if (store == null) return false;
+
+            var newQueryMethod = store.GetType().GetMethod("NewQuery");
+            var newWhereMethod = store.GetType().GetMethod("NewQueryWhere");
+            if (newQueryMethod == null || newWhereMethod == null) return false;
+
+            object query = newQueryMethod.Invoke(store, null);
+            object condition = query != null ? GetMemberValue(query, "QueryCondition") : null;
+            object where = newWhereMethod.Invoke(store, null);
+            if (query == null || condition == null || where == null) return false;
+
+            if (!SetMemberValue(condition, "QueriedClassID", (short)1037)) return false;
+            if (!SetMemberValue(where, "QueryRoleType", "QueryRoleB")) return false;
+            if (!SetMemberValue(where, "ClassName", "Part")) return false;
+            if (!SetMemberValue(where, "PropertyName", "IdentityNo")) return false;
+            if (!SetMemberValue(where, "OperatorType", "OP_Equal")) return false;
+            if (!SetMemberValue(where, "OperatorValue", childIdentity)) return false;
+
+            object rawWhere = GetMemberValue(where, "RawQueryWhere");
+            if (rawWhere != null)
+            {
+                SetMemberValue(rawWhere, "queried_class_role_name", "ParentAssemblyPart");
+                SetMemberValue(rawWhere, "class_name", "Part");
+                SetMemberValue(rawWhere, "role_name", "SubAssemblyPart");
+                SetMemberValue(rawWhere, "property_name", "IdentityNo");
+            }
+
+            var addWhereMethod = condition.GetType().GetMethod("AddWhere");
+            var runMethod = query.GetType().GetMethod("Run");
+            if (addWhereMethod == null || runMethod == null) return false;
+            addWhereMethod.Invoke(condition, new object[] { where });
+            object ranObj = runMethod.Invoke(query, null);
+            if (ranObj == null || !Convert.ToBoolean(ranObj)) return false;
+
+            object queryResult = GetMemberValue(query, "QueryResult");
+            if (queryResult == null) return false;
+            var getAllMethod = queryResult.GetType().GetMethod("GetAllObjectBases");
+            if (getAllMethod == null) return false;
+            values = getAllMethod.Invoke(queryResult, null) as System.Collections.IEnumerable;
+        }
+        catch
+        {
+            return false;
+        }
+
+        if (values == null) return false;
+
+        bool incomplete = false;
+        foreach (object raw in values)
+        {
+            var link = raw as CAXA.A5.EAP.CommonLibrary.Session.ObjectStore.ICaxLinkObject;
+            if (link == null || link.RoleAObject == null || link.RoleBObject == null)
+            {
+                incomplete = true;
+                continue;
+            }
+            int roleAId = link.RoleAObject.ObjectId;
+            int roleBId = link.RoleBObject.ObjectId;
+            if (roleAId <= 0 || roleBId <= 0)
+            {
+                incomplete = true;
+                continue;
+            }
+            if (roleAId == parentId && roleBId == childId)
+            {
+                short clsId = 1037;
+                try
+                {
+                    object rlc = GetMemberValue(link, "RefLinkClass");
+                    object cidObj = GetMemberValue(rlc, "ClassId");
+                    if (cidObj != null)
+                    {
+                        short cval = Convert.ToInt16(cidObj);
+                        if (cval > 0) clsId = cval;
+                    }
+                }
+                catch { }
+
+                string refText = null;
+                try
+                {
+                    var gv = link.GetType().GetMethod("GetValueAsString", new[] { typeof(string) });
+                    if (gv != null)
+                    {
+                        refText = Convert.ToString(gv.Invoke(link, new object[] { "reference" }));
+                        if (string.IsNullOrEmpty(refText))
+                            refText = Convert.ToString(gv.Invoke(link, new object[] { "Reference" }));
+                    }
+                    else
+                    {
+                        object refObj = GetMemberValue(link, "Reference");
+                        if (refObj != null) refText = Convert.ToString(refObj);
+                    }
+                }
+                catch
+                {
+                    return false;
+                }
+                if (string.IsNullOrEmpty(refText)) return false;
+                string rt = refText.Trim().ToLowerInvariant();
+                bool parsedRef;
+                if (rt == "true" || rt == "1" || rt == "yes") parsedRef = true;
+                else if (rt == "false" || rt == "0" || rt == "no") parsedRef = false;
+                else return false;
+
+                linkClassId = clsId;
+                linkId = link.ObjectId;
+                linkReference = parsedRef;
+                found = true;
+                return true;
+            }
+        }
+        if (incomplete) throw new InvalidOperationException("unreadable Part2Part endpoint");
+        found = false;
+        return true;
+    }
+
     static int? ReadPart2PartChildId(IEAPPart2PartEntity link, int parentId)
     {
         if (link == null) return null;
@@ -7296,18 +7487,41 @@ class CaxaHelper
         IEAPPartEntity parent = _svc.GetPart(parentId);
         IEAPPartEntity child = _svc.GetPart(childId);
         if (parent == null || child == null) return Err("part not found");
-        IEAPPart2PartEntity existingPartLink =
-            FindPart2PartChild(parent, childId);
-        if (existingPartLink != null)
+        short existingLinkClassId = 1037;
+        int existingLinkId = 0;
+        bool existingReference = false;
+        bool existingFound = false;
+        if (TryFindPart2PartLinkByChildQuery(
+                parentId, child, out existingLinkClassId, out existingLinkId,
+                out existingReference, out existingFound))
         {
-            return Ok(new Dictionary<string, object>
+            if (existingFound)
             {
-                { "link", "part_part_existing" },
-                { "link_class_id", existingPartLink.ClassID },
-                { "link_id", existingPartLink.ObjectID },
-                { "reference", existingPartLink.Reference },
-                { "existing", true }
-            });
+                return Ok(new Dictionary<string, object>
+                {
+                    { "link", "part_part_existing" },
+                    { "link_class_id", existingLinkClassId },
+                    { "link_id", existingLinkId },
+                    { "reference", existingReference },
+                    { "existing", true }
+                });
+            }
+        }
+        else
+        {
+            IEAPPart2PartEntity existingPartLink =
+                FindPart2PartChild(parent, childId);
+            if (existingPartLink != null)
+            {
+                return Ok(new Dictionary<string, object>
+                {
+                    { "link", "part_part_existing" },
+                    { "link_class_id", existingPartLink.ClassID },
+                    { "link_id", existingPartLink.ObjectID },
+                    { "reference", existingPartLink.Reference },
+                    { "existing", true }
+                });
+            }
         }
         // A borrow relation may legitimately exist for the same child under
         // several parents.  Use the object-store link insert directly so the
@@ -7342,19 +7556,44 @@ class CaxaHelper
                 }
 
                 // A null return or an exception can follow a completed write.
-                // FindPart2PartChild throws if absence cannot be established.
-                IEAPPart2PartEntity recoveredLink = FindPart2PartChild(parent, childId);
-                if (recoveredLink != null)
+                // Verify via O(1) child-side query first, falling back to
+                // FindPart2PartChild if unavailable; throw on unreadable endpoints.
+                short recLinkClassId = 1037;
+                int recLinkId = 0;
+                bool recReference = false;
+                bool recFound = false;
+                if (TryFindPart2PartLinkByChildQuery(
+                        parentId, child, out recLinkClassId, out recLinkId,
+                        out recReference, out recFound))
                 {
-                    return Ok(new Dictionary<string, object>
+                    if (recFound)
                     {
-                        { "link", highError == null ? "part_part_after_null" : "part_part_after_exception" },
-                        { "link_class_id", recoveredLink.ClassID },
-                        { "link_id", recoveredLink.ObjectID },
-                        { "reference", recoveredLink.Reference },
-                        { "recovered_after_exception", highError != null },
-                        { "high_error", highError ?? "" }
-                    });
+                        return Ok(new Dictionary<string, object>
+                        {
+                            { "link", highError == null ? "part_part_after_null" : "part_part_after_exception" },
+                            { "link_class_id", recLinkClassId },
+                            { "link_id", recLinkId },
+                            { "reference", recReference },
+                            { "recovered_after_exception", highError != null },
+                            { "high_error", highError ?? "" }
+                        });
+                    }
+                }
+                else
+                {
+                    IEAPPart2PartEntity recoveredLink = FindPart2PartChild(parent, childId);
+                    if (recoveredLink != null)
+                    {
+                        return Ok(new Dictionary<string, object>
+                        {
+                            { "link", highError == null ? "part_part_after_null" : "part_part_after_exception" },
+                            { "link_class_id", recoveredLink.ClassID },
+                            { "link_id", recoveredLink.ObjectID },
+                            { "reference", recoveredLink.Reference },
+                            { "recovered_after_exception", highError != null },
+                            { "high_error", highError ?? "" }
+                        });
+                    }
                 }
             }
         }

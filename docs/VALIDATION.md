@@ -11,7 +11,7 @@
 | 检查 | 当前结果 |
 | --- | --- |
 | Python 字节码编译 | `python -m compileall -q app` 通过 |
-| 全量单元测试 | `python -m unittest discover -s tests -q`：`442` 项通过，`skipped=2` |
+| 全量单元测试 | `python -m unittest discover -s tests -q`：`443` 项通过，`skipped=2` |
 | 独立验收 | `19` 项通过 |
 | 边界/C# 源码验收 | `9` 项通过 |
 | 真实 Tk UI 验收 | `49` 项通过 |
@@ -34,14 +34,12 @@
 
 | 工件 | SHA-256 | 说明 |
 | --- | --- | --- |
-| `app/caxa/caxa_helper/caxa_helper.cs` | `7ea5835cf2686e4418ab3de1ad5a953b94ff604748d9b8f8aee16a953418ac37` | ProductFolder 对象缓存与当前只读查询命令 |
-| `app/caxa/caxa_helper/caxa_helper.exe` | `dc2f9bc05fc6377628e62b07e0d2c035f4af59f91bdb42992bb8d996b74ac534` | 当前 x86 helper |
-| `outputs/release-v1.4.0-qt6-preview.47/CAXA-Drawing-Uploader-Qt6-Preview.exe` | `7d3650bdc953e1527471cf8013f2f3a6ec515cbe70c636b502c783de7e34d6c0` | 上传连接参数映射修复版 |
-| `outputs/CAXA-Qt6-preview.47-上传连接参数修复版.zip` | `8beef3c33952debc03cde8f77108c4a00403424b1d7a905f1989e27cd1ce9451` | 当前现场验收包 |
+| `app/caxa/caxa_helper/caxa_helper.cs` | `1d5772878cc65fa634f01c141a42a9cfa2da96acea7a3cd131e6ba77b69b0a07` | ProductFolder 对象缓存、只读查询与子件侧 O(1) 建链查重 |
+| `app/caxa/caxa_helper/caxa_helper.exe` | `34038002d2f4f758298ee43608916d1b11005a9adace06e6744d6e23a11e85aa` | 当前 x86 helper（含 O(1) `TryFindPart2PartLinkByChildQuery` 优化） |
+| `outputs/release-v1.4.0-qt6-preview.47/CAXA-Drawing-Uploader-Qt6-Preview.exe` | `7d3650bdc953e1527471cf8013f2f3a6ec515cbe70c636b502c783de7e34d6c0` | 上传连接参数映射修复版（不含 §11 helper 优化） |
+| `outputs/CAXA-Qt6-preview.47-上传连接参数修复版.zip` | `8beef3c33952debc03cde8f77108c4a00403424b1d7a905f1989e27cd1ce9451` | 上一现场验收包 |
 
-基础代码基线为 `b5532148bfebb92abe33b1376575be3f94d329d7`；preview.47
-包含其后的顶层 canonical folder 重解析、预检有界 Product 复核、单图升版弹窗
-自动确认和上传连接参数映射修复。helper 未修改。
+基础代码基线仍推进于 `feat/qt6-frontend`（已合入 `2ae7ea6` 并在 §11 优化 `caxa_helper.cs` 与重编 `caxa_helper.exe`）。
 
 ## 3. 当前现场状态
 
@@ -232,3 +230,23 @@ skip scope_denied(... upload=True,auto=False,allow_dup=False)
 - 4 套外部验收 `79` 项通过；
 - preview.47 已构建并通过 12 秒离屏启动冒烟；
 - 需在工作机用 preview.47 复测“预检完成后开始上传”。
+
+## 11. 2026-12-14 大父级挂接查重线性慢退化优化（O(1) 子件侧 EAP 查询）
+
+`CAXA-诊断包-20261214_165814.zip`（任务 `T20261214165156-a93a8c`，12 张有效图总耗时 `4m09s`）证实：
+
+- 12 张 PDF 上传（`attach_complete`）合计仅 `34.5s`，6 条借用建链与最终回读仅 `3s`；
+- 真正占用 **`199.2s`**（占整批 `249s` 的 80%）的是第 7~12 张新建 `04.*` 组件挂接大父级阶段：`04.06`（322 子项，`18.4s`）、`04.08`（463 子项，`27.1s`）、`04.10`（452 子项，`27.3s`）、`04.13`（1,164 子项，`67.2s`）、`04.19`（`19.6s`）、`04.22`（`39.6s`），均摊约 **`58 ms/子件`**。
+- 根因是 `app/caxa/caxa_helper/caxa_helper.cs::CmdLinkPartCore` 建链前及 `LinkSubPart` 异常恢复时无条件调用 `FindPart2PartChild()`，遍历并解析 `parent.Children(null)` 的全部历史子项。
+
+修复：
+
+- 在 `caxa_helper.cs` 新增 `TryFindPart2PartLinkByChildQuery()`，保持 100% 权威 EAP 只读路径（不走 `WITH (NOLOCK)` SQL），改为通过 `ObjectStore.NewQuery()` 按 `QueriedClassID = 1037`、`QueryRoleB`（`SubAssemblyPart` = `child.IdentityNo`）从子件侧查询关系，严格核验 `RoleAObject.ObjectId == parentId && RoleBObject.ObjectId == childId` 与 `reference`；
+- 遇到 `RoleAObject` / `RoleBObject` 不可读时同样 fail-closed 抛出 `unreadable Part2Part endpoint` 返回 `uncertain` 阻断重复建链；仅当子件查询不可用或字段无法解析时回退 `FindPart2PartChild()`；
+- 使用 `build_helper.ps1 -Force` 重新编译 `caxa_helper.exe`。
+
+验证：
+
+- `tests/test_helper_link_readback.py` 新增 `test_child_query_avoids_parent_children_enumeration`（覆盖子件侧确认不存在、`existing=true` 复用、`LinkSubPart` 异常恢复、`RoleAObject==null` 返回 `uncertain` 且断言 `Parent.ChildrenCalls == 0`）；
+- `test_helper_*.py` 27 项通过；`compileall` 通过；全量单元测试 `443` 项通过（`skipped=2`）；4 套外部验收 `79` 项全部通过（独立 `19`、边界/C# `9`、真实 Tk UI `49`、纯工艺 `2`）；
+- 待重新构建预览 EXE 后在工作机验证 `04.*` 大父级挂接一批图的耗时下降效果。
