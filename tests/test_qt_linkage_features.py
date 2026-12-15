@@ -658,6 +658,46 @@ class TestUploadVersionAndPendingEvidence(unittest.TestCase, _IsolatedEnvMixin):
             upload_page.shutdown()
             upload_page.deleteLater()
 
+    def test_legacy_nonstandard_part_code_keeps_single_upgrade_entry(self):
+        upload_page = QtUploadPage()
+        page = QtQueryPage(upload_page=upload_page)
+        doc = {
+            "object_id": 9001,
+            "class_id": 1002,
+            "name": "Z01.PDF",
+            "file_name": "Z01.PDF",
+            "file_type": "pdf",
+        }
+        try:
+            page._current_document = doc
+            page._navigation = {
+                "part": {
+                    "object_id": 301,
+                    "identity": "Z01",
+                    "name": "旧图",
+                },
+                "products": [],
+            }
+            self.assertTrue(page._can_upgrade_document(doc))
+            page._navigation["part"]["identity"] = ""
+            self.assertFalse(page._can_upgrade_document(doc))
+
+            page._navigation["part"]["identity"] = "Z01"
+            with patch.object(
+                upload_page, "handle_upgrade_drawing_request"
+            ) as handler:
+                page._document_action("upgrade")
+            handler.assert_called_once()
+            payload = handler.call_args.args[0]
+            self.assertEqual(payload["target_code"], "Z01")
+            self.assertEqual(payload["target_kind"], "component")
+            self.assertEqual(payload["target_part_id"], 301)
+        finally:
+            page.shutdown()
+            page.deleteLater()
+            upload_page.shutdown()
+            upload_page.deleteLater()
+
     def test_upload_tree_context_menus_and_readonly_pending_evidence(self):
         # Create a journal with 1 confirmed legacy upload (no iterator_no/class_id) + 1 pending upload.
         batch = {"batch_id": "active-batch"}

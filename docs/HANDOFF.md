@@ -14,34 +14,34 @@
   （`fix(query): paginate multi-result part search`）。
 - Qt6 查询、设计树和 PartContext 统一架构已完成，现已进入稳定维护阶段。
   当前约束见 [`CORE_CONSTRAINTS.md`](CORE_CONSTRAINTS.md)。
-- 当前测试包为 `v1.4.0-qt6-preview.47`，包含搜索分页、统一
+- 当前测试包为 `v1.4.0-qt6-preview.48`，包含搜索分页、统一
   `DesignTreeLocator.locate()` 入口、搜索 `PartContext` 复用、空缓存逐级加载
   ProductFolder 对象缓存、顶层 canonical folder 重解析，以及预检/上传的
   有界 Product 复核。
 - 本轮修复了“填写新品名后再次预检仍扫描全量 Product 索引”和预检后无法按
   已确认锚点定位的问题，以及单图升版两个 CAXA 对话框未自动确认的问题。
-  preview.47 还修复了上传锚点复核把上传设置 `ip/port` 直接传给查询服务
-  `server_ip/server_port` 入口的问题；周五增加的预检 settings 快照回退已撤销。
-- **2026-12-14 批量上传第 9 张起变慢诊断与优化（已合入最新 `caxa_helper.exe`，待打包下一预览版并在工作机小批复测）**：
+  preview.48 还允许查询页对既有 `Z01` 等历史不规范图号执行单文档升版，
+  同时普通新上传仍严格阻止；周五增加的预检 settings 快照回退已撤销。
+- **2026-12-14 批量上传第 9 张起变慢诊断与优化（已合入 preview.48，待工作机小批复测）**：
   - `CAXA-诊断包-20261214_165814.zip`（任务 `T20261214165156-a93a8c`，12 张有效图总耗时 `4m09s`）实证：12 张 PDF 上传合计仅 `34.5s`、6 条借用建链 + 回读仅 `3s`，但第 7~12 张新建 `04.*` 组件挂接大父级（`04.06` 322 子项 `18.4s`、`04.08` 463 子项 `27.1s`、`04.10` 452 子项 `27.3s`、`04.13` 1,164 子项 `67.2s`、`04.19` `19.6s`、`04.22` `39.6s`）合计耗时 `199.2s`（约 **`58 ms/子件`**），根因是 [`app/caxa/caxa_helper/caxa_helper.cs`](../app/caxa/caxa_helper/caxa_helper.cs) `CmdLinkPartCore` 调用 `FindPart2PartChild()` 对父节点枚举全量 `parent.Children(null)`。
   - 已实现并重编：新增 `TryFindPart2PartLinkByChildQuery()`，在 `CmdLinkPartCore` 建链前查重与 `LinkSubPart` 异常恢复时优先走子件侧权威 EAP 查询 `ObjectStore.NewQuery()`（`QueriedClassID=1037`、`QueryRoleB` 匹配 `child.IdentityNo`，严格校验 `RoleAObject.ObjectId == parentId && RoleBObject.ObjectId == childId` 与 `reference`），仅当子件查询不可用或字段无法解析时回退 `FindPart2PartChild()`，并将失败安全语义（不可读端点抛异常阻断重复插入）完整保留。[`tests/test_helper_link_readback.py`](../tests/test_helper_link_readback.py) 已补充 O(1) 离线回归。
 - 查询页主搜索和设计树逻辑没有修改。用户已完整真机测试查询页；除“借用粘贴”
   和“为此图纸升版”外，其余部分均通过。“借用粘贴”继续待验收；“为此图纸升版”
-  已完成升版，但弹窗自动确认问题仍需用 preview.47 真机复测。
+  已完成升版，但弹窗自动确认和既有不规范图号兼容仍需用 preview.48 真机复测。
 
 ## 当前验证与工件
 
-- 最新离线基线：`443` 项单元测试（`skipped=2`）、`4` 套外部验收共 `79` 项、
-  `compileall` 通过（`caxa_helper.exe` 已按 O(1) 建链查重优化重编，需重打 Qt 预览包后真机验证大父级挂接耗时）。
+- 最新离线基线：`447` 项单元测试（`skipped=2`）、`4` 套外部验收共 `79` 项、
+  `compileall` 通过；preview.48 已包含 O(1) 建链查重 helper。
 - helper 源码 SHA-256：
   `1d5772878cc65fa634f01c141a42a9cfa2da96acea7a3cd131e6ba77b69b0a07`
 - helper EXE SHA-256：
   `34038002d2f4f758298ee43608916d1b11005a9adace06e6744d6e23a11e85aa`
-- 上一预览包 preview.47 EXE SHA-256（不含本次 helper 性能优化）：
-  `7d3650bdc953e1527471cf8013f2f3a6ec515cbe70c636b502c783de7e34d6c0`
-- preview.47 ZIP：
-  `outputs/CAXA-Qt6-preview.47-上传连接参数修复版.zip`
-  SHA-256 `8beef3c33952debc03cde8f77108c4a00403424b1d7a905f1989e27cd1ce9451`
+- preview.48 EXE SHA-256：
+  `36f750348b5856c9771b34edce2035b352e691f6f0845e0ee1dc6fa0b97cfa78`
+- preview.48 ZIP：
+  `outputs/CAXA-Qt6-preview.48-既有不规范图号单图升版修复版.zip`
+  SHA-256 `8339d4a04fc634d9f1e8c71fba8f1b9a428f8113129b991f8ee8454119283d4d`
 - 本机真实 CAXA 只读探针已完成：预热后空缓存目标查询约 `0.77–0.80s`；
   OF 系列目录展开约 `10–17ms`；`V1` 的 `366` 项结果可按 `100` 项/页翻看。
 - `03.NA.050200-T01` 下 5 个借用子项在不传例外上下文时全部通过公共重解析定位。
@@ -66,7 +66,7 @@
    现场验收，重点是连续切换、取消后重查、空缓存定位、搜索结果分页、
    上传锚点和跨账号缓存隔离。
 2. 查询页“借用粘贴”仍需单独真机验收。“为此图纸升版”的弹窗自动确认已修复，
-   待用 preview.47 真机复测。
+   待用 preview.48 复测，并补测 `Z01` 等既有不规范图号的单文档升版。
 3. 复测 helper 瞬态错误 `"行为传播执行被终止"` 触发的会话重建与
    `session_generation` 失效；旧结果不得覆盖新会话或新请求。
 4. 在业务现场完成上传页设计树的连续操作验收，确认定位后父级兄弟

@@ -2070,7 +2070,7 @@ class QtUploadPage(QWidget):
             int(req_obj.part_id or 0) <= 0
             or int(doc.get("object_id") or 0) <= 0
             or int(doc.get("class_id") or 0) not in (1002, 1003)
-            or not drawing_bundle.is_valid_code(req_obj.part_code)
+            or not drawing_bundle.normalize_code(req_obj.part_code)
         ):
             QMessageBox.warning(host, "无法升版", "缺少有效的零件或文档对象。")
             return
@@ -2124,8 +2124,12 @@ class QtUploadPage(QWidget):
             target_code = str(extra.get("target_code") or part_code)
             inferred_kind, inferred_machine = drawing_bundle.infer_kind(part_code)
             target_kind = str(extra.get("target_kind") or inferred_kind)
+            if target_kind not in drawing_bundle.ITEM_KINDS:
+                target_kind = "component"
             target_machine = str(
-                extra.get("target_machine") or inferred_machine or ""
+                extra.get("target_machine")
+                or (inferred_machine if target_kind != "component" else "")
+                or ""
             )
         doc_filename = str(doc.get("file_name") or doc.get("name") or "").strip()
         target_filename = str(

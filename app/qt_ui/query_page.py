@@ -4396,7 +4396,7 @@ class QtQueryPage(QWidget):
             and int(doc.get("object_id") or 0) > 0
             and int(doc.get("class_id") or 0) in (1002, 1003)
             and int(part.get("object_id") or 0) > 0
-            and drawing_bundle.is_valid_code(part.get("identity"))
+            and bool(drawing_bundle.normalize_code(part.get("identity")))
         )
 
     def _document_action(self, action: str) -> None:
@@ -4427,7 +4427,14 @@ class QtQueryPage(QWidget):
                 target_machine = part_code or inferred_machine or ""
             else:
                 target_code = part_code
-                target_kind, target_machine = drawing_bundle.infer_kind(part_code)
+                inferred_kind, target_machine = drawing_bundle.infer_kind(part_code)
+                target_kind = (
+                    inferred_kind
+                    if inferred_kind in drawing_bundle.ITEM_KINDS
+                    else "component"
+                )
+                if target_kind == "component":
+                    target_machine = ""
             products = nav.get("products") or []
             p_ctx = products[0] if len(products) == 1 else {}
             paths = p_ctx.get("folder_paths") or []

@@ -307,10 +307,15 @@ def item_problems(
     name = str(item.get("name") or "").strip()
     kind = str(item.get("kind") or "")
     machine = normalize_code(item.get("machine"))
+    single_document_upgrade = bool(
+        item.get("explicit_upgrade")
+        and item.get("existing_original")
+        and item.get("single_document_upgrade")
+    )
 
     if not code:
         problems.append("缺少图号")
-    elif not is_valid_code(code):
+    elif not is_valid_code(code) and not single_document_upgrade:
         problems.append("图号格式无效：%s" % code)
     if kind not in ITEM_KINDS:
         problems.append("请选择文档类型：%s" % "、".join(ITEM_KIND_LABELS[key] for key in ITEM_KINDS))

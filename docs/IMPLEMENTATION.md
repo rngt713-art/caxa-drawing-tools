@@ -203,6 +203,12 @@ app/
   Drawing 预读暂时漏匹配，用户明确选择“为此图纸升版”也会授权重复对象框选择
   “追加新的版次”。单图升版传给 helper 的 `auto_confirm` 必须为
   `append_iteration`，普通新图上传仍禁止自动追加。
+- **既有不规范图号单图升版**：查询页为已存在文档生成
+  `explicit_upgrade + existing_original + single_document_upgrade + target_part_id`
+  上下文；`drawing_bundle.item_problems()` 只在四项同时成立时放宽旧图号格式，
+  普通新上传仍阻止。`CaxaUploader.upload_item()` 继续作为唯一写入口，经同一
+  暂存、journal、重复版次确认和写后回读链路，直接对 `target_part_id` 调用
+  `attach_file()`；该模式不创建 Part、不迁移图号和目录、不修改物料编码。
 
 ---
 

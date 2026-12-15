@@ -2233,6 +2233,12 @@ class CaxaUploader:
             item.get("explicit_upgrade")
             or item.get("allow_duplicate_append")
         )
+        single_document_upgrade = bool(
+            explicit_upgrade
+            and item.get("single_document_upgrade")
+            and item.get("existing_original")
+        )
+        target_part_id = int(item.get("target_part_id") or 0)
         relation_type = relations.normalize_link_type(relation_type)
         self._trace_upload(
             "item_start",
@@ -2247,7 +2253,15 @@ class CaxaUploader:
             raise CaxaError("文件不存在: %s" % (item.get("file_path") or item.get("page_pdf")))
 
         drawing_type = DRAWING_CAPP if kind == "process_doc" else DRAWING_2D
-        file_name = drawing_bundle.expected_drawing_filename(code, name)
+        fixed_target = os.path.basename(
+            str(item.get("target") or "").strip()
+        )
+        if single_document_upgrade and fixed_target.lower().endswith(".pdf"):
+            file_name = (
+                drawing_bundle.safe_file_stem(fixed_target[:-4]) + ".pdf"
+            )
+        else:
+            file_name = drawing_bundle.expected_drawing_filename(code, name)
         if kind in ("machine_drawing", "process_doc", "component"):
             file_name = os.path.basename(file_name)
         if staged is None:
@@ -2260,6 +2274,31 @@ class CaxaUploader:
             size=int(getattr(staged, "size", 0) or 0),
             sha256=str(getattr(staged, "sha256", "") or "").lower(),
         )
+
+        if single_document_upgrade:
+            if target_part_id <= 0:
+                raise CaxaError(
+                    "单文档升版缺少已确认的目标零件 ID",
+                    stage="single_document_upgrade",
+                )
+            result = self.attach_file(
+                target_part_id,
+                staged.path,
+                drawing_type,
+                file_name,
+                draw_no=code,
+                kind=kind,
+                explicit_upgrade=True,
+            )
+            return {
+                "target": "既有文档 %s 单文件升版" % (code or file_name),
+                "file_name": file_name,
+                "caxa_path": "既有零件 #%d → 文档 %s"
+                % (target_part_id, file_name),
+                "staged_sha256": staged.sha256,
+                "status": STATUS_UPLOADED,
+                **result,
+            }
 
         product = None
         machine_part = None

@@ -1307,7 +1307,13 @@ class QtUpgradeDrawingDialog(QDialog):
         super().__init__(parent)
         self._target_code = drawing_bundle.normalize_code(target_code)
         inferred_kind, inferred_machine = drawing_bundle.infer_kind(self._target_code)
-        self._target_kind = target_kind or inferred_kind
+        resolved_kind = target_kind or inferred_kind
+        if resolved_kind not in drawing_bundle.ITEM_KINDS:
+            doc_class = int(
+                (current_document or {}).get("class_id") or 0
+            ) if isinstance(current_document, dict) else 0
+            resolved_kind = "process_doc" if doc_class == 1003 else "component"
+        self._target_kind = resolved_kind
         self._target_machine = (
             drawing_bundle.normalize_code(target_machine)
             or inferred_machine
@@ -1721,6 +1727,8 @@ class QtUpgradeDrawingDialog(QDialog):
             "upload_sel": True,
             "existing_original": True,
             "explicit_upgrade": True,
+            "single_document_upgrade": True,
+            "target_part_id": int(self._target_part_id or 0),
             "upgrade_only": self._target_kind == "component",
             "series_product_name": self._series_product_name,
             "series_product_folder": self._series_product_folder,
@@ -1841,7 +1849,15 @@ class QtUpgradeDrawingDialog(QDialog):
         """Switch the dialog target safely and invalidate any in-flight CAXA preview reads."""
         self._target_code = drawing_bundle.normalize_code(target_code)
         inferred_kind, inferred_machine = drawing_bundle.infer_kind(self._target_code)
-        self._target_kind = target_kind or inferred_kind
+        resolved_kind = target_kind or inferred_kind
+        if resolved_kind not in drawing_bundle.ITEM_KINDS:
+            doc_class = (
+                int(current_document.get("class_id") or 0)
+                if isinstance(current_document, dict)
+                else 0
+            )
+            resolved_kind = "process_doc" if doc_class == 1003 else "component"
+        self._target_kind = resolved_kind
         self._target_machine = (
             drawing_bundle.normalize_code(target_machine)
             or inferred_machine

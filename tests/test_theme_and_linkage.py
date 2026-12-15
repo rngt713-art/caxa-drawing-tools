@@ -778,3 +778,43 @@ class QtThemeAndLinkageTests(unittest.TestCase):
                 dlg.close()
                 dlg.deleteLater()
                 _pump(self.app)
+
+    def test_single_upgrade_allows_legacy_nonstandard_part_code(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            local_pdf = Path(tmp) / "legacy-replacement.pdf"
+            local_pdf.write_bytes(_MINIMAL_PDF)
+            dlg = QtUpgradeDrawingDialog(
+                target_code="Z01",
+                target_kind="component",
+                target_part_id=99,
+                current_document={"object_id": 901, "class_id": 1002},
+                local_pdf_path=str(local_pdf),
+                upload_settings={
+                    "ip": "127.0.0.1",
+                    "port": 8900,
+                    "user": "tester",
+                    "start_workflow": False,
+                },
+            )
+            try:
+                dlg._confirm_upgrade()
+                item = dlg.upgrade_manifest_item()
+                self.assertIsNotNone(item)
+                self.assertEqual(item["code"], "Z01")
+                self.assertEqual(item["target"], "Z01.pdf")
+                self.assertEqual(item["target_part_id"], 99)
+                self.assertTrue(item["single_document_upgrade"])
+                self.assertEqual(
+                    drawing_bundle.item_problems(item, check_content=True),
+                    [],
+                )
+
+                ordinary = dict(item)
+                ordinary.pop("single_document_upgrade")
+                self.assertTrue(
+                    drawing_bundle.item_problems(ordinary, check_content=False)
+                )
+            finally:
+                dlg.close()
+                dlg.deleteLater()
+                _pump(self.app)

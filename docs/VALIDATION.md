@@ -6,12 +6,12 @@
 
 ## 1. 当前验证基线
 
-截至 2026-12-14：
+截至 2026-12-15：
 
 | 检查 | 当前结果 |
 | --- | --- |
 | Python 字节码编译 | `python -m compileall -q app` 通过 |
-| 全量单元测试 | `python -m unittest discover -s tests -q`：`443` 项通过，`skipped=2` |
+| 全量单元测试 | `python -m unittest discover -s tests -q`：`447` 项通过，`skipped=2` |
 | 独立验收 | `19` 项通过 |
 | 边界/C# 源码验收 | `9` 项通过 |
 | 真实 Tk UI 验收 | `49` 项通过 |
@@ -36,8 +36,8 @@
 | --- | --- | --- |
 | `app/caxa/caxa_helper/caxa_helper.cs` | `1d5772878cc65fa634f01c141a42a9cfa2da96acea7a3cd131e6ba77b69b0a07` | ProductFolder 对象缓存、只读查询与子件侧 O(1) 建链查重 |
 | `app/caxa/caxa_helper/caxa_helper.exe` | `34038002d2f4f758298ee43608916d1b11005a9adace06e6744d6e23a11e85aa` | 当前 x86 helper（含 O(1) `TryFindPart2PartLinkByChildQuery` 优化） |
-| `outputs/release-v1.4.0-qt6-preview.47/CAXA-Drawing-Uploader-Qt6-Preview.exe` | `7d3650bdc953e1527471cf8013f2f3a6ec515cbe70c636b502c783de7e34d6c0` | 上传连接参数映射修复版（不含 §11 helper 优化） |
-| `outputs/CAXA-Qt6-preview.47-上传连接参数修复版.zip` | `8beef3c33952debc03cde8f77108c4a00403424b1d7a905f1989e27cd1ce9451` | 上一现场验收包 |
+| `outputs/release-v1.4.0-qt6-preview.48/CAXA-Drawing-Uploader-Qt6-Preview.exe` | `36f750348b5856c9771b34edce2035b352e691f6f0845e0ee1dc6fa0b97cfa78` | 既有不规范图号单图升版 + O(1) helper 查重版 |
+| `outputs/CAXA-Qt6-preview.48-既有不规范图号单图升版修复版.zip` | `8339d4a04fc634d9f1e8c71fba8f1b9a428f8113129b991f8ee8454119283d4d` | 当前现场验收包 |
 
 基础代码基线仍推进于 `feat/qt6-frontend`（已合入 `2ae7ea6` 并在 §11 优化 `caxa_helper.cs` 与重编 `caxa_helper.exe`）。
 
@@ -54,6 +54,7 @@
 | 查询取消与会话重建 | **离线通过，待现场回归** | 验证普通切换只取消请求；关闭/重建会话才终止 helper |
 | 跨账号缓存隔离 | **离线通过，待现场回归** | 账号、缓存路径和 `session_generation` 不匹配时拒绝提交 |
 | 上传现网锚点复核 | **离线通过，待业务小批写测** | 进入写入前重新验证 Part、Product、Folder 和现有文档；失败即阻断 |
+| 既有不规范图号单文档升版 | **离线通过，待真机复测** | `Z01` 等既有文档可由查询页定位并直接追加版次；普通新上传仍阻止 |
 | 上传计划 overlay | **离线通过，待现场验收** | 计划节点和关系不得写入基础设计树缓存 |
 | 业务小批上传、关系与流程 | **待工作机验收** | 必须按 [`BUILD_AND_TEST.md`](BUILD_AND_TEST.md) 安排真实写测，待核实任务禁止重传 |
 
@@ -249,4 +250,31 @@ skip scope_denied(... upload=True,auto=False,allow_dup=False)
 
 - `tests/test_helper_link_readback.py` 新增 `test_child_query_avoids_parent_children_enumeration`（覆盖子件侧确认不存在、`existing=true` 复用、`LinkSubPart` 异常恢复、`RoleAObject==null` 返回 `uncertain` 且断言 `Parent.ChildrenCalls == 0`）；
 - `test_helper_*.py` 27 项通过；`compileall` 通过；全量单元测试 `443` 项通过（`skipped=2`）；4 套外部验收 `79` 项全部通过（独立 `19`、边界/C# `9`、真实 Tk UI `49`、纯工艺 `2`）；
-- 待重新构建预览 EXE 后在工作机验证 `04.*` 大父级挂接一批图的耗时下降效果。
+- preview.48 已构建，需在工作机验证 `04.*` 大父级挂接一批图的耗时下降效果。
+
+## 12. 2026-12-15 既有不规范图号单文档升版
+
+现场历史数据中存在 `Z01` 等在旧命名规则下留下的 CAXA 文档。普通新上传继续按
+现行图号规则阻止，但查询页需要允许对已经存在的具体文档执行“为此图纸升版”。
+
+架构处理：
+
+- 不新增独立写入管道；查询页只产生带 `target_part_id` 的显式单文档升级请求；
+- `QtUpgradeDrawingDialog` 生成
+  `explicit_upgrade + existing_original + single_document_upgrade` 上下文；
+- `drawing_bundle.item_problems()` 只在该完整上下文成立时放宽历史图号格式，
+  普通上传包仍返回“图号格式无效”；
+- `CaxaUploader.upload_item()` 仍走同一暂存、journal、重复版次确认和写后回读
+  链路，但直接对已确认 Part ID 调用 `attach_file()`，不创建 Part、不改目录、
+  关系或物料编码；
+- `collect_machine_targets()` 忽略显式单文档升级，避免预创建任何 Product/Part。
+
+验证：
+
+- 新增普通 `Z01` 新建被阻止、显式既有文档升版被允许的 bundle 回归；
+- 新增查询页历史图号升版入口和请求上下文回归；
+- 新增升版对话框 `Z01` 清单项回归；
+- 新增上传器使用 `target_part_id` 直接升版且不调用查询/创建 Part 的回归；
+- 全量单元测试 `447` 项通过（`skipped=2`）；
+- 4 套外部验收 `79` 项通过；
+- preview.48 已构建并通过 12 秒离屏启动冒烟。

@@ -315,6 +315,38 @@ class FieldValidationTests(unittest.TestCase):
                 "01.02 新名称.pdf",
             )
 
+    def test_legacy_single_upgrade_allows_invalid_code_but_new_upload_does_not(self):
+        item = {
+            "code": "Z01",
+            "name": "",
+            "kind": "component",
+            "machine": "",
+            "upload_sel": True,
+            "status": "待上传",
+        }
+        problems = drawing_bundle.item_problems(item, check_content=False)
+        self.assertTrue(any("图号格式无效" in problem for problem in problems))
+        manifest = {
+            "schema": drawing_bundle.SCHEMA,
+            "schema_version": 1,
+            "items": [item],
+        }
+        self.assertTrue(drawing_bundle.validate_bundle(manifest))
+
+        item.update(
+            {
+                "existing_original": True,
+                "explicit_upgrade": True,
+                "single_document_upgrade": True,
+                "target_part_id": 77,
+            }
+        )
+        self.assertEqual(
+            drawing_bundle.item_problems(item, check_content=False),
+            [],
+        )
+        self.assertEqual(drawing_bundle.validate_bundle(manifest), [])
+
 
 if __name__ == "__main__":
     unittest.main()

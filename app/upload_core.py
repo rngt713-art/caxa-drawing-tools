@@ -233,6 +233,8 @@ def collect_machine_targets(items: list[dict]) -> list[dict]:
     for index, item in enumerate(items):
         if not isinstance(item, dict):
             continue
+        if item.get("single_document_upgrade"):
+            continue
         kind = str(item.get("kind") or "")
         code = drawing_bundle.normalize_code(item.get("code"))
         machine = drawing_bundle.normalize_code(item.get("machine"))
@@ -1581,6 +1583,7 @@ def upload_bundle(manifest: dict, account: dict, *, on_duplicate: str = "append_
                 drawing_bundle.normalize_code(item.get("code"))
                 for item in selected
                 if item.get("kind") == "component"
+                and not item.get("single_document_upgrade")
                 and drawing_bundle.normalize_code(item.get("code")).startswith("02.")
             )
             for machine_code in dict.fromkeys(half_product_codes):

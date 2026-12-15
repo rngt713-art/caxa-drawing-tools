@@ -2599,6 +2599,93 @@ class MachineAndClassTests(unittest.TestCase):
         self.assertEqual(enable_call["mode"], "append_iteration")
         self.assertTrue(enable_call["allow_duplicate_append"])
 
+    def test_single_upgrade_attaches_to_confirmed_part_without_creating(self):
+        class LegacyUpgradeBridge(RuleBridge):
+            def __init__(self):
+                super().__init__(
+                    upload_result={
+                        "ok": True,
+                        "attached": True,
+                        "new_version": True,
+                        "object_id": 801,
+                        "class_name": "Drawing",
+                        "class_id": 1002,
+                        "iterator_no": "b.2",
+                        "method": "append_iteration",
+                    }
+                )
+                self.drawings_calls = 0
+
+            def call(self, cmd, timeout=240.0, idempotent=None):
+                if cmd.get("cmd") == "part_drawings":
+                    self.calls.append(cmd)
+                    self.drawings_calls += 1
+                    if self.drawings_calls == 1:
+                        return {"ok": True, "drawings": []}
+                    return {
+                        "ok": True,
+                        "drawings": [
+                            {
+                                "object_id": 801,
+                                "name": "Z01.PDF",
+                                "file_name": "Z01.PDF",
+                                "draw_no": "Z01",
+                                "class_id": 1002,
+                                "class_name": "Drawing",
+                                "iterator_no": "b.2",
+                                "history_count": 2,
+                                "state": "设计",
+                            }
+                        ],
+                    }
+                return super().call(cmd, timeout=timeout, idempotent=idempotent)
+
+        bridge = LegacyUpgradeBridge()
+        uploader = RuleUploader(bridge, parts={})
+        uploader.auto_confirm = "append_iteration"
+        uploader.on_duplicate = "append_iteration"
+        item = component(
+            code="Z01",
+            name="",
+            file_path=self.make_file("legacy.pdf"),
+            target="Z01.PDF",
+            target_part_id=77,
+            existing_original=True,
+            explicit_upgrade=True,
+            single_document_upgrade=True,
+        )
+
+        result = uploader.upload_item(item, {"Z01"}, None)
+
+        self.assertEqual(result["object_id"], 801)
+        self.assertEqual(result["iterator_no"], "b.2")
+        self.assertEqual(uploader.created, [])
+        upload_calls = [
+            call for call in bridge.calls if call.get("cmd") == "upload"
+        ]
+        self.assertEqual(len(upload_calls), 1)
+        self.assertEqual(upload_calls[0]["parent_id"], 77)
+        self.assertEqual(upload_calls[0]["name"], "Z01.pdf")
+        self.assertFalse(
+            any(
+                call.get("cmd") in ("query_parts", "create_part")
+                for call in bridge.calls
+            )
+        )
+        self.assertEqual(
+            upload_core.collect_machine_targets(
+                [
+                    {
+                        "code": "Z01",
+                        "kind": "process_doc",
+                        "machine": "03.TEST",
+                        "single_document_upgrade": True,
+                    }
+                ]
+            ),
+            [],
+        )
+
     def test_safe_json_dumps_breaks_cycles_without_marking_shared_refs(self):
         shared = {"tag": "shared"}
         cyclic = {"ok": True, "shared_a": shared, "shared_b": shared}

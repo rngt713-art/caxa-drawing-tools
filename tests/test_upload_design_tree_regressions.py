@@ -956,6 +956,9 @@ class UploadDesignTreeRegressionTests(unittest.TestCase):
 
         target_current = self.panel.design_tree.currentItem()
         self.assertIsNotNone(target_current)
+        target_identity_at_capture = (
+            target_current.data(0, Qt.ItemDataRole.UserRole) or {}
+        ).get("identity")
         self.assertTrue(
             any(
                 (row.data(0, Qt.ItemDataRole.UserRole) or {}).get("object_id")
@@ -1024,14 +1027,7 @@ class UploadDesignTreeRegressionTests(unittest.TestCase):
                 "root_children="
                 + repr(sorted(str(v) for v in sibling_identities))
                 + " current="
-                + repr(
-                    (
-                        target_current.data(0, Qt.ItemDataRole.UserRole)
-                        or {}
-                    ).get("identity")
-                    if target_current is not None
-                    else None
-                )
+                + repr(target_identity_at_capture)
                 + " status="
                 + self.panel.locate_status_label.text()
                 + " load_status="
