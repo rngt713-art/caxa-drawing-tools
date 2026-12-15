@@ -19,6 +19,17 @@
   `DesignTreeLocator.locate()` 入口、搜索 `PartContext` 复用、空缓存逐级加载
   ProductFolder 对象缓存、顶层 canonical folder 重解析，以及预检/上传的
   有界 Product 复核、目标 Product 目录窄解析和单边关系窄查询。
+- **2026-12-15 已有原件仅升版修复（代码已合入，待重建现场包）**：
+  - 诊断任务 `T20261215160748-bac63c` 中 `01.59.OV.03-01/-07` 的 PDF 已写入
+    `b.2`，但预检读到的已有 `own` 关系在 UI 合并和 bundle 归一化时丢失；
+    上传执行又在实时关系复核前重算 `upgrade_only`，随后把 `existing_original`
+    无条件改成 `borrow`，最终以关系类型冲突阻止流程。
+  - 已把 `existing_relation` / `existing_relation_type` / `existing_original`
+    作为观察字段在 UI、bundle、归一化中保留并刷新失效值；上传改为先实时复核
+    关系、再应用已有原件默认值；已有 `own` 边保留 `own`，仅缺失边才转借用。
+  - 勾选「仅升版」的已有组件现在直接挂到既有 Part，不解析归属/借用父级，
+    不执行任何关系写入。全量单测 `461` 项（`skipped=2`）、外部验收 `79` 项、
+    `compileall` 与 `git diff --check` 均通过。
 - **2026-12-15 全量扫描收口（preview.49 起合入，preview.50 增加预检父级锚点传递，待工作机复测）**：
   - `product_folder_paths` 改为复用目录骨架索引并以目标 Product 的
     `RelatedProductFolders()` / `CanonicalProductFolderPaths()` 解析路径，

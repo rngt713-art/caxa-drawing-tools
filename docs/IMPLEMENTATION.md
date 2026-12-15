@@ -89,6 +89,9 @@ app/
 - `discover_existing_original_parts()` 按组件图号查询 CAXA 设计树已有 Part；`existing_relation_type()` 读取父件当前真实子关系：
   - 若父子已存在同类关系（归属或借用），预检置 `existing_relation=True` 并默认 `upgrade_only=True`，在 `active_relations_for_upload()` 中剔除该边避免重复挂接；
   - 若父子之间尚无同一条关系，且子件已在设计树存在原件，则把计划的 `own` 关系强制转为 `borrow` 并受 `upgrade_only` / `upgrade_only_user_set` 控制。
+- 观察字段与计划字段分离：`existing_relation`、`existing_relation_type`、`existing_original` 只表示 CAXA 现网观察结果，`source` / `link_type` / `manual_override` 表示可执行计划；归一化、UI 预检结果合并和 bundle 重载都必须保留观察字段，并在重新预检时清除已失效的旧观察值。
+- 上传执行顺序固定为：先实时 `refine_relations_from_tree()` 复核关系，再调用 `apply_existing_original_rules()` 计算已有原件默认值和 `upgrade_only`，最后用 `active_relations_for_upload()` 生成关系待办。已有边类型不得被无条件改写为 `borrow`；只有该边在 CAXA 中不存在时，才允许把计划 `own` 转为 `borrow`。
+- 对已有原件勾选 `upgrade_only=True` 时，即使还存在自动匹配或人工指定的关系计划，也只执行 PDF 升版：上传器直接按既有 Part 挂接文档，不解析归属/借用父级，不写入或核验关系；流程只由已确认上传结果决定。
 
 ---
 

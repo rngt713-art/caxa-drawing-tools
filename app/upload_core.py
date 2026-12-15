@@ -557,6 +557,9 @@ def refine_relations_from_tree(
     }
     relation_reader = getattr(uploader, "existing_relation_type", None)
     for rel in relations:
+        rel.pop("existing_original", None)
+        rel.pop("existing_relation", None)
+        rel.pop("existing_relation_type", None)
         parent = drawing_bundle.normalize_code(rel.get("parent_code"))
         child = drawing_bundle.normalize_code(rel.get("child_code"))
         if not parent or not child:
@@ -971,7 +974,12 @@ def apply_existing_original_rules(
         if child:
             child_relations.setdefault(child, []).append(relation)
             if relation.get("existing_relation"):
-                existing_relation_by_child[child] = relation
+                current = existing_relation_by_child.get(child)
+                if (
+                    current is None
+                    or relation.get("existing_relation_type") == "own"
+                ):
+                    existing_relation_by_child[child] = relation
 
     existing_codes = {
         drawing_bundle.normalize_code(code)
@@ -1555,6 +1563,14 @@ def upload_bundle(manifest: dict, account: dict, *, on_duplicate: str = "append_
                         % "、".join(duplicate_parts[:20]),
                         stage="duplicate_existing_parts",
                     )
+                refine_relations_from_tree(
+                    uploader,
+                    relations,
+                    {code: True for code in existing_parts},
+                    log=log,
+                    force=True,
+                    existing_original_codes=set(existing_parts),
+                )
                 original_rules = apply_existing_original_rules(
                     selected, relations, existing_parts
                 )
@@ -1564,14 +1580,6 @@ def upload_bundle(manifest: dict, account: dict, *, on_duplicate: str = "append_
                         % "、".join(original_rules["missing_borrow_positions"][:20]),
                         stage="existing_original_relation",
                     )
-                refine_relations_from_tree(
-                    uploader,
-                    relations,
-                    {code: True for code in existing_parts},
-                    log=log,
-                    force=True,
-                    existing_original_codes=set(existing_parts),
-                )
                 relations = active_relations_for_upload(selected, relations)
                 relations_pending = []
                 for rel in relations:
@@ -1715,9 +1723,17 @@ def upload_bundle(manifest: dict, account: dict, *, on_duplicate: str = "append_
                 if key not in pending_keys:
                     continue
                 if rel.get("existing_original"):
-                    # Existing CAXA Parts keep their original ownership; this
-                    # batch may only borrow them under the selected parent.
-                    rel["link_type"] = "borrow"
+                    # Existing CAXA Parts keep their original ownership.  Only
+                    # edges that are actually absent in CAXA may be converted
+                    # from a planned own edge to borrow.
+                    existing_type = rel.get("existing_relation_type")
+                    if (
+                        rel.get("existing_relation")
+                        and existing_type in ("own", "borrow")
+                    ):
+                        rel["link_type"] = existing_type
+                    else:
+                        rel["link_type"] = "borrow"
                     rel["auto_decided"] = True
                     continue
                 if rel.get("manual_override"):
@@ -1837,17 +1853,38 @@ def upload_bundle(manifest: dict, account: dict, *, on_duplicate: str = "append_
                 }),
             )
             try:
-                rel = own_relation_by_child.get(code) or {}
+                upgrade_only_existing = bool(
+                    item.get("existing_original")
+                    and item.get("upgrade_only")
+                )
+                rel = (
+                    {}
+                    if upgrade_only_existing
+                    else (own_relation_by_child.get(code) or {})
+                )
                 relation_type = str(rel.get("link_type") or "")
-                explicit_parent = own_parent_map.get(code) or drawing_bundle.normalize_code(
-                    item.get("parent_code")
+                explicit_parent = (
+                    ""
+                    if upgrade_only_existing
+                    else (
+                        own_parent_map.get(code)
+                        or drawing_bundle.normalize_code(
+                            item.get("parent_code")
+                        )
+                    )
                 )
                 explicit_parent_id = 0
-                planned_parent = drawing_bundle.normalize_code(
-                    item.get("planned_parent_code")
+                planned_parent = (
+                    ""
+                    if upgrade_only_existing
+                    else drawing_bundle.normalize_code(
+                        item.get("planned_parent_code")
+                    )
                 )
-                planned_parent_id = int(
-                    item.get("planned_parent_part_id") or 0
+                planned_parent_id = (
+                    0
+                    if upgrade_only_existing
+                    else int(item.get("planned_parent_part_id") or 0)
                 )
                 if (
                     not explicit_parent

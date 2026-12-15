@@ -10,14 +10,24 @@ from caxa.uploader import CaxaUploader, UnverifiedResult
 
 class ExistingPartUploader(support.FakeUploader):
     existing_codes = set()
+    existing_relation_types = {}
 
     def find_part(self, code):
         if str(code).upper() in self.existing_codes:
             return {"object_id": 500, "identity": code}
         return None
 
+    def existing_relation_type(self, parent, child, use_info_cache=True):
+        return self.existing_relation_types.get(
+            (str(parent).upper(), str(child).upper()), ""
+        )
+
 
 class ExistingOriginalRuleTests(unittest.TestCase):
+    def setUp(self):
+        ExistingPartUploader.existing_codes = set()
+        ExistingPartUploader.existing_relation_types = {}
+
     def test_legacy_drawing_name_is_repaired_before_upload(self):
         class Bridge:
             def __init__(self):
@@ -194,19 +204,27 @@ class ExistingOriginalRuleTests(unittest.TestCase):
     def test_upgrade_only_skips_all_relation_writes(self):
         with support.temp_dir() as root:
             item = support.make_item(root, "01.01-01", "child")
+            item["existing_original"] = True
+            item["existing_original_part_id"] = 501
             item["upgrade_only"] = True
+            item["upgrade_only_defaulted"] = True
             manifest = support.make_manifest(
                 [item],
                 [
                     support.relation(
                         "01.01",
                         "01.01-01",
-                        "borrow",
-                        manual_override=True,
+                        "own",
+                        existing_relation=True,
+                        existing_relation_type="own",
+                        existing_original=True,
                     )
                 ],
             )
             ExistingPartUploader.existing_codes = {"01.01-01"}
+            ExistingPartUploader.existing_relation_types = {
+                ("01.01", "01.01-01"): "own"
+            }
             result, bridge = support.run_upload(
                 manifest,
                 os.path.join(root, "journal.sqlite3"),
@@ -216,7 +234,111 @@ class ExistingOriginalRuleTests(unittest.TestCase):
             uploader = ExistingPartUploader.instances[-1]
             self.assertTrue(result["ok"])
             self.assertEqual(uploader.borrow_actions, [])
+            self.assertTrue(item["upgrade_only"])
+            self.assertFalse(item.get("upgrade_only_user_set", False))
             self.assertEqual(len(bridge.workflows), 1)
+
+    def test_existing_own_relation_is_not_reclassified_as_borrow(self):
+        with support.temp_dir() as root:
+            item = support.make_item(root, "01.01-01", "child")
+            item["existing_original"] = True
+            item["existing_original_part_id"] = 501
+            item["upgrade_only"] = False
+            item["upgrade_only_user_set"] = True
+            manifest = support.make_manifest(
+                [item],
+                [
+                    support.relation(
+                        "01.01",
+                        "01.01-01",
+                        "own",
+                        existing_relation=True,
+                        existing_relation_type="own",
+                    )
+                ],
+            )
+            ExistingPartUploader.existing_codes = {"01.01-01"}
+            ExistingPartUploader.existing_relation_types = {
+                ("01.01", "01.01-01"): "own"
+            }
+            result, _bridge = support.run_upload(
+                manifest,
+                os.path.join(root, "journal.sqlite3"),
+                uploader_cls=ExistingPartUploader,
+            )
+            uploader = ExistingPartUploader.instances[-1]
+            self.assertTrue(result["ok"])
+            self.assertEqual(
+                uploader.borrow_actions[0]["link_type"], "own"
+            )
+
+    def test_normalize_preserves_observed_existing_relation_metadata(self):
+        manifest = support.make_manifest(
+            [],
+            [
+                {
+                    "parent_code": "01.01",
+                    "child_code": "01.01-01",
+                    "link_type": "own",
+                    "existing_relation": True,
+                    "existing_relation_type": "own",
+                    "existing_original": True,
+                }
+            ],
+        )
+        relations = support.drawing_bundle.normalize_manifest_relations(manifest)
+        self.assertTrue(relations[0]["existing_relation"])
+        self.assertEqual(relations[0]["existing_relation_type"], "own")
+        self.assertTrue(relations[0]["existing_original"])
+
+    def test_upgrade_only_component_skips_parent_resolution(self):
+        with support.temp_dir() as root:
+            item = support.make_item(root, "01.01-01", "child")
+            item.update(
+                {
+                    "existing_original": True,
+                    "existing_original_part_id": 501,
+                    "upgrade_only": True,
+                }
+            )
+            uploader = CaxaUploader(None, log=lambda *args: None)
+            attaches = []
+            uploader.find_part = lambda code: {
+                "object_id": 501,
+                "identity": code,
+            }
+            uploader.ensure_part_material_code = lambda *args: None
+
+            def _unexpected_resolve(*args, **kwargs):
+                raise AssertionError(
+                    "仅升版不应解析归属或借用父级"
+                )
+
+            def _attach(part_id, path, drawing_type, file_name, **kwargs):
+                attaches.append((part_id, file_name, kwargs))
+                return {
+                    "object_id": 801,
+                    "class_id": 1002,
+                    "class_name": "Drawing",
+                    "iterator_no": "b.2",
+                    "attached": True,
+                }
+
+            uploader.resolve_parent_part = _unexpected_resolve
+            uploader.attach_file = _attach
+            try:
+                result = uploader.upload_item(
+                    item,
+                    {"01.01-01"},
+                    None,
+                    explicit_parent="01.01",
+                    relation_type="own",
+                )
+            finally:
+                uploader.close()
+            self.assertEqual(result["object_id"], 801)
+            self.assertEqual(attaches[0][0], 501)
+            self.assertEqual(attaches[0][1], "01.01-01 child.pdf")
 
 
 if __name__ == "__main__":

@@ -466,6 +466,28 @@ class TreeDecisionTests(unittest.TestCase):
         )
         self.assertEqual(rels[0]["link_type"], "own")
 
+    def test_stale_observed_relation_is_cleared_when_live_edge_is_absent(self):
+        rels = [
+            {
+                "parent_code": "01.02",
+                "child_code": "01.02-01",
+                "link_type": "own",
+                "existing_original": True,
+                "existing_relation": True,
+                "existing_relation_type": "own",
+            }
+        ]
+        upload_core.refine_relations_from_tree(
+            FakeTree(["01.02", "01.02-01"]),
+            rels,
+            existing_original_codes={"01.02", "01.02-01"},
+            log=lambda *_args: None,
+        )
+        self.assertTrue(rels[0]["existing_original"])
+        self.assertNotIn("existing_relation", rels[0])
+        self.assertNotIn("existing_relation_type", rels[0])
+        self.assertEqual(rels[0]["link_type"], "borrow")
+
 
 class ParentPreviewTests(unittest.TestCase):
     def test_same_series_prefix_borrow_is_flagged_for_review(self):

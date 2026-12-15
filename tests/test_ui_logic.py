@@ -302,6 +302,8 @@ class PrecheckItemMergeTests(unittest.TestCase):
                         "code": "01.01-01",
                         "existing_original": True,
                         "existing_original_part_id": 501,
+                        "existing_relation": True,
+                        "existing_relation_type": "own",
                         "upgrade_only": True,
                         "series_product_name": "HX21 2.0",
                         "series_product_folder": "HX系列",
@@ -315,6 +317,8 @@ class PrecheckItemMergeTests(unittest.TestCase):
         self.assertEqual(changed, 1)
         self.assertTrue(items[0]["existing_original"])
         self.assertEqual(items[0]["existing_original_part_id"], 501)
+        self.assertTrue(items[0]["existing_relation"])
+        self.assertEqual(items[0]["existing_relation_type"], "own")
         self.assertTrue(items[0]["upgrade_only"])
         self.assertEqual(items[0]["series_product_name"], "HX21 2.0")
         self.assertEqual(items[0]["series_product_folder"], "HX系列")
@@ -323,6 +327,50 @@ class PrecheckItemMergeTests(unittest.TestCase):
         )
         self.assertTrue(items[0]["series_product_exists"])
         self.assertNotIn("status", items[0])
+
+    def test_observed_relation_fields_are_merged_and_cleared(self):
+        relations = [
+            {
+                "parent_code": "01.01",
+                "child_code": "01.01-01",
+                "link_type": "own",
+            }
+        ]
+        snapshot = {
+            "relations": [
+                {
+                    "parent_code": "01.01",
+                    "child_code": "01.01-01",
+                    "link_type": "own",
+                    "existing_relation": True,
+                    "existing_relation_type": "own",
+                    "existing_original": True,
+                    "tree_exists": True,
+                }
+            ]
+        }
+        upload_ui_logic.apply_relation_result(relations, snapshot)
+        self.assertTrue(relations[0]["existing_relation"])
+        self.assertEqual(relations[0]["existing_relation_type"], "own")
+        self.assertTrue(relations[0]["existing_original"])
+        self.assertTrue(relations[0]["tree_exists"])
+
+        upload_ui_logic.apply_relation_result(
+            relations,
+            {
+                "relations": [
+                    {
+                        "parent_code": "01.01",
+                        "child_code": "01.01-01",
+                        "link_type": "borrow",
+                    }
+                ]
+            },
+        )
+        self.assertNotIn("existing_relation", relations[0])
+        self.assertNotIn("existing_relation_type", relations[0])
+        self.assertNotIn("existing_original", relations[0])
+        self.assertNotIn("tree_exists", relations[0])
 
 
 class BatchBorrowUndoLogicTests(unittest.TestCase):

@@ -291,6 +291,16 @@ def apply_relation_result(relations: list[dict], result_manifest: dict) -> int:
         ):
             if field in source:
                 relation[field] = source[field]
+        for field in (
+            "existing_relation",
+            "existing_relation_type",
+            "existing_original",
+            "tree_exists",
+        ):
+            if field in source:
+                relation[field] = source[field]
+            else:
+                relation.pop(field, None)
         merged += 1
     return merged
 
@@ -324,6 +334,11 @@ def apply_precheck_items(items: list[dict], result_manifest: dict) -> int:
         ):
             if key in source:
                 item[key] = source[key]
+        for key in ("existing_relation", "existing_relation_type"):
+            if key in source:
+                item[key] = source[key]
+            else:
+                item.pop(key, None)
         for key in (
             "planned_parent_code",
             "planned_parent_part_id",

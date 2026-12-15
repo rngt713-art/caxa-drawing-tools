@@ -2380,6 +2380,47 @@ class CaxaUploader:
                 **result,
             }
 
+        # Existing components marked "仅升版" must attach directly to the
+        # existing Part.  Do not resolve planned parents or touch any ownership
+        # or borrow relationship in this mode.
+        if (
+            kind == "component"
+            and item.get("existing_original")
+            and item.get("upgrade_only")
+        ):
+            part = self.find_part(code)
+            part_id = int(
+                (part or {}).get("object_id")
+                or (part or {}).get("part_id")
+                or 0
+            )
+            if part is None or part_id <= 0:
+                raise CaxaError(
+                    "仅升版目标零件不存在：%s" % code,
+                    stage="upgrade_only_part",
+                )
+            self.ensure_part_material_code(part_id, code)
+            result = self.attach_file(
+                part_id,
+                staged.path,
+                drawing_type,
+                file_name,
+                draw_no=code,
+                kind=kind,
+                explicit_upgrade=explicit_upgrade,
+            )
+            return {
+                "target": "零件 %s 图纸" % code,
+                "file_name": file_name,
+                "caxa_path": "零件 %s → 文档 %s" % (code, file_name),
+                "created_new_part": False,
+                "linked_parent_identity": "",
+                "link_reference": None,
+                "staged_sha256": staged.sha256,
+                "status": STATUS_UPLOADED,
+                **result,
+            }
+
         product = None
         machine_part = None
         if machine and not (

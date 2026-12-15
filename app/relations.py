@@ -435,7 +435,7 @@ def _clean_relation(relation: dict, is_valid) -> dict | None:
     link_type = normalize_link_type(relation.get("link_type"))
     if not link_type:
         link_type = default_link_type(parent, child)
-    return {
+    entry = {
         "parent_code": parent,
         "child_code": child,
         "link_type": link_type,
@@ -449,6 +449,16 @@ def _clean_relation(relation: dict, is_valid) -> dict | None:
         "tree_exists": relation.get("tree_exists"),
         "link_only": bool(relation.get("link_only")),
     }
+    if relation.get("existing_original"):
+        entry["existing_original"] = True
+    if relation.get("existing_relation"):
+        existing_type = normalize_link_type(
+            relation.get("existing_relation_type") or link_type
+        )
+        if existing_type:
+            entry["existing_relation"] = True
+            entry["existing_relation_type"] = existing_type
+    return entry
 
 
 def _merge_into(index: dict, order: list, entry: dict, *, force: bool = False) -> None:
@@ -469,6 +479,13 @@ def _merge_into(index: dict, order: list, entry: dict, *, force: bool = False) -
         existing["note"] = entry["note"]
     if entry.get("link_only"):
         existing["link_only"] = True
+    if entry.get("existing_relation"):
+        existing["existing_relation"] = True
+        existing["existing_relation_type"] = entry.get(
+            "existing_relation_type"
+        ) or existing.get("existing_relation_type") or ""
+    if entry.get("existing_original"):
+        existing["existing_original"] = True
     # Keep every origin so the UI can explain where a relation came from.
     sources = existing.setdefault("sources", [])
     for source in [existing.get("source"), entry.get("source")]:
@@ -494,7 +511,9 @@ def migrate_manifest_relations(manifest: dict, is_valid_code=None, log=None) -> 
     migrated_children: set[str] = set()
 
     def upsert(parent, child, *, link_type="", source="manual",
-               manual_override=False, link_status="", link_only=False):
+               manual_override=False, link_status="", link_only=False,
+               existing_relation=False, existing_relation_type="",
+               existing_original=False):
         entry = _clean_relation(
             {
                 "parent_code": parent,
@@ -504,6 +523,9 @@ def migrate_manifest_relations(manifest: dict, is_valid_code=None, log=None) -> 
                 "manual_override": manual_override,
                 "link_status": link_status,
                 "link_only": link_only,
+                "existing_relation": existing_relation,
+                "existing_relation_type": existing_relation_type,
+                "existing_original": existing_original,
             },
             is_valid,
         )
@@ -521,6 +543,11 @@ def migrate_manifest_relations(manifest: dict, is_valid_code=None, log=None) -> 
             manual_override=bool(relation.get("manual_override")),
             link_status=str(relation.get("link_status") or ""),
             link_only=bool(relation.get("link_only")),
+            existing_relation=bool(relation.get("existing_relation")),
+            existing_relation_type=str(
+                relation.get("existing_relation_type") or ""
+            ),
+            existing_original=bool(relation.get("existing_original")),
         )
 
     for item in items:
