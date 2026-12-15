@@ -96,6 +96,7 @@ class HelperStaticAndCompiledContractTests(unittest.TestCase):
         self.assertIsNone(re.search(r"\bParseReferenceFlag\b", source))
         self.assertNotIn("bool.TryParse(referenceText", source)
         self.assertIn('case "part_basic_by_id":', source)
+        self.assertIn('case "find_part_relation":', source)
         self.assertIn("_helperSessionGeneration", source)
 
         basic_section = source.split(
@@ -134,11 +135,20 @@ class HelperStaticAndCompiledContractTests(unittest.TestCase):
 
         folder_section = source.split(
             "static Dictionary<string, object> CmdProductFolderPaths(", 1
-        )[1].split("static void IndexProductFolderPaths(", 1)[0]
+        )[1].split("static Dictionary<string, object> CmdProductFolderIndex(", 1)[0]
         self.assertIn("force_refresh", folder_section)
         self.assertIn("built_at", folder_section)
         self.assertIn("session_generation", folder_section)
-        self.assertIn("errors.Count == 0 ? index : null", folder_section)
+        self.assertIn("CanonicalProductFolderPaths(", folder_section)
+        self.assertNotIn("RelatedProducts", folder_section)
+        self.assertNotIn("EnsureProductFolderPaths", source)
+
+        relation_section = source.split(
+            "static Dictionary<string, object> CmdFindPartRelation(", 1
+        )[1].split("static Dictionary<string, object> CmdLinkPartCore(", 1)[0]
+        self.assertIn("TryFindPart2PartLinkByChildQuery(", relation_section)
+        self.assertIn("FindPart2PartChild(", relation_section)
+        self.assertIn('"part_relation_v1"', relation_section)
 
     @unittest.skipUnless(
         os.name == "nt" and os.path.isfile(CSC),

@@ -11,7 +11,7 @@
 | 检查 | 当前结果 |
 | --- | --- |
 | Python 字节码编译 | `python -m compileall -q app` 通过 |
-| 全量单元测试 | `python -m unittest discover -s tests -q`：`447` 项通过，`skipped=2` |
+| 全量单元测试 | `python -m unittest discover -s tests -q`：`452` 项通过，`skipped=2` |
 | 独立验收 | `19` 项通过 |
 | 边界/C# 源码验收 | `9` 项通过 |
 | 真实 Tk UI 验收 | `49` 项通过 |
@@ -34,14 +34,13 @@
 
 | 工件 | SHA-256 | 说明 |
 | --- | --- | --- |
-| `app/caxa/caxa_helper/caxa_helper.cs` | `1d5772878cc65fa634f01c141a42a9cfa2da96acea7a3cd131e6ba77b69b0a07` | ProductFolder 对象缓存、只读查询与子件侧 O(1) 建链查重 |
-| `app/caxa/caxa_helper/caxa_helper.exe` | `34038002d2f4f758298ee43608916d1b11005a9adace06e6744d6e23a11e85aa` | 当前 x86 helper（含 O(1) `TryFindPart2PartLinkByChildQuery` 优化） |
-| `outputs/release-v1.4.0-qt6-preview.48/CAXA-Drawing-Uploader-Qt6-Preview.exe` | `36f750348b5856c9771b34edce2035b352e691f6f0845e0ee1dc6fa0b97cfa78` | 既有不规范图号单图升版 + O(1) helper 查重版 |
-| `outputs/CAXA-Qt6-preview.48-既有不规范图号单图升版修复版.zip` | `8339d4a04fc634d9f1e8c71fba8f1b9a428f8113129b991f8ee8454119283d4d` | 当前现场验收包 |
+| `app/caxa/caxa_helper/caxa_helper.cs` | `0eaebb147761ccce949d3f21f273fc46d9766d6fc038cb117d22903456aab794` | 目标 Product 目录窄解析、单边关系窄查询与 `find_product_folder` 缓存复用 |
+| `app/caxa/caxa_helper/caxa_helper.exe` | `4d42575f52e4a818f601c72fae45098e08ce03563e9244d41d6056026d771cb6` | 当前 x86 helper（含 `find_part_relation` 与目标 Product 目录解析） |
+| `outputs/release-v1.4.0-qt6-preview.49/CAXA-Drawing-Uploader-Qt6-Preview.exe` | `c063c5607cc72dc8f0b7babe601413fd60e39a5923a29df443e8af30c2d491e2` | 全量扫描收口版（内嵌新 helper） |
+| `outputs/CAXA-Qt6-preview.49-窄查询与路径优化版.zip` | `9ae2c80005242a94a4381a1606ebcb3e82ea5d81550215b6641a7ca7d92ced36` | 当前现场验收包 |
 
-当前代码基线为 `feat/qt6-frontend` 的
-`42491154844e51ab53e521806b584f51dca6d1f5`（已合入 `2ae7ea6`、§11 的
-`caxa_helper.cs` 优化与重编，以及 §12 的既有不规范图号单文档升版）。
+当前代码在 `feat/qt6-frontend` 的 `42491154844e51ab53e521806b584f51dca6d1f5`
+基础上，完成 §13 的 Product 目录窄解析与 Part 关系窄查询优化。
 
 ## 3. 当前现场状态
 
@@ -53,6 +52,8 @@
 | 定位后父级兄弟集合 | **本机真实 CAXA 只读通过** | 路径上各级补全为 `complete`，目标选中与滚动位置保持 |
 | ProductFolder 展开 | **本机真实 CAXA 只读通过** | 目录索引完成后 `10–17ms`；索引预热约 `2s` |
 | Locator 上下文复用 | **本机真实 CAXA 只读通过** | 完整 `PartContext` 定位约 `6.7ms`，数据库命令数为 `0` |
+| Product 目录路径解析 | **离线通过，待工作机只读复测** | `product_folder_paths` 只读取目标 `RelatedProductFolders()`，不扫描目录内全部 Product |
+| 单边 Part 关系核验 | **离线通过，待工作机写测** | `find_part_relation` 通过子件侧 EAP 查询确认 exists/reference；旧 helper 兼容回退 `part_info` |
 | 查询取消与会话重建 | **离线通过，待现场回归** | 验证普通切换只取消请求；关闭/重建会话才终止 helper |
 | 跨账号缓存隔离 | **离线通过，待现场回归** | 账号、缓存路径和 `session_generation` 不匹配时拒绝提交 |
 | 上传现网锚点复核 | **离线通过，待业务小批写测** | 进入写入前重新验证 Part、Product、Folder 和现有文档；失败即阻断 |
@@ -280,3 +281,43 @@ skip scope_denied(... upload=True,auto=False,allow_dup=False)
 - 全量单元测试 `447` 项通过（`skipped=2`）；
 - 4 套外部验收 `79` 项通过；
 - preview.48 已构建并通过 12 秒离屏启动冒烟。
+
+## 13. 2026-12-15 全量扫描收口：目标 Product 目录与单边关系窄查询
+
+针对 2026-12-15 架构审计确认的两类热路径宽枚举完成收口：
+
+- `product_folder_paths` 不再调用 `EnsureProductFolderPaths` 遍历每个目录的
+  `RelatedProducts`，改为复用 helper 目录骨架索引和目标 Product 的
+  `CanonicalProductFolderPaths()` / `RelatedProductFolders()`；删除旧的
+  全库 Product 路径反向索引构建代码。
+- `CmdFindProductFolder` 对 canonical 路径优先复用已缓存的 folder ID 和
+  `IEAPProductFolderEntity`，只有短名称或非规范输入才执行递归兼容查找。
+- helper 新增只读 `find_part_relation`（`part_relation_v1`）：按
+  `parent_id + child_id` 走子件侧 `Part2PartLink(1037)` EAP 查询，返回
+  `exists`、三态 `reference`、`link_id` 和 `link_class_id`；仅当子件查询接口
+  不可用时回退父级枚举，不可读端点保持 fail-closed。
+- 上传预检、`link_relation()` 写入前后核对、`verify_relation_pairs()` 最终
+  回读和 `_verify_cached_relation()` 优先使用 `find_part_relation`；旧 helper
+  或缺少契约标记的测试桥仍兼容回退 `part_info`。
+- `verify_cached_part()` 改用 `part_basic_by_id`，不再为单个 Part 身份确认
+  调用会枚举完整子项和关联的 `part_info`。
+- `ensure_machine()` 上传阶段改用 `allow_full_index=False`；若仍需创建
+  Product，只允许对已知系列目录执行有界的 `find_product_in_folder()`，
+  不再回落到全量 `list_products`。
+- `find_part_relation` 已登记 `bridge.READ_COMMANDS`，并同步到
+  `FixtureBridge`、C# 离线夹具和关系读回回归。
+
+验证：
+
+- 新增 Product 目录窄解析、目录缓存复用、单边关系窄查询、窄查询失败阻断、
+  轻量 Part 身份确认和新建 Product 不触发全量索引回归；
+- 全量单元测试 `452` 项通过（`skipped=2`）；
+- 4 套外部验收 `79` 项通过（独立 `19`、边界/C# `9`、真实 Tk UI `49`、
+  纯工艺 `2`）；
+- `python -m compileall -q app`、`git diff --check` 通过；
+- helper 源码与 x86 EXE 已重编：
+  - 源码 SHA-256 `0eaebb147761ccce949d3f21f273fc46d9766d6fc038cb117d22903456aab794`
+  - EXE SHA-256 `4d42575f52e4a818f601c72fae45098e08ce03563e9244d41d6056026d771cb6`
+- preview.49 已构建并通过 12 秒离屏启动冒烟：
+  - EXE SHA-256 `c063c5607cc72dc8f0b7babe601413fd60e39a5923a29df443e8af30c2d491e2`
+  - ZIP SHA-256 `9ae2c80005242a94a4381a1606ebcb3e82ea5d81550215b6641a7ca7d92ced36`

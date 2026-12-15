@@ -78,6 +78,16 @@ class UnverifiedResult(CaxaError):
         self.response_lost = True
 
 
+def _is_unknown_helper_command(exc: CaxaError) -> bool:
+    """Compatibility gate for Python running against an older helper binary."""
+    text = " ".join(
+        value
+        for value in (str(exc), getattr(exc, "detail", None))
+        if value
+    ).casefold()
+    return "unknown cmd" in text or "unknown command" in text
+
+
 def _candidate_parent_codes(code: str) -> list[str]:
     normalized = str(code or "").strip().upper()
     parents = []
@@ -1363,6 +1373,48 @@ class CaxaUploader:
             self._part_info_cache[pid] = dict(info)
         return info
 
+    def part_basic_by_id(self, part_id: int) -> dict:
+        """Read identity/name only; never enumerate children or relations."""
+        pid = int(part_id)
+        if self.bridge is None:
+            return self.part_info(pid, use_cache=True)
+        try:
+            response = self.bridge.call(
+                {"cmd": "part_basic_by_id", "part_id": pid}
+            )
+        except CaxaError as exc:
+            if not _is_unknown_helper_command(exc):
+                raise
+            return self.part_info(pid, use_cache=True)
+        if isinstance(response, dict):
+            part = response.get("part")
+            if isinstance(part, dict) and (
+                "identity" in part or "IdentityNo" in part
+            ):
+                row = dict(part)
+                object_id = int(
+                    row.get("object_id")
+                    or response.get("object_id")
+                    or response.get("part_id")
+                    or pid
+                )
+                row["object_id"] = object_id
+                row.setdefault("part_id", object_id)
+                return row
+            if "identity" in response or "IdentityNo" in response:
+                row = dict(response)
+                object_id = int(
+                    row.get("object_id")
+                    or row.get("part_id")
+                    or pid
+                )
+                row["object_id"] = object_id
+                row.setdefault("part_id", object_id)
+                return row
+        # Test doubles and older helper binaries may not expose the narrow
+        # command. Keep the verified part_info fallback for compatibility.
+        return self.part_info(pid, use_cache=True)
+
     def verify_cached_part(
         self, part_id: int, expected_identity: str
     ) -> dict | None:
@@ -1375,7 +1427,7 @@ class CaxaUploader:
         if pid <= 0 or not expected:
             return None
         try:
-            info = self.part_info(pid, use_cache=True)
+            info = self.part_basic_by_id(pid)
         except CaxaError:
             return None
         actual = str(
@@ -2141,7 +2193,14 @@ class CaxaUploader:
             machine,
             product_name=product_name,
             product_folder=product_folder,
+            allow_full_index=False,
         )
+        if product is None and product_folder:
+            # Keep the bounded folder-subtree safety check at the write
+            # boundary without falling back to the full global Product index.
+            product = self.find_product_in_folder(
+                machine, product_folder
+            )
         if product is None:
             folder_result = {}
             if product_folder:
@@ -2736,12 +2795,61 @@ class CaxaUploader:
         error = info.get("children_error") or info.get("link_endpoints_error")
         return states, str(error or "子件列表缺失或含无法识别的关系端点")
 
-    def _child_link_state(
+    def _try_query_part_relation(
+        self, parent_id: int, child_id: int
+    ) -> tuple[bool, bool | None] | None:
+        """Use the narrow EAP relation contract when the helper supports it."""
+        if self.bridge is None:
+            return None
+        try:
+            result = self.bridge.call(
+                {
+                    "cmd": "find_part_relation",
+                    "parent_id": int(parent_id),
+                    "child_id": int(child_id),
+                }
+            )
+        except CaxaError as exc:
+            if _is_unknown_helper_command(exc):
+                return None
+            raise
+        if not isinstance(result, dict):
+            return None
+        if result.get("contract") != "part_relation_v1":
+            # Older helpers and lightweight test doubles do not implement the
+            # contract marker and fall through to the legacy part_info path.
+            return None
+        if result.get("complete") is not True:
+            raise CaxaError(
+                "Part 关系读取不完整",
+                stage="find_part_relation",
+            )
+        exists = result.get("exists")
+        if exists not in (True, False):
+            raise CaxaError(
+                "Part 关系读取缺少 exists 字段",
+                stage="find_part_relation",
+            )
+        if not exists:
+            return False, None
+        if "reference" not in result:
+            raise CaxaError(
+                "Part 关系读取缺少 reference 字段",
+                stage="find_part_relation",
+            )
+        return True, self._as_bool(result.get("reference"))
+
+    def part_relation_state(
         self, parent_id, child_id, *, use_info_cache: bool = False
     ) -> tuple[bool, bool | None]:
-        """Return (exists, reference) or raise when absence cannot be confirmed."""
+        """Return one relation's (exists, reference) through authoritative EAP."""
         parent_id = int(parent_id)
         child_id = int(child_id)
+        narrow = self._try_query_part_relation(parent_id, child_id)
+        if narrow is not None:
+            return narrow
+        # Compatibility fallback for an older helper binary or a test double
+        # that only implements part_info.
         if use_info_cache:
             try:
                 info = self.part_info(parent_id, use_cache=True)
@@ -2758,6 +2866,14 @@ class CaxaUploader:
                 stage="part_info",
             )
         return False, None
+
+    def _child_link_state(
+        self, parent_id, child_id, *, use_info_cache: bool = False
+    ) -> tuple[bool, bool | None]:
+        """Return (exists, reference) or raise when absence cannot be confirmed."""
+        return self.part_relation_state(
+            parent_id, child_id, use_info_cache=use_info_cache
+        )
 
     def existing_relation_type(
         self, parent_code: str, child_code: str, *, use_info_cache: bool = False
@@ -2783,11 +2899,14 @@ class CaxaUploader:
     def verify_relation_pairs(self, expected_relations: list[dict]) -> dict:
         """Verify all planned Part2Part edges after a batch of link writes.
 
-        Each parent is read once.  This catches the case where a later link
-        invalidates an earlier edge and two machines share the same child.
+        When the helper exposes the narrow child-side relation query, each
+        planned edge is checked directly.  The legacy part_info fallback reads
+        each parent once.  This catches the case where a later link invalidates
+        an earlier edge and two machines share the same child.
         """
         issues: list[dict] = []
         verified = 0
+        narrow_supported: bool | None = None
         parent_states: dict[int, dict[int, bool | None] | None] = {}
         parent_errors: dict[int, str] = {}
         incomplete_parents: dict[int, str] = {}
@@ -2834,6 +2953,53 @@ class CaxaUploader:
             child_id = int(
                 child.get("object_id") or child.get("part_id")
             )
+            if narrow_supported is not False:
+                try:
+                    narrow = self._try_query_part_relation(
+                        parent_id, child_id
+                    )
+                except CaxaError as exc:
+                    narrow_supported = True
+                    issues.append(
+                        {
+                            **base,
+                            "reason": "unreadable_parent",
+                            "note": str(exc),
+                        }
+                    )
+                    continue
+                if narrow is not None:
+                    narrow_supported = True
+                    exists, current_reference = narrow
+                    if not exists:
+                        issues.append(
+                            {
+                                **base,
+                                "reason": "missing_link",
+                                "note": "最终回读未找到该归属或借用关系",
+                            }
+                        )
+                    elif current_reference is None:
+                        issues.append(
+                            {
+                                **base,
+                                "reason": "unknown_reference",
+                                "note": "关系存在，但无法读取归属/借用类型",
+                            }
+                        )
+                    elif current_reference != expected_reference:
+                        issues.append(
+                            {
+                                **base,
+                                "reason": "reference_mismatch",
+                                "current_reference": current_reference,
+                                "note": "回读关系类型与上传计划不一致",
+                            }
+                        )
+                    else:
+                        verified += 1
+                    continue
+                narrow_supported = False
             if parent_id not in parent_states and parent_id not in parent_errors:
                 try:
                     info = self.part_info(parent_id)

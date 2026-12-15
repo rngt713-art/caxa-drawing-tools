@@ -68,6 +68,7 @@ class Boundary(unittest.TestCase):
             def call(self,cmd):
                 if cmd['cmd']=='query_parts':return dict(items=[dict(object_id=1,identity=cmd['keyword'])])
                 if cmd['cmd']=='part_info':return dict(children=[],children_error='SDK error')
+                if cmd['cmd']=='find_part_relation':return dict(ok=True)
                 writes.append(cmd);return dict(ok=True)
         u=CaxaUploader(B(),log=lambda *a:None)
         try:r=u.link_relation('01.99','01.01','borrow')

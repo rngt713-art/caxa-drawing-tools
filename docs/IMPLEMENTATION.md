@@ -223,7 +223,7 @@ app/
 ## 8. 性能优化要点
 
 1. **Part 优先免扫全库**：已有 `03` 整机不再加载全库上千个 Product 索引，直接精确查 Part。
-2. **会话内索引与回读缓存**：helper 在单次连接会话中缓存 `product_folder_index` 与 `product_folder_paths`；每轮关系补齐回读内缓存节点查重但不跨轮缓存关系证据（保障每次回读真实有效）。
+2. **会话内索引与回读缓存**：helper 在单次连接会话中缓存 `product_folder_index`（目录骨架、canonical path、folder ID 和目录对象）；`product_folder_paths` 只解析目标 Product 自身的 `RelatedProductFolders()`，不再遍历每个目录的 `RelatedProducts` 构建全库反向路径表。每条 Part 关系优先通过子件侧 EAP 查询读取，旧 helper 才回退 `part_info`；每轮关系补齐回读内缓存节点查重但不跨轮缓存关系证据（保障每次回读真实有效）。
 3. **单次长连接复用**：同批上传与后续回读尽量复用同一登录进程，只在出现 `EAP` 会话不可逆故障或显式超时时才重建 helper 进程。
 4. **ProductFolder 对象复用**：会话首次目录索引同时缓存 canonical path、folder ID 和 ProductFolder 对象；目录展开直接枚举缓存对象的 `RelatedProducts`，避免每次从根目录递归查找。查询页与上传页预连接会后台构建该映射。
 
@@ -291,14 +291,24 @@ app/
    - 使用 `ProductPartLink(1036)` 的
      `ProdWithTopAssembly` / `TopAssemblyInProd` 角色反查 Product；
    - 作为 Part 直属 Product 关系为空时的只读兜底。
+6. `find_part_relation`
+   - 按 `parent_id` + `child_id` 通过子件侧 `Part2PartLink(1037)` EAP
+     查询返回单条关系的 `exists`、三态 `reference`、`link_id` 和
+     `link_class_id`；
+   - 子件查询不可用时才回退父级 `Children` 枚举，不可读端点保持 fail-closed；
+   - 上传关系预检、逐条建链前后核对和整批最终回读优先使用该窄命令。
 
 `product_folder_paths`、`part_info`、`drawing_history`、`related_objects`
-和现有 `query_objects` 继续复用。新增命令全部登记在
+和现有 `query_objects` 继续复用。`product_folder_paths` 现在按目标 Product
+解析 canonical 目录；`verify_cached_part` 使用 `part_basic_by_id`，
+`part_info` 保留给完整诊断和旧 helper 兼容回退。新增命令全部登记在
 `bridge.READ_COMMANDS`，丢失响应时可安全重试。
 
-查询性能的关键路径不使用全库 `product_folder_paths`。`query_part_navigation`
-从 Product 的 `RelatedProductFolders()` 直接向上读取 `Parent`，避免首次查询
-构建完整目录索引。现场同一查询从约 `34.9s` 降至约 `0.34s`。
+查询性能的关键路径不再构建全库 ProductFolder→Product 反向路径索引。
+`query_part_navigation` 与 `product_folder_paths` 都从目标 Product 的
+`RelatedProductFolders()` 解析所属目录，目录骨架索引只遍历 ProductFolder
+本身并缓存 canonical path、folder ID 和目录对象。现场同一查询从约 `34.9s`
+降至约 `0.34s`。
 - 反向定位前，`resolve_cached_product_folder()` 将产品目录候选解析为
   `DesignTreeCache.folder_path_exists()` 能从 `root` 到达的完整路径。CAXA
   导航返回的短目录名只作为查询提示；若接口返回规范目录，以规范目录重写缓存键，
@@ -506,9 +516,10 @@ app/
 > 和 `CaxaQueryService.navigate()` 均使用同一解析链。后续变更须遵守
 > [`CORE_CONSTRAINTS.md`](CORE_CONSTRAINTS.md)，保留现有兼容与迁移边界。
 
-仍保留三项有意设计的保守边界：helper `EnsureProductFolderPaths` 遇到局部目录
-异常时不固化整份索引；Schema `v3` 与内存 `freshness` / TTL 参数按现场耗时
-逐步校准；固定只读 `WITH (NOLOCK)` SQL 始终排除在上传写前查重和写后回读之外。
+仍保留三项有意设计的保守边界：target-scoped `product_folder_paths` 在目录骨架
+局部失败时仍通过目标目录关系和目录树复查证明路径，无法证明时返回不完整；
+Schema `v3` 与内存 `freshness` / TTL 参数按现场耗时逐步校准；固定只读
+`WITH (NOLOCK)` SQL 始终排除在上传写前查重和写后回读之外。
 
 当前公共入口已经是稳定维护边界。页面、helper 协议和派生缓存可以继续优化，
 但破坏性调整必须提供兼容或迁移方案，不能用“预览版可随意替换”作为理由删除
@@ -716,7 +727,8 @@ Resolver 提供的 Product/owner 证据之上生成；`LocateResult` 可携带�
 `part_products_read` 的 `related_objects` 请求同时携带 `folder_paths`。helper
 只在目录骨架索引中维护 `folder_id -> canonical path`，不扫描目录内所有
 Product；返回的完整 Product 路径可直接作为 owner locate 的目录证据。空缓存
-首次定位不得调用 `product_folder_paths` 全库 Product 索引。这里要区分两种
+首次定位不得触发全库 Product 反向路径索引；当前 `product_folder_paths`
+只按目标 Product 的目录关系解析。这里要区分两种
 来源：Product 自身关系返回的 `folder_paths` 是 canonical membership，即使
 顶层目录只有一个路径段，也可直接在空/部分缓存中物化；用户自行输入的短叶子
 名称仍不得绕过完整路径消歧。
@@ -739,8 +751,8 @@ complete/errors 和 session generation；Python 缓存重建不能自动假定 h
 
 补充协议与瞬态重建约定：
 
-- `part_basic_by_id` 必须纳入 `CaxaBridge.READ_COMMANDS`（仅只读 allowlist 允许
-  幂等重放，写命令严禁重试）。
+- `part_basic_by_id`、`find_part_relation` 必须纳入
+  `CaxaBridge.READ_COMMANDS`（仅只读 allowlist 允许幂等重放，写命令严禁重试）。
 - `dc4d8af` 针对 CAXA EAP 瞬态错误 `"行为传播执行被终止"` 的只读重试是兼容修复：
   实测在原 helper 会话内该错误会持续失败，关闭并重建 helper 进程后可恢复。当前
   版本中，一旦 `CaxaBridge` 因该瞬态错误或会话重建丢弃并重起 helper 进程，
@@ -749,7 +761,8 @@ complete/errors 和 session generation；Python 缓存重建不能自动假定 h
   `(account_key, part_id, session_generation, section_name)` 与 helper 内部
   `ProductFolder` 索引代次同步失效。
 - `FixtureBridge` 须同步更新并覆盖当前命令集（含 `part_basic_by_id`、
-  `part_parents_sql`、`product_root_parts_sql`、`query_product`）、统一
+  `find_part_relation`、`part_parents_sql`、`product_root_parts_sql`、
+  `query_product`）、统一
   envelope、稳定 link identity 与三态 `reference`。
 
 ### 15.7 设计树路径与缓存定位
@@ -790,7 +803,7 @@ complete/errors 和 session generation；Python 缓存重建不能自动假定 h
    `(未命名)` 节点。
 10. `prefer_cache=True` 的展示定位先按 `product_id` 查询 SQLite Product 节点及
    其父目录。命中时直接使用该 canonical 根链，不调用
-   `product_folder_paths_read()` 全量索引，也不重复 EAP membership；仅缓存缺失、
+   `product_folder_paths_read()` 触发全库 Product 反向路径索引，也不重复 EAP membership；仅缓存缺失、
    `prefer_cache=False`、上传锚点或显式刷新时执行实时校验。
 11. 已有 rooted 目录快照即使 stale，普通展示定位也可以先使用并附 warning；
     不应为了一个已知路径同步重建全部 ProductFolder 索引。上传锚点不受此放宽。

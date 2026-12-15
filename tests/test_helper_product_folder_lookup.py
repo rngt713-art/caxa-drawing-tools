@@ -342,11 +342,19 @@ class ProductIndexTest
 _SERIES_FOLDER_INDEX_HARNESS = r"""
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Linq;
 
 class IEAPProductEntity
 {
     public int ObjectID;
+    public IEAPProductFolderEntity[] RelatedFolders = new IEAPProductFolderEntity[0];
+    public int RelatedFolderReads;
+    public IEAPProductFolderEntity[] RelatedProductFolders()
+    {
+        RelatedFolderReads++;
+        return RelatedFolders;
+    }
 }
 
 class IEAPProductFolderEntity
@@ -380,19 +388,40 @@ class MockService
 {
     public bool HasLogin = true;
     public IEAPProductFolderEntity[] Roots;
+    public Dictionary<int, IEAPProductEntity> ProductsById =
+        new Dictionary<int, IEAPProductEntity>();
     public IEAPProductFolderEntity[] GetAllRootProductFolders() { return Roots; }
+    public IEAPProductEntity GetProduct(int id)
+    {
+        return ProductsById.ContainsKey(id) ? ProductsById[id] : null;
+    }
 }
 
 class SeriesFolderIndexTest
 {
     static readonly MockService _svc = new MockService();
-    static Dictionary<int, List<string>> _productFolderPathIndex;
-    static List<object> _productFolderPathErrors;
     static List<object> _productFolderIndexRows;
     static List<object> _productFolderIndexErrors;
     static Dictionary<int, string> _productFolderPathById;
     static Dictionary<string, int> _productFolderIdByPath;
     static Dictionary<int, IEAPProductFolderEntity> _productFolderEntityById;
+    static double _productFolderIndexBuiltAt;
+    static int _productFolderIndexSessionGeneration;
+    static int _helperSessionGeneration;
+
+    static double UnixNowSeconds()
+    {
+        return DateTime.UtcNow.Subtract(
+            new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc)
+        ).TotalSeconds;
+    }
+
+    static IEAPProductFolderEntity FindProductFolderRecursive(
+        string keyword, out string matchedPath)
+    {
+        matchedPath = null;
+        return null;
+    }
 
     static Dictionary<string, object> Ok(Dictionary<string, object> result)
     {
@@ -458,6 +487,41 @@ class SeriesFolderIndexTest
             Convert.ToString(parts[1]) == "HGB系列",
             "nested path parts stay independent of display separators"
         );
+
+        var product = new IEAPProductEntity {
+            ObjectID = 350, RelatedFolders = new [] { hgb }
+        };
+        _svc.ProductsById[350] = product;
+        var pathsRes = CmdProductFolderPaths(new Dictionary<string, object> {
+            { "product_id", 350 }
+        });
+        Require((bool)pathsRes["ok"], "target product folder paths must return");
+        Require((bool)pathsRes["complete"], "target product folder paths must be complete");
+        var targetPaths = (List<object>)pathsRes["paths"];
+        Require(
+            targetPaths.Any(value =>
+                Convert.ToString(value) == "HT合同特殊/HGB系列"),
+            "target product must keep its canonical folder path"
+        );
+        Require(ht.ProductReads == 0 && hgb.ProductReads == 0,
+            "product_folder_paths must not scan every folder's Products");
+        Require(product.RelatedFolderReads == 1,
+            "product_folder_paths must read only the target Product's folders");
+
+        var childrenBefore = ht.ChildrenReads + hgb.ChildrenReads;
+        var foundFolder = CmdFindProductFolder(new Dictionary<string, object> {
+            { "keyword", "HT合同特殊/HGB系列" }
+        });
+        var foundItems = (List<object>)foundFolder["found"];
+        Require((bool)foundFolder["ok"] && foundItems.Count == 1,
+            "cached find_product_folder must resolve canonical paths");
+        Require(
+            Convert.ToString(((Dictionary<string, object>)foundItems[0])["path"])
+                == "HT合同特殊/HGB系列",
+            "cached find_product_folder must return the canonical path"
+        );
+        Require(ht.ChildrenReads + hgb.ChildrenReads == childrenBefore,
+            "find_product_folder reused the cached folder object map");
     }
 }
 """
@@ -524,8 +588,13 @@ class ProductFolderLookupTests(unittest.TestCase):
         methods = "\n\n".join(
             _method(helper, signature) for signature in (
                 "    static Dictionary<string, object> CmdProductFolderIndex(",
+                "    static Dictionary<string, object> CmdProductFolderPaths(",
+                "    static Dictionary<string, object> CmdFindProductFolder(",
                 "    static void EnsureSeriesFolderIndex(",
+                "    static List<object> EnsureSeriesFolderIndex(",
                 "    static void IndexSeriesFolder(",
+                "    static List<string> CanonicalProductFolderPaths(",
+                "    static void CollectProductFolderPathsById(",
                 "    static string NormalizeProductFolderPath(",
             )
         )

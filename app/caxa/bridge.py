@@ -40,6 +40,7 @@ READ_COMMANDS = frozenset(
         "find",
         "find_part",
         "find_part_in_product",
+        "find_part_relation",
         "find_product",
         "find_product_by_part",
         "find_products_by_part",

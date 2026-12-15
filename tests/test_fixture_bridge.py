@@ -452,6 +452,28 @@ class FixtureBridgeTests(unittest.TestCase):
             self.assertEqual(fp["session_generation"], 1)
             self.assertGreater(fp["built_at"], 0)
 
+            relation = bridge.call(
+                {
+                    "cmd": "find_part_relation",
+                    "parent_id": 100,
+                    "child_id": 101,
+                }
+            )
+            self.assertEqual(relation["contract"], "part_relation_v1")
+            self.assertTrue(relation["complete"])
+            self.assertTrue(relation["exists"])
+            self.assertIs(relation["reference"], False)
+            self.assertEqual(relation["link_id"], 2)
+            missing_relation = bridge.call(
+                {
+                    "cmd": "find_part_relation",
+                    "parent_id": 101,
+                    "child_id": 100,
+                }
+            )
+            self.assertFalse(missing_relation["exists"])
+            self.assertIsNone(missing_relation["reference"])
+
             rel_prods = bridge.call(
                 {"cmd": "related_objects", "class_id": 1019, "object_id": 100, "role_name": "TopAssemblyInProd"}
             )

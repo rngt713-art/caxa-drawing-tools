@@ -297,6 +297,45 @@ DRIVER = r"""
                 var unRes = CmdLinkPart(request);
                 Check((bool)unRes["uncertain"] && store.Inserts == 0 && _svc.Parent.ChildrenCalls == 0, "unreadable endpoint must fail closed without inserting");
                 break;
+            case "find-relation-child-query-existing":
+                store.UseChildQuery = true;
+                _svc.Child.IdentityNo = "04.CHILD";
+                store.ChildQueryLinks.Add(new ICaxLinkObject {
+                    ObjectId = 98, RoleAObject = _svc.Parent, RoleBObject = _svc.Child, Reference = true
+                });
+                var relExisting = CmdFindPartRelation(request);
+                Check((bool)relExisting["ok"], "find_part_relation failed");
+                Check(Convert.ToString(relExisting["contract"]) == "part_relation_v1", "wrong relation contract");
+                Check((bool)relExisting["exists"] && (bool)relExisting["reference"], "existing borrow relation not returned");
+                Check((int)relExisting["link_id"] == 98 && Convert.ToString(relExisting["source"]) == "child_query", "wrong relation metadata");
+                Check(_svc.Parent.ChildrenCalls == 0, "find_part_relation scanned parent.Children unnecessarily");
+                break;
+            case "find-relation-child-query-absent":
+                store.UseChildQuery = true;
+                _svc.Child.IdentityNo = "04.CHILD";
+                var relAbsent = CmdFindPartRelation(request);
+                Check((bool)relAbsent["ok"] && !(bool)relAbsent["exists"] && relAbsent["reference"] == null, "absence was not clear");
+                Check(_svc.Parent.ChildrenCalls == 0, "absence check scanned parent.Children unnecessarily");
+                break;
+            case "find-relation-parent-fallback":
+                store.UseChildQuery = false;
+                _svc.Parent.Links.Add(new IEAPPart2PartEntity {
+                    ObjectID = 97, RefSubPart = _svc.Child, Reference = false
+                });
+                var relFallback = CmdFindPartRelation(request);
+                Check((bool)relFallback["ok"] && (bool)relFallback["exists"] && !(bool)relFallback["reference"], "fallback relation read failed");
+                Check((int)relFallback["link_id"] == 97 && Convert.ToString(relFallback["source"]) == "parent_fallback", "fallback metadata wrong");
+                Check(_svc.Parent.ChildrenCalls == 1, "fallback did not use parent.Children exactly once");
+                break;
+            case "find-relation-unreadable-endpoint":
+                store.UseChildQuery = true;
+                _svc.Child.IdentityNo = "04.CHILD";
+                store.ChildQueryLinks.Add(new ICaxLinkObject {
+                    ObjectId = 99, RoleAObject = null, RoleBObject = _svc.Child
+                });
+                var relUnreadable = CmdFindPartRelation(request);
+                Check(!(bool)relUnreadable["ok"] && _svc.Parent.ChildrenCalls == 0, "unreadable relation endpoint must fail closed");
+                break;
             default:
                 return 1;
         }
@@ -355,6 +394,14 @@ class HelperLinkReadbackTests(unittest.TestCase):
             "child-query-existing",
             "child-query-exception-recovery",
             "child-query-unreadable-endpoint",
+        )
+
+    def test_find_part_relation_uses_child_query_and_fail_safe_fallback(self):
+        self.check_cases(
+            "find-relation-child-query-existing",
+            "find-relation-child-query-absent",
+            "find-relation-parent-fallback",
+            "find-relation-unreadable-endpoint",
         )
 
     def check_cases(self, *cases):

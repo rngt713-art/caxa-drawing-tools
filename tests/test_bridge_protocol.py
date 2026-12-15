@@ -147,6 +147,7 @@ class BridgeProtocolTests(unittest.TestCase):
             "query_part_documents",
             "download_document_version",
             "drawing_workflows",
+            "find_part_relation",
             "find_products_by_part",
             "part_parents_sql",
             "product_root_parts_sql",

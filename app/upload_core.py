@@ -474,12 +474,30 @@ def _verify_cached_relation(
     if parent_id <= 0 or child_id <= 0:
         return None
     verifier = getattr(uploader, "verify_cached_part", None)
+    rel_state_reader = getattr(uploader, "part_relation_state", None)
     rel_reader = getattr(uploader, "_relation_children", None)
-    if not callable(verifier) or not callable(rel_reader):
+    if not callable(verifier) or not (
+        callable(rel_state_reader) or callable(rel_reader)
+    ):
         return None
     parent_part = verifier(parent_id, parent_code)
     if parent_part is None:
         return None
+    if callable(rel_state_reader):
+        try:
+            exists, current_reference = rel_state_reader(
+                parent_id, child_id
+            )
+        except Exception:
+            return None
+        if not exists:
+            return ""
+        if current_reference is None:
+            return None
+        child_part = verifier(child_id, child_code)
+        if child_part is None:
+            return None
+        return "borrow" if current_reference else "own"
     try:
         info = uploader.part_info(parent_id, use_cache=True)
         states, error = rel_reader(parent_id, info)

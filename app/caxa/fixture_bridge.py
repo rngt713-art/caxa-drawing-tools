@@ -792,6 +792,61 @@ class FixtureBridge:
                 if identity.casefold() in str(part.get("identity") or "").casefold():
                     return self._ok(part=self._part_item(part))
             raise CaxaError("fixture root part not found", stage="fixture")
+        if name == "find_part_relation":
+            parent_id = int(cmd.get("parent_id") or 0)
+            child_id = int(cmd.get("child_id") or 0)
+            if parent_id <= 0 or child_id <= 0:
+                raise CaxaError(
+                    "parent_id and child_id must be positive",
+                    stage="find_part_relation",
+                )
+            if (
+                parent_id not in self.part_by_id
+                or child_id not in self.part_by_id
+            ):
+                raise CaxaError(
+                    "part not found",
+                    stage="find_part_relation",
+                )
+            match = next(
+                (
+                    link
+                    for link in self.part_part_links
+                    if int(link.get("parent_id") or 0) == parent_id
+                    and int(link.get("child_id") or 0) == child_id
+                ),
+                None,
+            )
+            warnings: list[str] = []
+            reference = None
+            if match is not None:
+                reference = self._parse_ref(
+                    match.get("reference"),
+                    present="reference" in match,
+                    default_if_missing=None,
+                    warnings=warnings,
+                    label="Part关系(parent_id=%s, child_id=%s)"
+                    % (parent_id, child_id),
+                )
+            return self._ok(
+                contract="part_relation_v1",
+                parent_id=parent_id,
+                child_id=child_id,
+                exists=match is not None,
+                reference=reference,
+                link_id=int(match.get("link_id") or 0) if match else 0,
+                link_class_id=(
+                    int(match.get("link_class_id") or 1037)
+                    if match
+                    else 0
+                ),
+                source="fixture_readonly",
+                complete=True,
+                warnings=warnings,
+                errors=[],
+                protocol_version=PROTOCOL_VERSION,
+                session_generation=self._session_generation,
+            )
         if name == "part_info":
             part_id = int(cmd["part_id"])
             part = self.part_by_id[part_id]

@@ -486,6 +486,56 @@ class OwnBorrowTests(unittest.TestCase):
         self.assertEqual(row["status"], "待核实")
         self.assertEqual(bridge.link_calls, [])
 
+    def test_link_relation_uses_narrow_relation_query_when_available(self):
+        class NarrowRelationBridge(RuleBridge):
+            def __init__(self):
+                super().__init__()
+                self.relation_exists = False
+                self.relation_reference = False
+                self.relation_queries = 0
+
+            def call(self, cmd, timeout=240.0, idempotent=None):
+                name = cmd.get("cmd")
+                if name == "find_part_relation":
+                    self.calls.append(cmd)
+                    self.relation_queries += 1
+                    return {
+                        "ok": True,
+                        "contract": "part_relation_v1",
+                        "complete": True,
+                        "exists": self.relation_exists,
+                        "reference": (
+                            self.relation_reference
+                            if self.relation_exists
+                            else None
+                        ),
+                        "link_id": 98 if self.relation_exists else 0,
+                        "link_class_id": 1037,
+                    }
+                if name == "part_info":
+                    self.fail("narrow relation path must not call part_info")
+                if name == "link_part":
+                    self.calls.append(cmd)
+                    self.relation_exists = True
+                    self.relation_reference = bool(cmd.get("reference"))
+                    return {
+                        "ok": True,
+                        "link_id": 98,
+                        "link_class_id": 1037,
+                    }
+                return super().call(cmd, timeout, idempotent)
+
+        bridge = NarrowRelationBridge()
+        uploader = RuleUploader(
+            bridge, parts={"01.02": 12, "01.03": 13}
+        )
+        row = uploader.link_relation("01.02", "01.03", "borrow")
+        self.assertEqual(row["status"], "已借用")
+        self.assertEqual(bridge.relation_queries, 2)
+        self.assertFalse(
+            any(call.get("cmd") == "part_info" for call in bridge.calls)
+        )
+
     def test_part_info_error_blocks_relation_write(self):
         class ErrorBridge(RuleBridge):
             def call(self, cmd, timeout=240.0, idempotent=None):
@@ -534,6 +584,33 @@ class OwnBorrowTests(unittest.TestCase):
         )
         self.assertEqual(create_call["product_folder"], "HW系列")
 
+    def test_ensure_machine_new_product_does_not_build_full_product_index(self):
+        class NoFullIndexBridge(RuleBridge):
+            def call(self, cmd, timeout=240.0, idempotent=None):
+                if cmd.get("cmd") == "list_products":
+                    self.fail(
+                        "ensure_machine must not build the full Product index"
+                    )
+                return super().call(cmd, timeout, idempotent)
+
+        bridge = NoFullIndexBridge()
+        uploader = RuleUploader(bridge, parts={})
+        uploader.find_product = lambda identity: None
+        uploader.machine_part = lambda product_id, identity: {
+            "object_id": 700
+        }
+        product, part = uploader.ensure_machine(
+            "03.HW.015350-46P01",
+            part_name="空气压缩机",
+            product_name="HW1.5-35(直连/水冷)",
+            product_folder="HW系列",
+        )
+        self.assertEqual(product["object_id"], 1)
+        self.assertEqual(part["object_id"], 700)
+        self.assertFalse(
+            any(call.get("cmd") == "list_products" for call in bridge.calls)
+        )
+
     def test_product_is_found_by_exact_identity_before_tree_scan(self):
         class HiddenProductBridge(RuleBridge):
             def call(self, cmd, timeout=240.0, idempotent=None):
@@ -576,6 +653,34 @@ class OwnBorrowTests(unittest.TestCase):
         self.assertTrue(product["found_by_identity"])
         self.assertFalse(
             any(call.get("cmd") == "find_product" for call in bridge.calls)
+        )
+
+    def test_verify_cached_part_uses_part_basic_by_id(self):
+        class BasicPartBridge(RuleBridge):
+            def call(self, cmd, timeout=240.0, idempotent=None):
+                name = cmd.get("cmd")
+                if name == "part_basic_by_id":
+                    self.calls.append(cmd)
+                    return {
+                        "ok": True,
+                        "part": {
+                            "object_id": 42,
+                            "identity": "01.42",
+                            "name": "标准件",
+                        },
+                    }
+                if name == "part_info":
+                    self.fail("verify_cached_part must not enumerate part_info")
+                return super().call(cmd, timeout, idempotent)
+
+        bridge = BasicPartBridge()
+        uploader = CaxaUploader(bridge)
+        part = uploader.verify_cached_part(42, "01.42")
+        self.assertEqual(part["object_id"], 42)
+        self.assertEqual(part["identity"], "01.42")
+        self.assertEqual(part["name"], "标准件")
+        self.assertFalse(
+            any(call.get("cmd") == "part_info" for call in bridge.calls)
         )
 
     def test_exact_query_miss_uses_folder_scoped_product_search(self):
@@ -2250,6 +2355,69 @@ class MachineAndClassTests(unittest.TestCase):
         result = uploader.verify_relation_pairs(relations)
         self.assertEqual(result["verified"], 2)
         self.assertEqual(result["issues"], [])
+
+    def test_verify_relation_pairs_uses_narrow_relation_queries(self):
+        class NarrowPairsBridge(RuleBridge):
+            def __init__(self, present):
+                super().__init__()
+                self.present = set(present)
+                self.relation_queries = []
+
+            def call(self, cmd, timeout=240.0, idempotent=None):
+                name = cmd.get("cmd")
+                if name == "find_part_relation":
+                    pair = (
+                        int(cmd.get("parent_id") or 0),
+                        int(cmd.get("child_id") or 0),
+                    )
+                    self.relation_queries.append(pair)
+                    exists = pair in self.present
+                    return {
+                        "ok": True,
+                        "contract": "part_relation_v1",
+                        "complete": True,
+                        "exists": exists,
+                        "reference": True if exists else None,
+                        "link_id": 90 if exists else 0,
+                        "link_class_id": 1037,
+                    }
+                if name == "part_info":
+                    self.fail(
+                        "narrow relation verification must not call part_info"
+                    )
+                return super().call(cmd, timeout, idempotent)
+
+        bridge = NarrowPairsBridge({(11, 21)})
+        uploader = RuleUploader(
+            bridge,
+            parts={
+                "03.PARENT-A": 11,
+                "03.PARENT-B": 12,
+                "01.SHARED": 21,
+            },
+        )
+        relations = [
+            {
+                "parent_code": "03.PARENT-A",
+                "child_code": "01.SHARED",
+                "link_type": "borrow",
+            },
+            {
+                "parent_code": "03.PARENT-B",
+                "child_code": "01.SHARED",
+                "link_type": "borrow",
+            },
+        ]
+        result = uploader.verify_relation_pairs(relations)
+        self.assertEqual(result["verified"], 1)
+        self.assertEqual(
+            [issue["reason"] for issue in result["issues"]],
+            ["missing_link"],
+        )
+        self.assertEqual(bridge.relation_queries, [(11, 21), (12, 21)])
+        self.assertFalse(
+            any(call.get("cmd") == "part_info" for call in bridge.calls)
+        )
 
     def test_wrong_document_class_is_unverified(self):
         bridge = RuleBridge(

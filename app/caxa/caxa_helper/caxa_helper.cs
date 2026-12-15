@@ -64,10 +64,6 @@ class CaxaHelper
     static JavaScriptSerializer _json = new JavaScriptSerializer { MaxJsonLength = int.MaxValue };
     static EAPService _svc;
     static int _helperSessionGeneration = 0;
-    static Dictionary<int, List<string>> _productFolderPathIndex;
-    static List<object> _productFolderPathErrors;
-    static double _productFolderPathBuiltAt = 0;
-    static int _productFolderPathSessionGeneration = 0;
     static List<object> _productFolderIndexRows;
     static List<object> _productFolderIndexErrors;
     static Dictionary<int, string> _productFolderPathById;
@@ -842,10 +838,6 @@ class CaxaHelper
             return failed;
         }
         _helperSessionGeneration++;
-        _productFolderPathIndex = null;
-        _productFolderPathErrors = null;
-        _productFolderPathBuiltAt = 0;
-        _productFolderPathSessionGeneration = 0;
         _productFolderIndexRows = null;
         _productFolderIndexErrors = null;
         _productFolderPathById = null;
@@ -880,10 +872,6 @@ class CaxaHelper
     static Dictionary<string, object> CmdLogout()
     {
         if (_svc != null && _svc.HasLogin) _svc.Logout();
-        _productFolderPathIndex = null;
-        _productFolderPathErrors = null;
-        _productFolderPathBuiltAt = 0;
-        _productFolderPathSessionGeneration = 0;
         _productFolderIndexRows = null;
         _productFolderIndexErrors = null;
         _productFolderPathById = null;
@@ -1139,13 +1127,33 @@ class CaxaHelper
         bool forceRefresh = a.ContainsKey("force_refresh") && a["force_refresh"] != null &&
             Convert.ToBoolean(a["force_refresh"]);
         var timer = Stopwatch.StartNew();
-        List<object> errors;
+        List<object> folderErrors;
         double builtAt;
-        var index = EnsureProductFolderPaths(forceRefresh, out errors, out builtAt);
+        if (forceRefresh)
+        {
+            EnsureSeriesFolderIndex(true, out folderErrors, out builtAt);
+        }
+        else
+        {
+            if (_productFolderPathById == null)
+                EnsureSeriesFolderIndex();
+            folderErrors = _productFolderIndexErrors ?? new List<object>();
+            builtAt = _productFolderIndexBuiltAt;
+        }
+        IEAPProductEntity product = _svc.GetProduct(productId);
+        var paths = new List<string>();
+        var pathErrors = new List<string>();
+        if (product != null)
+        {
+            // Resolve only the target Product's own folder links. Building a
+            // reverse map for every Product in every ProductFolder is O(F+P)
+            // and is not required to prove this Product's membership.
+            paths = CanonicalProductFolderPaths(product, pathErrors);
+        }
+        var errors = pathErrors.Cast<object>().ToList();
+        if (product == null)
+            errors.AddRange(folderErrors);
         timer.Stop();
-        List<string> paths;
-        if (!index.TryGetValue(productId, out paths))
-            paths = new List<string>();
         return Ok(new Dictionary<string, object>
         {
             { "product_id", productId },
@@ -1191,111 +1199,6 @@ class CaxaHelper
             { "session_generation", _helperSessionGeneration },
             { "protocol_version", 2 }
         });
-    }
-
-    static void EnsureProductFolderPaths()
-    {
-        List<object> errors;
-        double builtAt;
-        EnsureProductFolderPaths(false, out errors, out builtAt);
-    }
-
-    static Dictionary<int, List<string>> EnsureProductFolderPaths(
-        bool forceRefresh,
-        out List<object> errors,
-        out double builtAt)
-    {
-        if (!forceRefresh &&
-            _productFolderPathIndex != null &&
-            _productFolderPathSessionGeneration == _helperSessionGeneration &&
-            _productFolderPathErrors != null &&
-            _productFolderPathErrors.Count == 0)
-        {
-            errors = _productFolderPathErrors;
-            builtAt = _productFolderPathBuiltAt;
-            return _productFolderPathIndex;
-        }
-        var index = new Dictionary<int, List<string>>();
-        errors = new List<object>();
-        try
-        {
-            foreach (var root in _svc.GetAllRootProductFolders() ??
-                     new IEAPProductFolderEntity[0])
-            {
-                IndexProductFolderPaths(root, "", index, errors);
-            }
-        }
-        catch (Exception ex)
-        {
-            errors.Add(new Dictionary<string, object>
-            {
-                { "folder_path", "" },
-                { "area", "roots" },
-                { "detail", ex.Message }
-            });
-        }
-        builtAt = UnixNowSeconds();
-        _productFolderPathErrors = errors;
-        _productFolderPathBuiltAt = builtAt;
-        _productFolderPathSessionGeneration = _helperSessionGeneration;
-        _productFolderPathIndex = errors.Count == 0 ? index : null;
-        return index;
-    }
-
-    static void IndexProductFolderPaths(
-        IEAPProductFolderEntity folder,
-        string parentPath,
-        Dictionary<int, List<string>> index,
-        List<object> errors)
-    {
-        if (folder == null) return;
-        string path = NormalizeProductFolderPath(parentPath + "/" + folder.Name);
-        try
-        {
-            foreach (var product in folder.RelatedProducts ??
-                     new IEAPProductEntity[0])
-            {
-                if (product == null) continue;
-                List<string> paths;
-                if (!index.TryGetValue(product.ObjectID, out paths))
-                {
-                    paths = new List<string>();
-                    index[product.ObjectID] = paths;
-                }
-                if (!paths.Any(value => string.Equals(
-                        value, path,
-                        StringComparison.OrdinalIgnoreCase)))
-                {
-                    paths.Add(path);
-                }
-            }
-        }
-        catch (Exception ex)
-        {
-            errors.Add(new Dictionary<string, object>
-            {
-                { "folder_path", path },
-                { "area", "products" },
-                { "detail", ex.Message }
-            });
-        }
-        try
-        {
-            foreach (var child in folder.Children ??
-                     new IEAPProductFolderEntity[0])
-            {
-                IndexProductFolderPaths(child, path, index, errors);
-            }
-        }
-        catch (Exception ex)
-        {
-            errors.Add(new Dictionary<string, object>
-            {
-                { "folder_path", path },
-                { "area", "children" },
-                { "detail", ex.Message }
-            });
-        }
     }
 
     static void EnsureSeriesFolderIndex()
@@ -1938,9 +1841,37 @@ class CaxaHelper
     {
         if (_svc == null || !_svc.HasLogin) return Err("not logged in");
         string keyword = Convert.ToString(a["keyword"]);
+        string normalized = NormalizeProductFolderPath(keyword);
         string matchedPath = null;
-        IEAPProductFolderEntity folder = FindProductFolderRecursive(
-            keyword, out matchedPath);
+        IEAPProductFolderEntity folder = null;
+        if (_productFolderIdByPath == null ||
+            _productFolderEntityById == null ||
+            _productFolderPathById == null)
+            EnsureSeriesFolderIndex();
+        int cachedFolderId;
+        IEAPProductFolderEntity cachedFolder;
+        if (normalized.Length > 0 &&
+            _productFolderIdByPath != null &&
+            _productFolderEntityById != null &&
+            _productFolderIdByPath.TryGetValue(
+                normalized, out cachedFolderId) &&
+            _productFolderEntityById.TryGetValue(
+                cachedFolderId, out cachedFolder))
+        {
+            folder = cachedFolder;
+            if (_productFolderPathById == null ||
+                !_productFolderPathById.TryGetValue(
+                    cachedFolderId, out matchedPath) ||
+                string.IsNullOrEmpty(matchedPath))
+                matchedPath = normalized;
+        }
+        else
+        {
+            // Short names and non-canonical hints keep the scoped recursive
+            // compatibility fallback. Canonical cached paths use the folder
+            // object map above instead of walking the whole tree again.
+            folder = FindProductFolderRecursive(keyword, out matchedPath);
+        }
         var found = new List<object>();
         if (folder != null)
         {
@@ -5255,7 +5186,9 @@ class CaxaHelper
         if (targetFolderIds.Count == 0) return paths;
         try
         {
-            if (_productFolderPathById == null)
+            if (_productFolderPathById == null &&
+                (_productFolderIndexErrors == null ||
+                 _productFolderIndexErrors.Count == 0))
                 EnsureSeriesFolderIndex();
             if (_productFolderPathById != null)
             {
@@ -5331,12 +5264,9 @@ class CaxaHelper
         int productId = product.ObjectID;
         if (productId <= 0 || !seenProducts.Add(productId)) return;
         List<string> folderPaths = FastProductFolderPaths(product);
-        if (folderPaths.Count == 0 && _productFolderPathIndex != null)
+        if (folderPaths.Count == 0)
         {
-            List<string> indexedPaths;
-            if (_productFolderPathIndex.TryGetValue(
-                    productId, out indexedPaths))
-                folderPaths = indexedPaths;
+            folderPaths = CanonicalProductFolderPaths(product);
         }
         products.Add(new Dictionary<string, object>
         {
@@ -7397,6 +7327,68 @@ class CaxaHelper
         return null;
     }
 
+    static Dictionary<string, object> CmdFindPartRelation(Dictionary<string, object> a)
+    {
+        if (_svc == null || !_svc.HasLogin) return Err("not logged in");
+        int parentId = 0;
+        int childId = 0;
+        try
+        {
+            parentId = Convert.ToInt32(a["parent_id"]);
+            childId = Convert.ToInt32(a["child_id"]);
+        }
+        catch (Exception ex)
+        {
+            return Err("invalid part relation ids: " + ex.Message);
+        }
+        if (parentId <= 0 || childId <= 0)
+            return Err("parent_id and child_id must be positive");
+        IEAPPartEntity parent = _svc.GetPart(parentId);
+        IEAPPartEntity child = _svc.GetPart(childId);
+        if (parent == null || child == null) return Err("part not found");
+
+        short linkClassId = 1037;
+        int linkId = 0;
+        bool linkReference = false;
+        bool found = false;
+        string source = "child_query";
+        try
+        {
+            if (!TryFindPart2PartLinkByChildQuery(
+                    parentId, child, out linkClassId, out linkId,
+                    out linkReference, out found))
+            {
+                source = "parent_fallback";
+                IEAPPart2PartEntity link = FindPart2PartChild(parent, childId);
+                if (link != null)
+                {
+                    found = true;
+                    linkClassId = link.ClassID;
+                    linkId = link.ObjectID;
+                    linkReference = link.Reference;
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            return Err("part relation readback failed: " + ex.Message);
+        }
+        return Ok(new Dictionary<string, object>
+        {
+            { "contract", "part_relation_v1" },
+            { "parent_id", parentId },
+            { "child_id", childId },
+            { "exists", found },
+            { "reference", found ? (object)linkReference : null },
+            { "link_id", found ? linkId : 0 },
+            { "link_class_id", found ? linkClassId : 0 },
+            { "source", source },
+            { "complete", true },
+            { "warnings", new List<object>() },
+            { "errors", new List<object>() }
+        });
+    }
+
     static Dictionary<string, object> CmdLinkPartCore(Dictionary<string, object> a)
     {
         if (_svc == null || !_svc.HasLogin) return Err("not logged in");
@@ -7706,6 +7698,7 @@ class CaxaHelper
                                 case "product_root_part": resp = CmdProductRootPart(req); break;
                                 case "find_part": resp = CmdFindPart(req); break;
                                 case "find_part_in_product": resp = CmdFindPartInProduct(req); break;
+                                case "find_part_relation": resp = CmdFindPartRelation(req); break;
                                 case "query_parts": resp = CmdQueryParts(req); break;
                                 case "search_parts_sql":
                                     resp = CmdSearchPartsSql(req); break;

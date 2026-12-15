@@ -340,7 +340,7 @@ EAP SDK 中对应的只读能力：
 2. **严格三态 `TryParseReferenceFlag`**：helper 侧统一用 `TryParseReferenceFlag(object raw, out bool value)` 解析 `Part2Part` 的 `reference` 与相关布尔标志，对 `null`、`DBNull` 及未识别字符串不再静默回退为 `false`，而是输出 `null` 与 `warnings`，交由 Python 端统一映射为 `ReferenceState.UNKNOWN` 并在路径定位中拦截。
 3. **稳定边身份（`link_id` / `link_class_id`）**：`product_root_parts_sql` / `product_root_parts` 与 `part_parents_sql` / `part_children_sql` 统一返回 `link_id` 与 `link_class_id`，使缓存层可直接以稳定边节点 ID（`product-root:` / `part-edge:`）防重放覆盖。
 4. **搜索截断指示（`search_parts_sql`）**：使用固定 `TOP (limit + 1)` 准确输出 `truncated` 与 `has_more` 标志，供 Python 搜索层在列表截断时禁止自动盲选。
-5. **目录索引新鲜度与会话代数**：`EnsureProductFolderPaths` 暴露 `built_at`、`session_generation` 与 `force_refresh` 参数，存在任意目录错误时不固化 `_productFolderPathIndex`；Python `CaxaBridge` 在因瞬态错误（如 `"行为传播执行被终止"`）销毁并重建 helper 进程重新登录时递增 `session_generation`，使内存 single-flight 键与 helper 侧会话索引同步失效。
+5. **目录索引新鲜度与会话代数**：`product_folder_paths` 不再遍历每个目录的 `RelatedProducts` 构建全库 Product 反向路径表，而是复用目录骨架索引，并以目标 Product 的 `RelatedProductFolders()` 解析 canonical 路径；`product_folder_index` / `find_product_folder` 暴露 `built_at`、`session_generation` 与 `force_refresh` 参数，并缓存 canonical path、folder ID 和 `IEAPProductFolderEntity`。Python `CaxaBridge` 在因瞬态错误（如 `"行为传播执行被终止"`）销毁并重建 helper 进程重新登录时递增 `session_generation`，使内存 single-flight 键与 helper 侧会话索引同步失效。
 6. **`related_objects` 的 Product canonical folder**：查询
    `TopAssemblyInProd` 时可请求 `folder_paths`。helper 不展开 ProductFolder
    下的所有 Product，而是在目录骨架索引中缓存
@@ -351,3 +351,11 @@ EAP SDK 中对应的只读能力：
    保存 canonical path、folder ID 和 `IEAPProductFolderEntity`。之后
    `products_in_folder` 直接复用对象读取 `RelatedProducts`；禁止每次点击都从
    全部根目录执行 `FindProductFolderRecursive()`。
+8. **单边关系窄查询与轻量身份核验**：`find_part_relation` 优先通过子件侧
+   `Part2PartLink(1037)` EAP 查询返回单条关系的 `exists` / 三态 `reference` /
+   `link_id` / `link_class_id`，仅当子件查询接口不可用时回退父级 `Children`
+   枚举；不可读端点返回错误，绝不把未知状态当作“不存在”。上传预检、建链前后
+   核对和整批最终回读使用该命令；缓存 Part 的身份确认使用
+   `part_basic_by_id`，不再为身份校验调用会枚举完整关系树的 `part_info`。
+   `find_product_folder` 对 canonical 路径优先复用目录对象缓存，短名称和
+   非规范输入才保留递归兼容回退。
