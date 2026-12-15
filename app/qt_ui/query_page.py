@@ -1022,7 +1022,7 @@ class QtQueryPage(QWidget):
             self._sync_design_tree(settings, force=False)
 
     def _design_type_label(
-        self, kind: str, reference: bool = False, *, cycle: bool = False
+        self, kind: str, reference: Any = False, *, cycle: bool = False
     ) -> str:
         if kind == "root":
             return "根"
@@ -1033,7 +1033,12 @@ class QtQueryPage(QWidget):
         if kind == "part":
             if cycle:
                 return "循环引用"
-            return "借用" if reference else "零件"
+            ref_state = parse_reference_state(reference)
+            if ref_state == ReferenceState.BORROW:
+                return "借用"
+            if ref_state == ReferenceState.OWNER:
+                return "零件"
+            return "未知"
         return ""
 
     def _design_item_label(self, row: dict[str, Any]) -> str:
@@ -1069,10 +1074,18 @@ class QtQueryPage(QWidget):
     ) -> None:
         self._ensure_design_brushes_and_fonts()
         kind = str(row.get("kind") or "")
+        ref_raw = (
+            row.get("reference_state")
+            if row.get("reference_state") is not None
+            else row.get("reference")
+        )
+        ref_state = parse_reference_state(ref_raw)
         if cycle:
             brush_key = "cycle"
-        elif kind == "part" and row.get("reference"):
+        elif kind == "part" and ref_state == ReferenceState.BORROW:
             brush_key = "borrow"
+        elif kind == "part" and ref_state == ReferenceState.UNKNOWN:
+            brush_key = "muted"
         else:
             brush_key = kind
         brush = self._design_brushes.get(brush_key)
@@ -1195,12 +1208,17 @@ class QtQueryPage(QWidget):
             if parent is not None
             else QTreeWidgetItem(self.design_tree)
         )
+        ref_raw = (
+            stored_row.get("reference_state")
+            if stored_row.get("reference_state") is not None
+            else stored_row.get("reference")
+        )
         item.setText(0, self._design_item_label(stored_row))
         item.setText(
             1,
             self._design_type_label(
                 kind,
-                bool(stored_row.get("reference")),
+                ref_raw,
                 cycle=is_cycle,
             ),
         )
@@ -1851,37 +1869,24 @@ class QtQueryPage(QWidget):
         self._ensure_design_cache(settings)
         cache = self._design_cache
         if cache is not None:
-            with cache.batch():
-                matches = cache.find_parts_by_identity(norm_code)
-                owner_matches: list[tuple[dict[str, Any], int]] = []
-                for candidate in matches:
-                    ancestors = cache.ancestor_path(candidate["node_id"])
-                    if not ancestors or ancestors[0].get("node_id") != design_tree.ROOT_NODE_ID:
-                        continue
-                    has_borrow = any(
-                        parse_reference_state(a.get("reference_state")) == ReferenceState.BORROW
-                        for a in ancestors
-                        if a.get("kind") == "part"
+            candidate = cache.find_unique_owner_part_node(norm_code)
+            if candidate is not None:
+                part_id = int(candidate.get("object_id") or 0)
+                target_nid = candidate["node_id"]
+                prev_item = self.design_tree.currentItem()
+                prev_nid = (
+                    str((prev_item.data(0, Qt.ItemDataRole.UserRole) or {}).get("node_id") or "")
+                    if prev_item is not None
+                    else ""
+                )
+                self._expand_design_node(target_nid)
+                if prev_nid == target_nid and part_id > 0:
+                    self._activate_part_identity(
+                        part_id,
+                        norm_code,
+                        known_name=str(candidate.get("name") or ""),
                     )
-                    if not has_borrow:
-                        owner_matches.append((candidate, int(candidate.get("object_id") or 0)))
-                if len(owner_matches) == 1:
-                    candidate, part_id = owner_matches[0]
-                    target_nid = candidate["node_id"]
-                    prev_item = self.design_tree.currentItem()
-                    prev_nid = (
-                        str((prev_item.data(0, Qt.ItemDataRole.UserRole) or {}).get("node_id") or "")
-                        if prev_item is not None
-                        else ""
-                    )
-                    self._expand_design_node(target_nid)
-                    if prev_nid == target_nid and part_id > 0:
-                        self._activate_part_identity(
-                            part_id,
-                            norm_code,
-                            known_name=str(candidate.get("name") or ""),
-                        )
-                    return
+                return
         self._pending_auto_locate_code = norm_code
         self._start_search(norm_code, push_history=True)
 
@@ -1916,6 +1921,7 @@ class QtQueryPage(QWidget):
                     "本次上传来自 CAXA %s:%s，请切换查询页的服务器和端口后再查看。"
                     % (origin_server or "未知", origin_port or "未知")
                 )
+            _svc, _cache, resolver, _loader, _locator = self._ensure_pipeline(settings)
         except QueryServiceError as exc:
             self.status_label.setText(str(exc))
             QMessageBox.warning(self, "查看本次上传", str(exc))
@@ -1949,38 +1955,60 @@ class QtQueryPage(QWidget):
 
         def _worker():
             service = self._connected_service(settings)
-            navigation = None
             part_id = int(info.get("part_id") or 0)
-            if part_id > 0 and hasattr(service, "part_basic_by_id"):
-                _svc, _cache, resolver, _loader, _locator = self._ensure_pipeline(settings)
-                ctx = resolver.resolve(
-                    part_id,
-                    expected_identity=part_code,
-                    sections=("basic", "documents", "products", "children"),
-                )
-                if ctx.basic.state == ReadState.LOADED:
-                    navigation = self._context_to_navigation(ctx)
-                    documents = list(ctx.documents.value or ())
-                    if ctx.documents.state not in (ReadState.LOADED, ReadState.EMPTY):
-                        documents = service.documents(part_id)
-                else:
+            if part_id <= 0:
+                if not part_code:
+                    raise QueryServiceError("未能定位本次上传的宿主零件：-")
+                search_res = resolver.search(part_code, limit=50)
+                if search_res.state in (ReadState.ERROR, ReadState.CANCELLED):
                     raise QueryServiceError(
-                        "; ".join(ctx.basic.errors) or ("未能定位宿主零件：%s" % (part_code or part_id))
+                        "; ".join(search_res.errors)
+                        or ("搜索宿主零件失败：%s" % part_code)
                     )
-            else:
-                if part_code:
-                    try:
-                        navigation = service.navigate(part_code)
-                    except Exception:
-                        if not part_id:
-                            raise
-                    located_id = int(((navigation or {}).get("part") or {}).get("object_id") or 0)
-                    if part_id and located_id != part_id:
-                        navigation = None
-                    part_id = part_id or located_id
-                if not part_id:
-                    raise QueryServiceError("未能定位本次上传的宿主零件：%s" % (part_code or "-"))
-                documents = service.documents(part_id)
+                norm_target = drawing_bundle.normalize_code(part_code)
+                exact_ids = list(
+                    dict.fromkeys(
+                        int(cand.part_id)
+                        for cand in search_res.candidates
+                        if int(cand.part_id or 0) > 0
+                        and (
+                            (
+                                norm_target
+                                and drawing_bundle.normalize_code(cand.identity)
+                                == norm_target
+                            )
+                            or str(cand.identity or "").strip().casefold()
+                            == part_code.strip().casefold()
+                        )
+                    )
+                )
+                if not exact_ids:
+                    raise QueryServiceError(
+                        "未能定位本次上传的宿主零件：%s" % part_code
+                    )
+                if len(exact_ids) > 1:
+                    raise QueryServiceError(
+                        "图号 %s 匹配到多个零件，无法唯一定位宿主零件" % part_code
+                    )
+                part_id = exact_ids[0]
+
+            ctx = resolver.resolve(
+                part_id,
+                expected_identity=part_code,
+                sections=("basic", "documents", "products", "children"),
+            )
+            if ctx.basic.state != ReadState.LOADED:
+                raise QueryServiceError(
+                    "; ".join(ctx.basic.errors)
+                    or ("未能定位宿主零件：%s" % (part_code or part_id))
+                )
+            if ctx.documents.state not in (ReadState.LOADED, ReadState.EMPTY):
+                raise QueryServiceError(
+                    "; ".join(ctx.documents.errors)
+                    or ("读取宿主零件文档失败：%s" % (part_code or part_id))
+                )
+            navigation = self._context_to_navigation(ctx)
+            documents = list(ctx.documents.value or ())
 
             doc = self._match_uploaded_document(documents, info)
             if doc is None:

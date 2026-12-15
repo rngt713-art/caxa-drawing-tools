@@ -20,8 +20,11 @@ from part_context import (
     PathIntent,
     PathState,
     ReadState,
+    ReferenceState,
     RequestPriority,
     canonical_account_key,
+    normalize_folder_path,
+    parse_reference_state,
 )
 from PySide6.QtCore import QTimer, Qt, Signal
 from PySide6.QtGui import QBrush, QColor, QFont
@@ -53,6 +56,13 @@ def planned_node_id(code: str) -> str:
 def document_change_node_id(code: str) -> str:
     return "change-document:" + (
         drawing_bundle.normalize_code(code) or str(code or "").strip()
+    )
+
+
+def _planned_product_key(product_id: int, folder_path: str) -> str:
+    return "product:%d|%s" % (
+        int(product_id or 0),
+        normalize_folder_path(folder_path).casefold(),
     )
 
 
@@ -309,7 +319,7 @@ def collect_planned_tree_nodes(
                             "anchor_part_id": product_id,
                             "anchor_folder": folder_path,
                             "parent_kind": "product",
-                            "parent_key": design_tree.product_node_id(product_id, folder_path),
+                            "parent_key": _planned_product_key(product_id, folder_path),
                         }
                         return placements[code]
                     if (not prod_exists) and folder_exists and folder_path:
@@ -1112,7 +1122,17 @@ class UploadDesignTreePanel(QFrame):
             return "目录"
         if kind == "product":
             return "产品"
-        return "借用" if row.get("reference") else "归属"
+        ref_raw = (
+            row.get("reference_state")
+            if row.get("reference_state") is not None
+            else row.get("reference")
+        )
+        ref_state = parse_reference_state(ref_raw)
+        if ref_state == ReferenceState.BORROW:
+            return "借用"
+        if ref_state == ReferenceState.OWNER:
+            return "归属"
+        return "未知"
 
     def _style_item(
         self, item: QTreeWidgetItem, row: dict[str, Any], *, cycle: bool = False
@@ -1131,10 +1151,18 @@ class UploadDesignTreePanel(QFrame):
             return
 
         kind = str(row.get("kind") or "")
+        ref_raw = (
+            row.get("reference_state")
+            if row.get("reference_state") is not None
+            else row.get("reference")
+        )
+        ref_state = parse_reference_state(ref_raw)
         if cycle:
             brush_key = "cycle"
-        elif kind == "part" and row.get("reference"):
+        elif kind == "part" and ref_state == ReferenceState.BORROW:
             brush_key = "borrow"
+        elif kind == "part" and ref_state == ReferenceState.UNKNOWN:
+            brush_key = "muted"
         else:
             brush_key = kind
         brush = self._design_brushes.get(brush_key)
@@ -1480,12 +1508,21 @@ class UploadDesignTreePanel(QFrame):
         keys: list[tuple[str, str]] = []
         if kind == "folder":
             data = prow.get("data") or {}
-            folder_path = design_tree._normalize_folder_path(
+            folder_path = normalize_folder_path(
                 data.get("path") or prow.get("name") or ""
             )
             if folder_path:
                 keys.append(("folder", folder_path.casefold()))
         elif kind == "product":
+            pid = int(prow.get("object_id") or 0)
+            data = prow.get("data") or {}
+            fpath = (
+                prow.get("display_path")
+                or data.get("folder_path")
+                or (data.get("folder_paths") or [""])[0]
+            )
+            if pid > 0 and normalize_folder_path(fpath):
+                keys.append(("product", _planned_product_key(pid, fpath)))
             node_id = str(prow.get("node_id") or "")
             if node_id:
                 keys.append(("product", node_id))
@@ -1496,8 +1533,14 @@ class UploadDesignTreePanel(QFrame):
             current = parent_item
             while current is not None:
                 row = current.data(0, Qt.ItemDataRole.UserRole) or {}
-                if row.get("reference"):
-                    return
+                if str(row.get("kind") or "") == "part":
+                    ref_raw = (
+                        row.get("reference_state")
+                        if row.get("reference_state") is not None
+                        else row.get("reference")
+                    )
+                    if parse_reference_state(ref_raw) != ReferenceState.OWNER:
+                        return
                 current = current.parent()
             ident = drawing_bundle.normalize_code(prow.get("identity"))
             if ident:
@@ -2178,60 +2221,13 @@ class UploadDesignTreePanel(QFrame):
         folder_path: str,
     ) -> tuple[bool, int, int, str]:
         """Return (can_resolve_from_fresh_cache, resolved_part_id, resolved_product_id, resolved_folder)."""
-        if intent == PathIntent.FOLDER:
-            return (
-                bool(folder_path and cache.folder_path_exists(folder_path)),
-                0,
-                0,
-                folder_path,
-            )
-        if intent == PathIntent.PRODUCT:
-            pid = int(product_id or 0)
-            fpath = str(folder_path or "").strip()
-            if (pid <= 0 or not fpath) and code:
-                prod = cache.find_cached_product_for_machine(code)
-                if prod:
-                    pid = pid or int(prod.get("product_id") or 0)
-                    fpath = fpath or str(prod.get("folder_path") or "")
-            if pid > 0 and fpath and cache.folder_path_exists(fpath):
-                pnid = design_tree.product_node_id(pid, fpath)
-                pnode = cache.node(pnid)
-                if pnode is not None and pnode.get("freshness") == "fresh":
-                    return (True, 0, pid, fpath)
-            return (False, 0, pid, fpath)
-
-        target_pid = int(part_id or 0)
-        if target_pid <= 0 and code:
-            rows = cache.find_parts_by_identity(code)
-            fresh_ids: set[int] = set()
-            for r in rows:
-                if r.get("freshness") != "fresh":
-                    continue
-                anc = cache.ancestor_path(str(r.get("node_id") or ""))
-                if (
-                    anc
-                    and anc[0].get("node_id") == design_tree.ROOT_NODE_ID
-                    and not any(a.get("reference") for a in anc)
-                ):
-                    oid = int(r.get("object_id") or 0)
-                    if oid > 0:
-                        fresh_ids.add(oid)
-            if len(fresh_ids) == 1:
-                target_pid = next(iter(fresh_ids))
-        if target_pid > 0:
-            for r in cache.find_part_nodes(target_pid):
-                if r.get("freshness") != "fresh":
-                    continue
-                if code and str(r.get("identity") or "").strip().casefold() != code.strip().casefold():
-                    continue
-                anc = cache.ancestor_path(str(r.get("node_id") or ""))
-                if (
-                    anc
-                    and anc[0].get("node_id") == design_tree.ROOT_NODE_ID
-                    and not any(a.get("reference") for a in anc)
-                ):
-                    return (True, target_pid, product_id, folder_path)
-        return (False, target_pid, product_id, folder_path)
+        return cache.check_fresh_cached_target(
+            intent=intent.value,
+            part_id=part_id,
+            code=code,
+            product_id=product_id,
+            folder_path=folder_path,
+        )
 
     def _apply_locate_result(
         self,

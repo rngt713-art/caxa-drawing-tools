@@ -579,6 +579,7 @@ class QueryServiceTests(unittest.TestCase):
                 "parent_identity": "05.05.10",
                 "parent_name": "模具",
                 "reference": False,
+                "reference_state": "owner",
             }],
         )
         self.assertEqual(bridge.calls[-1][0]["cmd"], "part_parents_sql")

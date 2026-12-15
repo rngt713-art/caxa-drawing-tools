@@ -13,7 +13,13 @@ import journal
 import staging
 import upload_core
 from caxa.bridge import CaxaError
-from caxa.uploader import DRAWING_2D, CaxaUploader, UnverifiedResult
+from caxa.uploader import (
+    DRAWING_2D,
+    CaxaUploader,
+    UnverifiedResult,
+    own_part_parent_ids,
+)
+from reference_state import ReferenceState, parse_optional_bool, parse_reference_state
 
 
 class DrawingNameMatchTests(unittest.TestCase):
@@ -3125,6 +3131,231 @@ class MachineAndClassTests(unittest.TestCase):
                     self.assertEqual(pre_done["existing_drawings"][0]["object_id"], 801)
                 else:
                     self.assertEqual(pre_done["existing_drawings"], [])
+
+
+class StrictReferenceParsingTests(unittest.TestCase):
+    def test_as_bool_and_reference_parser_reject_unknown_values(self):
+        unknown_values = (
+            None,
+            "",
+            "maybe",
+            "unknown",
+            2,
+            -1,
+            float("nan"),
+            float("inf"),
+            float("-inf"),
+            {},
+            [],
+        )
+        for value in unknown_values:
+            with self.subTest(value=value):
+                self.assertEqual(parse_reference_state(value), ReferenceState.UNKNOWN)
+                self.assertIsNone(parse_optional_bool(value))
+                self.assertIsNone(CaxaUploader._as_bool(value))
+
+        for raw in (False, 0, 0.0, "0", "false", "FALSE", "no", "否", "owner"):
+            with self.subTest(owner_raw=raw):
+                self.assertEqual(parse_reference_state(raw), ReferenceState.OWNER)
+                self.assertIs(parse_optional_bool(raw), False)
+                self.assertIs(CaxaUploader._as_bool(raw), False)
+
+        for raw in (True, 1, 1.0, "1", "true", "TRUE", "yes", "是", "borrow"):
+            with self.subTest(borrow_raw=raw):
+                self.assertEqual(parse_reference_state(raw), ReferenceState.BORROW)
+                self.assertIs(parse_optional_bool(raw), True)
+                self.assertIs(CaxaUploader._as_bool(raw), True)
+
+    def test_own_part_parent_ids_fails_closed_on_unknown_reference(self):
+        for bad_ref in (None, "", "invalid", 2):
+            with self.subTest(bad_ref=bad_ref):
+                with self.assertRaises(CaxaError):
+                    own_part_parent_ids(
+                        20,
+                        {
+                            "link_endpoints": [
+                                {
+                                    "roleA": {"object_id": 10},
+                                    "roleB": {"object_id": 20},
+                                    "reference": bad_ref,
+                                }
+                            ]
+                        },
+                    )
+                with self.assertRaises(CaxaError):
+                    own_part_parent_ids(
+                        20,
+                        {
+                            "link_endpoints": [],
+                            "parents": [
+                                {"parent_id": 10, "reference": bad_ref}
+                            ],
+                        },
+                    )
+
+    def test_load_product_root_parts_preserves_unknown_and_blocks_silent_disambiguation(self):
+        class _RootBridge:
+            def call(self, cmd, timeout=30.0, idempotent=False):
+                name = cmd.get("cmd")
+                if name == "product_root_parts":
+                    return {
+                        "items": [
+                            {
+                                "product_id": 101,
+                                "root_parts": [
+                                    {
+                                        "object_id": 500,
+                                        "identity": "03.X.001",
+                                        "name": "整机A",
+                                        "reference": None,
+                                    }
+                                ],
+                            },
+                            {
+                                "product_id": 102,
+                                "root_parts": [
+                                    {
+                                        "object_id": 500,
+                                        "identity": "03.X.001",
+                                        "name": "整机B",
+                                        "reference": True,
+                                    }
+                                ],
+                            },
+                        ]
+                    }
+                if name == "list_products":
+                    return {
+                        "products": [
+                            {
+                                "object_id": 101,
+                                "identity": "P1",
+                                "name": "产品1",
+                                "folder_path": "X系列",
+                                "folder_paths": ["X系列"],
+                            },
+                            {
+                                "object_id": 102,
+                                "identity": "P2",
+                                "name": "产品2",
+                                "folder_path": "X系列",
+                                "folder_paths": ["X系列"],
+                            },
+                        ],
+                        "complete": True,
+                        "products_complete": True,
+                        "parts_complete": True,
+                        "root_parts_included": False,
+                        "errors": [],
+                    }
+                if name == "find_parts":
+                    return {"parts": []}
+                return {}
+
+        uploader = CaxaUploader(_RootBridge(), log=lambda *_a: None)
+        uploader.load_product_root_parts([101, 102])
+        self.assertIsNone(uploader._product_root_parts[101][0]["reference"])
+        self.assertEqual(uploader._product_root_parts[101][0]["reference_state"], "unknown")
+        self.assertIs(uploader._product_root_parts[102][0]["reference"], True)
+        self.assertEqual(uploader._product_root_parts[102][0]["reference_state"], "borrow")
+
+        with self.assertRaises(CaxaError) as ctx:
+            uploader.find_product_for_machine("03.X.001")
+        self.assertEqual(ctx.exception.stage, "product_root_part_duplicate")
+
+    def test_ensure_half_product_and_target_state_fail_closed_on_unknown_reference(self):
+        class _HalfBridge:
+            def __init__(self, target_info):
+                self.target_info = target_info
+
+            def call(self, cmd, timeout=30.0, idempotent=False):
+                name = cmd.get("cmd")
+                if name == "query_parts":
+                    code = str(cmd.get("keyword") or "")
+                    if code == "02.01.001":
+                        return {"items": [{"object_id": 200, "identity": "02.01.001", "name": "半成品"}]}
+                    if code == "02.01":
+                        return {"items": [{"object_id": 100, "identity": "02.01", "name": "半成品组"}]}
+                    return {"items": []}
+                if name == "query_objects" and int(cmd.get("class_id") or 0) == 1012:
+                    return {
+                        "items": [
+                            {
+                                "object_id": 2,
+                                "IdentityNo": "02",
+                                "name": "02 半成品",
+                                "folder_path": "半成品",
+                                "folder_paths": ["半成品"],
+                            }
+                        ]
+                    }
+                if name == "list_products":
+                    return {
+                        "products": [
+                            {
+                                "object_id": 2,
+                                "identity": "02",
+                                "name": "02 半成品",
+                                "folder_path": "半成品",
+                                "folder_paths": ["半成品"],
+                                "root_parts": [],
+                            }
+                        ],
+                        "complete": True,
+                        "products_complete": True,
+                        "parts_complete": True,
+                        "root_parts_included": True,
+                        "errors": [],
+                    }
+                if name == "part_info":
+                    pid = int(cmd.get("part_id") or 0)
+                    if pid == 200:
+                        return self.target_info
+                    if pid == 100:
+                        return {
+                            "link_endpoints": [
+                                {
+                                    "roleA": {"object_id": 100},
+                                    "roleB": {"object_id": 200},
+                                    "reference": 2,
+                                }
+                            ]
+                        }
+                return {}
+
+        for label, bad_info in (
+            (
+                "parents_unknown",
+                {
+                    "parents": [{"parent_id": 100, "reference": None}],
+                    "products": [],
+                    "link_endpoints": [],
+                },
+            ),
+            (
+                "products_unknown",
+                {
+                    "parents": [],
+                    "products": [{"product_id": 2, "reference": ""}],
+                    "link_endpoints": [],
+                },
+            ),
+            (
+                "parent_endpoint_unknown",
+                {
+                    "parents": [],
+                    "products": [],
+                    "link_endpoints": [],
+                },
+            ),
+        ):
+            with self.subTest(case=label):
+                uploader = CaxaUploader(_HalfBridge(bad_info), log=lambda *_a: None)
+                state = upload_core.half_product_target_state(uploader, "02.01.001")
+                self.assertIn("读取半成品零件关系失败", state["blocked_reason"])
+                with self.assertRaises(CaxaError) as ctx:
+                    uploader.ensure_half_product_part("02.01.001")
+                self.assertEqual(ctx.exception.stage, "half_product_reference_unknown")
 
 
 if __name__ == "__main__":

@@ -1380,5 +1380,283 @@ class PartContextRefactorTests(unittest.TestCase):
             self.assertNotIn("query_part_navigation", seen_cmds)
 
 
+class RemediatedArchitectureTests(unittest.TestCase):
+    def test_design_tree_row_to_node_preserves_none_for_unknown_reference(self):
+        with _support.temp_dir("dt_unknown_ref_") as root:
+            cache = design_tree.DesignTreeCache(
+                os.path.join(root, "tree.db"),
+                account_key="127.0.0.1|8900|u",
+            )
+            with cache._connection() as conn:
+                conn.execute(
+                    "INSERT INTO nodes("
+                    "node_id,parent_id,kind,object_id,identity,name,display_path,"
+                    "reference,reference_state,link_id,link_class_id,serial_no,sort_key,"
+                    "data_json,updated_at,loaded_at,last_validated_at,source,freshness,"
+                    "node_write_seq,account_key,session_generation,"
+                    "children_state,children_total,children_updated_at,children_generation"
+                    ") VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (
+                        "part:root:555",
+                        design_tree.ROOT_NODE_ID,
+                        "part",
+                        555,
+                        "01.UNK.1",
+                        "未知边",
+                        "",
+                        0,
+                        "unknown",
+                        0,
+                        0,
+                        None,
+                        "01.unk.1",
+                        "{}",
+                        10,
+                        10,
+                        10,
+                        "test",
+                        "fresh",
+                        1,
+                        cache.account_key,
+                        1,
+                        "unknown",
+                        0,
+                        0,
+                        0,
+                    ),
+                )
+            node = cache.node("part:root:555")
+            self.assertIsNotNone(node)
+            self.assertIsNone(node["reference"])
+            self.assertEqual(node["reference_state"], "unknown")
+
+    def test_query_service_part_parents_sql_preserves_unknown_reference(self):
+        from query_service import CaxaQueryService
+
+        class _ParentSqlBridge:
+            def call(self, cmd, timeout=30.0):
+                if cmd.get("cmd") == "part_parents_sql":
+                    return {
+                        "ok": True,
+                        "parents": [
+                            {"parent_id": 10, "parent_identity": "A", "parent_name": "P1", "reference": None},
+                            {"parent_id": 11, "parent_identity": "B", "parent_name": "P2", "reference": 2},
+                            {"parent_id": 12, "parent_identity": "C", "parent_name": "P3", "reference": 0},
+                            {"parent_id": 13, "parent_identity": "D", "parent_name": "P4", "reference": 1},
+                        ],
+                    }
+                return {"ok": True}
+
+            def login(self, *args):
+                return {"ok": True}
+
+            def stop(self):
+                return None
+
+        with _support.temp_dir("qs_parents_unk_") as root:
+            svc = CaxaQueryService(bridge_factory=_ParentSqlBridge, cache_root=root)
+            svc.connect({"server_ip": "127.0.0.1", "server_port": 8900, "user": "u"})
+            rows = svc.part_parents_sql(99)
+            self.assertIsNone(rows[0]["reference"])
+            self.assertEqual(rows[0]["reference_state"], "unknown")
+            self.assertIsNone(rows[1]["reference"])
+            self.assertEqual(rows[1]["reference_state"], "unknown")
+            self.assertIs(rows[2]["reference"], False)
+            self.assertEqual(rows[2]["reference_state"], "owner")
+            self.assertIs(rows[3]["reference"], True)
+            self.assertEqual(rows[3]["reference_state"], "borrow")
+
+    def test_cancellation_token_unsubscribe_and_gate_cleanup(self):
+        from query_service import QueryCancelledError, _PriorityCommandGate
+
+        token = CancellationToken()
+        fired = []
+        unsub = token.on_cancel(lambda: fired.append(True))
+        self.assertEqual(token.callback_count, 1)
+        unsub()
+        unsub()
+        self.assertEqual(token.callback_count, 0)
+        token.cancel()
+        self.assertEqual(fired, [])
+
+        reused_token = CancellationToken()
+        gate = _PriorityCommandGate()
+        for _ in range(5):
+            gate.acquire(RequestPriority.INTERACTIVE, token=reused_token)
+            gate.release()
+            self.assertEqual(reused_token.callback_count, 0)
+
+        gate.acquire(RequestPriority.INTERACTIVE)
+        cancel_tok = CancellationToken()
+        errors = []
+
+        def _waiter():
+            try:
+                gate.acquire(RequestPriority.INTERACTIVE, token=cancel_tok)
+            except QueryCancelledError as exc:
+                errors.append(exc)
+
+        t = threading.Thread(target=_waiter)
+        t.start()
+        time.sleep(0.05)
+        cancel_tok.cancel()
+        t.join(timeout=2.0)
+        gate.release()
+        self.assertEqual(len(errors), 1)
+        self.assertEqual(cancel_tok.callback_count, 0)
+
+    def test_single_flight_leader_normal_completion_and_single_waiter_cancel(self):
+        port = FakePort()
+        gate = threading.Event()
+        page1_ready = threading.Event()
+        edge1 = PathEdge("part", 10, "part", 101, ReferenceState.OWNER, link_id=1, link_class_id=1037)
+
+        def _on_page(part_id, cursor):
+            if part_id == 10:
+                page1_ready.set()
+                gate.wait(timeout=2.0)
+
+        port.on_page_call = _on_page
+        port.children_pages[(10, PageCursor(limit=200).cursor_key())] = ReadResult(
+            value=(edge1,),
+            state=ReadState.LOADED,
+            source="sql",
+            complete=True,
+            freshness=FreshnessState.FRESH,
+            has_more=False,
+        )
+        resolver = PartContextResolver(port)
+
+        solo_token = CancellationToken()
+        port.children_pages[(11, PageCursor(limit=200).cursor_key())] = ReadResult(
+            value=(PathEdge("part", 11, "part", 102, ReferenceState.OWNER, link_id=2, link_class_id=1037),),
+            state=ReadState.LOADED,
+            source="sql",
+            complete=True,
+            freshness=FreshnessState.FRESH,
+            has_more=False,
+        )
+        solo_ctx = resolver.resolve(11, sections=("children",), token=solo_token)
+        self.assertEqual(solo_ctx.children.state, ReadState.LOADED)
+        self.assertEqual(solo_token.callback_count, 0)
+        self.assertEqual(resolver._inflight, {})
+
+        tok_a = CancellationToken()
+        tok_b = CancellationToken()
+        results = {}
+
+        def _run_a():
+            results["a"] = resolver.resolve(10, sections=("children",), token=tok_a)
+
+        def _run_b():
+            results["b"] = resolver.resolve(10, sections=("children",), token=tok_b)
+
+        ta = threading.Thread(target=_run_a)
+        tb = threading.Thread(target=_run_b)
+        ta.start()
+        self.assertTrue(page1_ready.wait(timeout=2.0))
+        tb.start()
+        deadline = time.time() + 2.0
+        while time.time() < deadline:
+            with resolver._lock:
+                ent = next(iter(resolver._inflight.values()), None)
+                if ent is not None and ent.waiters == 2:
+                    break
+            time.sleep(0.01)
+        tok_a.cancel()
+        gate.set()
+        ta.join(timeout=2.0)
+        tb.join(timeout=2.0)
+        self.assertEqual(results["a"].children.state, ReadState.CANCELLED)
+        self.assertEqual(results["b"].children.state, ReadState.LOADED)
+        self.assertEqual(tok_a.callback_count, 0)
+        self.assertEqual(tok_b.callback_count, 0)
+
+    def test_single_flight_zero_subscribers_cancels_after_start_and_rejoin_creates_fresh_entry(self):
+        port = FakePort()
+        c1 = PageCursor(limit=200)
+        c2 = PageCursor(limit=200, after_serial=1, after_link_id=1, start=1)
+        edge1 = PathEdge("part", 20, "part", 201, ReferenceState.OWNER, link_id=1, link_class_id=1037)
+        edge2 = PathEdge("part", 20, "part", 202, ReferenceState.OWNER, link_id=2, link_class_id=1037)
+        port.children_pages[(20, c1.cursor_key())] = ReadResult(
+            value=(edge1,),
+            state=ReadState.LOADED,
+            source="sql",
+            complete=True,
+            freshness=FreshnessState.FRESH,
+            has_more=True,
+            next_serial=1,
+            next_link_id=1,
+        )
+        port.children_pages[(20, c2.cursor_key())] = ReadResult(
+            value=(edge2,),
+            state=ReadState.LOADED,
+            source="sql",
+            complete=True,
+            freshness=FreshnessState.FRESH,
+            has_more=False,
+        )
+
+        page1_entered = threading.Event()
+        allow_page1_exit = threading.Event()
+        page_calls: list[tuple[int, tuple]] = []
+
+        def _on_page(part_id, cur):
+            page_calls.append((part_id, cur.cursor_key()))
+            if len(page_calls) == 1:
+                page1_entered.set()
+                allow_page1_exit.wait(timeout=2.0)
+
+        port.on_page_call = _on_page
+        resolver = PartContextResolver(port)
+        tok1 = CancellationToken()
+        res_holder = {}
+
+        def _run_first():
+            res_holder["first"] = resolver.resolve(20, sections=("children",), token=tok1)
+
+        t1 = threading.Thread(target=_run_first)
+        t1.start()
+        self.assertTrue(page1_entered.wait(timeout=2.0))
+        tok1.cancel()
+        allow_page1_exit.set()
+        t1.join(timeout=2.0)
+        self.assertEqual(res_holder["first"].children.state, ReadState.CANCELLED)
+        self.assertEqual(len(page_calls), 1)
+        self.assertEqual(tok1.callback_count, 0)
+
+        # New request must create a fresh entry rather than joining abandoned work.
+        page_calls.clear()
+        tok2 = CancellationToken()
+        ctx2 = resolver.resolve(20, sections=("children",), token=tok2)
+        self.assertEqual(ctx2.children.state, ReadState.LOADED)
+        self.assertEqual(len(ctx2.children.value or ()), 2)
+        self.assertEqual(len(page_calls), 2)
+        self.assertEqual(tok2.callback_count, 0)
+
+    def test_design_tree_cache_connect_sets_normal_sync_without_weakening_journal(self):
+        import journal as journal_module
+
+        with _support.temp_dir("dt_pragma_") as root:
+            cache = design_tree.DesignTreeCache(
+                os.path.join(root, "tree.db"),
+                account_key="127.0.0.1|8900|u",
+            )
+            conn = cache._connect()
+            try:
+                sync_val = conn.execute("PRAGMA synchronous").fetchone()[0]
+                temp_val = conn.execute("PRAGMA temp_store").fetchone()[0]
+                busy_val = conn.execute("PRAGMA busy_timeout").fetchone()[0]
+            finally:
+                conn.close()
+            self.assertEqual(sync_val, 1)
+            self.assertEqual(temp_val, 2)
+            self.assertEqual(busy_val, 15000)
+
+            with journal_module.TaskJournal(os.path.join(root, "journal.db")) as j:
+                j_sync = j._conn.execute("PRAGMA synchronous").fetchone()[0]
+            self.assertNotEqual(j_sync, 1)
+
+
 if __name__ == "__main__":
     unittest.main()

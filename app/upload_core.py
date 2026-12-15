@@ -29,6 +29,7 @@ import drawing_bundle
 import journal as journal_module
 import relations as relations_module
 import staging as staging_module
+from reference_state import ReferenceState, parse_reference_state
 from upload_ui_logic import recovery_kind_label, recovery_operation_subject
 from caxa.bridge import CaxaBridge, CaxaError
 from caxa.uploader import (
@@ -712,18 +713,30 @@ def half_product_target_state(uploader, machine: str) -> dict:
                     for row in info.get("products") or []
                     if int(row.get("product_id") or 0) == int(product["object_id"])
                 )
-                target_own_parents = [
-                    row for row in info.get("parents") or []
-                    if not bool(row.get("reference"))
-                ]
+                target_own_parents = []
+                for row in info.get("parents") or []:
+                    ref_state = parse_reference_state(row.get("reference"))
+                    if ref_state == ReferenceState.UNKNOWN:
+                        raise CaxaError(
+                            "02 半成品 %s 的归属/借用关系类型未知，无法确认归属" % machine,
+                            stage="half_product_reference_unknown",
+                        )
+                    if ref_state == ReferenceState.OWNER:
+                        target_own_parents.append(row)
                 own_parent_ids = own_part_parent_ids(
                     int(part.get("object_id") or part.get("part_id")),
                     info,
                 )
-                own_products = [
-                    row for row in info.get("products") or []
-                    if not bool(row.get("reference"))
-                ]
+                own_products = []
+                for row in info.get("products") or []:
+                    ref_state = parse_reference_state(row.get("reference"))
+                    if ref_state == ReferenceState.UNKNOWN:
+                        raise CaxaError(
+                            "02 半成品 %s 的归属/借用关系类型未知，无法确认归属" % machine,
+                            stage="half_product_reference_unknown",
+                        )
+                    if ref_state == ReferenceState.OWNER:
+                        own_products.append(row)
                 own_parent_count = max(
                     len(target_own_parents),
                     len(own_parent_ids),
@@ -737,18 +750,25 @@ def half_product_target_state(uploader, machine: str) -> dict:
                         or 0
                     )
                     parent_info = reader(parent_id)
+                    part_oid = int(part.get("object_id") or part.get("part_id"))
                     for link in parent_info.get("link_endpoints") or []:
-                        if bool(link.get("reference")):
-                            continue
                         role_a = link.get("roleA") or {}
                         role_b = link.get("roleB") or {}
                         ids = {
                             int(role_a.get("object_id") or 0),
                             int(role_b.get("object_id") or 0),
                         }
-                        if parent_id in ids and int(part.get("object_id") or part.get("part_id")) in ids:
-                            parent_link_matches = True
-                            break
+                        if parent_id in ids and part_oid in ids:
+                            ref_state = parse_reference_state(link.get("reference"))
+                            if ref_state == ReferenceState.UNKNOWN:
+                                raise CaxaError(
+                                    "02 半成品 %s 的归属/借用关系类型未知，无法确认归属"
+                                    % machine,
+                                    stage="half_product_reference_unknown",
+                                )
+                            if ref_state == ReferenceState.OWNER:
+                                parent_link_matches = True
+                                break
                 own_parent_matches = bool(
                     parent_candidates
                     and (

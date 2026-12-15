@@ -25,6 +25,11 @@ from typing import Any
 import drawing_bundle
 import relations
 import staging
+from reference_state import (
+    ReferenceState,
+    parse_optional_bool,
+    parse_reference_state,
+)
 from .bridge import CaxaBridge, CaxaError
 
 DRAWING_2D = 0
@@ -109,23 +114,36 @@ def own_part_parent_ids(part_id: int, info: dict) -> list[int]:
     part_id = int(part_id)
     endpoint_ids = []
     for link in info.get("link_endpoints") or []:
-        if bool(link.get("reference")):
-            continue
         role_a = link.get("roleA") or {}
         role_b = link.get("roleB") or {}
         a_id = int(role_a.get("object_id") or 0)
         b_id = int(role_b.get("object_id") or 0)
-        if a_id == part_id and b_id:
-            endpoint_ids.append(b_id)
-        elif b_id == part_id and a_id:
-            endpoint_ids.append(a_id)
+        peer_id = b_id if a_id == part_id and b_id else (a_id if b_id == part_id and a_id else 0)
+        if not peer_id:
+            continue
+        ref_state = parse_reference_state(link.get("reference"))
+        if ref_state == ReferenceState.UNKNOWN:
+            raise CaxaError(
+                "无法解析零件 %s 的归属/借用关系类型" % part_id,
+                stage="relation_reference_unknown",
+            )
+        if ref_state == ReferenceState.OWNER:
+            endpoint_ids.append(peer_id)
     if endpoint_ids:
         return list(dict.fromkeys(endpoint_ids))
-    return [
-        int(row.get("parent_id"))
-        for row in info.get("parents") or []
-        if not bool(row.get("reference")) and row.get("parent_id") is not None
-    ]
+    parent_ids = []
+    for row in info.get("parents") or []:
+        if row.get("parent_id") is None:
+            continue
+        ref_state = parse_reference_state(row.get("reference"))
+        if ref_state == ReferenceState.UNKNOWN:
+            raise CaxaError(
+                "无法解析零件 %s 的父级归属/借用关系类型" % part_id,
+                stage="relation_reference_unknown",
+            )
+        if ref_state == ReferenceState.OWNER:
+            parent_ids.append(int(row.get("parent_id")))
+    return parent_ids
 
 
 def normalize_class_name(value) -> str:
@@ -363,12 +381,14 @@ class CaxaUploader:
                     part_id = int(part["object_id"])
                 except (KeyError, TypeError, ValueError):
                     continue
+                ref_state = parse_reference_state(part.get("reference"))
                 item["root_parts"].append(
                     {
                         "object_id": part_id,
                         "identity": str(part.get("identity") or "").strip().upper(),
                         "name": str(part.get("name") or "").strip(),
-                        "reference": bool(part.get("reference")),
+                        "reference": parse_optional_bool(ref_state),
+                        "reference_state": ref_state.value,
                     }
                 )
             products.append(item)
@@ -453,6 +473,7 @@ class CaxaUploader:
                         part_id = int(part["object_id"])
                     except (KeyError, TypeError, ValueError):
                         continue
+                    ref_state = parse_reference_state(part.get("reference"))
                     roots.append(
                         {
                             "object_id": part_id,
@@ -460,7 +481,8 @@ class CaxaUploader:
                                 part.get("identity") or ""
                             ).strip().upper(),
                             "name": str(part.get("name") or "").strip(),
-                            "reference": bool(part.get("reference")),
+                            "reference": parse_optional_bool(ref_state),
+                            "reference_state": ref_state.value,
                         }
                     )
                 if item.get("root_parts_error"):
@@ -1108,12 +1130,20 @@ class CaxaUploader:
             machine, folder_name, candidate_ids
         )
         if len(root_part_matches) > 1:
-            own_matches = [
-                item for item in root_part_matches
-                if not (item.get("matched_product_part") or {}).get("reference")
+            ref_states = [
+                parse_reference_state(
+                    (item.get("matched_product_part") or {}).get("reference")
+                )
+                for item in root_part_matches
             ]
-            if len(own_matches) == 1:
-                root_part_matches = own_matches
+            if ReferenceState.UNKNOWN not in ref_states:
+                own_matches = [
+                    item
+                    for item, state in zip(root_part_matches, ref_states)
+                    if state == ReferenceState.OWNER
+                ]
+                if len(own_matches) == 1:
+                    root_part_matches = own_matches
         if len(root_part_matches) > 1:
             raise CaxaError(
                 "整机零件 %s 同时挂在 %d 个产品下，无法唯一确定所属产品；"
@@ -1206,14 +1236,20 @@ class CaxaUploader:
                 machine, folder_name
             )
             if len(root_part_matches) > 1:
-                own_matches = [
-                    item for item in root_part_matches
-                    if not (
-                        item.get("matched_product_part") or {}
-                    ).get("reference")
+                ref_states = [
+                    parse_reference_state(
+                        (item.get("matched_product_part") or {}).get("reference")
+                    )
+                    for item in root_part_matches
                 ]
-                if len(own_matches) == 1:
-                    root_part_matches = own_matches
+                if ReferenceState.UNKNOWN not in ref_states:
+                    own_matches = [
+                        item
+                        for item, state in zip(root_part_matches, ref_states)
+                        if state == ReferenceState.OWNER
+                    ]
+                    if len(own_matches) == 1:
+                        root_part_matches = own_matches
             if len(root_part_matches) > 1:
                 raise CaxaError(
                     "整机零件 %s 同时挂在 %d 个产品下，无法唯一确定所属产品；"
@@ -1642,15 +1678,27 @@ class CaxaUploader:
             part = dict(part)
             part_id = int(part.get("object_id") or part.get("part_id"))
             info = self.part_info(part_id)
-            target_own_parents = [
-                row for row in info.get("parents") or []
-                if not bool(row.get("reference"))
-            ]
+            target_own_parents = []
+            for row in info.get("parents") or []:
+                ref_state = parse_reference_state(row.get("reference"))
+                if ref_state == ReferenceState.UNKNOWN:
+                    raise CaxaError(
+                        "02 半成品 %s 的归属/借用关系类型未知，无法确认归属" % machine,
+                        stage="half_product_reference_unknown",
+                    )
+                if ref_state == ReferenceState.OWNER:
+                    target_own_parents.append(row)
             own_parent_ids = own_part_parent_ids(part_id, info)
-            own_products = [
-                row for row in info.get("products") or []
-                if not bool(row.get("reference"))
-            ]
+            own_products = []
+            for row in info.get("products") or []:
+                ref_state = parse_reference_state(row.get("reference"))
+                if ref_state == ReferenceState.UNKNOWN:
+                    raise CaxaError(
+                        "02 半成品 %s 的归属/借用关系类型未知，无法确认归属" % machine,
+                        stage="half_product_reference_unknown",
+                    )
+                if ref_state == ReferenceState.OWNER:
+                    own_products.append(row)
             own_parent_count = max(
                 len(target_own_parents),
                 len(own_parent_ids),
@@ -1665,8 +1713,6 @@ class CaxaUploader:
             if not matching_parent:
                 parent_info = self.part_info(int(parent_part["object_id"]))
                 for link in parent_info.get("link_endpoints") or []:
-                    if bool(link.get("reference")):
-                        continue
                     role_a = link.get("roleA") or {}
                     role_b = link.get("roleB") or {}
                     ids = {
@@ -1674,8 +1720,15 @@ class CaxaUploader:
                         int(role_b.get("object_id") or 0),
                     }
                     if int(parent_part["object_id"]) in ids and part_id in ids:
-                        matching_parent = True
-                        break
+                        ref_state = parse_reference_state(link.get("reference"))
+                        if ref_state == ReferenceState.UNKNOWN:
+                            raise CaxaError(
+                                "02 半成品 %s 的归属/借用关系类型未知，无法确认归属" % machine,
+                                stage="half_product_reference_unknown",
+                            )
+                        if ref_state == ReferenceState.OWNER:
+                            matching_parent = True
+                            break
             if own_parent_count and not matching_parent:
                 raise CaxaError(
                     "02 半成品 %s 的归属上级不是最近的 %s，请先人工修正"
@@ -2740,17 +2793,8 @@ class CaxaUploader:
     # ---------- relations ----------
     @staticmethod
     def _as_bool(value):
-        """Never interpret the string 'false' as True."""
-        if value is None or value == "":
-            return None
-        if isinstance(value, str):
-            text = value.strip().lower()
-            if text in ("true", "1", "yes"):
-                return True
-            if text in ("false", "0", "no"):
-                return False
-            return None
-        return bool(value)
+        """Strictly parse a boolean/reference value into True, False, or None."""
+        return parse_optional_bool(value)
 
     def _find_endpoint_link(
         self,

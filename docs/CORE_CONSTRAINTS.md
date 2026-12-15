@@ -79,7 +79,11 @@ DesignTreeLoader、DesignTreeStore、PartReadPort/QueryService、helper 只读�
 2. 普通选择切换使用请求级 `CancellationToken`；只有会话所有者关闭/重建连接
    时才终止 helper。
 3. section single-flight 键至少包含账号、Part、session generation 和 section；
-   waiter 取消只解除自己的订阅，不影响其他订阅者。
+   waiter 取消只解除自己的订阅，不影响其他订阅者。`CancellationToken.on_cancel()`
+   必须返回幂等退订函数并在 waiter 结束或门控释放时卸载回调。当且仅当同一
+   single-flight 条目的全部订阅者都取消（`waiters == 0`）时，允许正在执行的当前
+   helper 命令自然完成，但必须在下一分页或下一 section 边界取消 `shared_token`
+   并终止共享任务；已标记放弃的条目不得再接收后续新订阅者，新请求须创建新条目。
 4. 文件大小补全、预取和后台刷新不得长期阻塞 basic、documents、locator 或
    children 等交互请求。调度需保留优先级和 aging。
 5. helper 瞬态失败重建后必须递增 session generation，旧缓存、旧 single-flight

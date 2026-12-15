@@ -162,6 +162,7 @@ class _PriorityCommandGate:
                 return
             self._waiters.append(ticket)
 
+        unsubscribe = None
         if token is not None:
             def _cancel_ticket() -> None:
                 with self._cond:
@@ -170,10 +171,10 @@ class _PriorityCommandGate:
                         self._waiters.remove(ticket)
                     self._cond.notify_all()
 
-            token.on_cancel(_cancel_ticket)
+            unsubscribe = token.on_cancel(_cancel_ticket)
 
-        with self._cond:
-            try:
+        try:
+            with self._cond:
                 while True:
                     if ticket.cancelled or (token is not None and token.is_cancelled):
                         raise QueryCancelledError("请求已取消")
@@ -184,9 +185,14 @@ class _PriorityCommandGate:
                         self._record_dispatch_locked(ticket)
                         return
                     self._cond.wait(timeout=0.05)
+        finally:
+            try:
+                if unsubscribe is not None:
+                    unsubscribe()
             finally:
-                if ticket in self._waiters:
-                    self._waiters.remove(ticket)
+                with self._cond:
+                    if ticket in self._waiters:
+                        self._waiters.remove(ticket)
 
     def _select_next_locked(self) -> _GateTicket | None:
         self._waiters = [t for t in self._waiters if not t.cancelled]
@@ -1129,7 +1135,9 @@ class CaxaQueryService:
             row["parent_id"] = int(row.get("parent_id") or 0)
             row["parent_identity"] = str(row.get("parent_identity") or "").strip()
             row["parent_name"] = str(row.get("parent_name") or "").strip()
-            row["reference"] = bool(row.get("reference"))
+            ref_state = parse_reference_state(row.get("reference"))
+            row["reference"] = parse_optional_bool(ref_state)
+            row["reference_state"] = ref_state.value
             parents.append(row)
         return parents
 

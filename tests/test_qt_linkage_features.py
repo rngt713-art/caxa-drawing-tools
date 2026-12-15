@@ -35,6 +35,7 @@ if HAS_PYSIDE6:
     from part_context import (
         FreshnessState,
         PartBasic,
+        PartSearchCandidate,
         ReadResult,
         ReadState,
         UpgradeDocumentRequest,
@@ -406,6 +407,23 @@ class TestUploadVersionAndPendingEvidence(unittest.TestCase, _IsolatedEnvMixin):
             def abort(self) -> None:
                 return None
 
+            def search_parts_read(self, query_text: str, *, limit: int = 100, token=None, priority=None):
+                return ReadResult(
+                    value=(
+                        PartSearchCandidate(
+                            part_id=301,
+                            identity="01.10.01.001",
+                            name="支架",
+                            class_id=1019,
+                        ),
+                    ),
+                    state=ReadState.LOADED,
+                    source="fake",
+                    complete=True,
+                    freshness=FreshnessState.FRESH,
+                    session_generation=self.session_generation,
+                )
+
             def part_basic_by_id(self, part_id: int, *, token=None, priority=None):
                 return ReadResult(
                     value=PartBasic(
@@ -421,6 +439,27 @@ class TestUploadVersionAndPendingEvidence(unittest.TestCase, _IsolatedEnvMixin):
                     session_generation=self.session_generation,
                 )
 
+            def part_products_read(self, part_id: int, *, token=None, priority=None):
+                return ReadResult(
+                    value=(),
+                    state=ReadState.EMPTY,
+                    source="fake",
+                    complete=True,
+                    freshness=FreshnessState.FRESH,
+                    session_generation=self.session_generation,
+                )
+
+            def part_children_read(self, part_id: int, *, cursor=None, token=None, priority=None):
+                return ReadResult(
+                    value=(),
+                    state=ReadState.EMPTY,
+                    source="fake",
+                    complete=True,
+                    freshness=FreshnessState.FRESH,
+                    session_generation=self.session_generation,
+                    has_more=False,
+                )
+
             def part_documents_read(self, part_id: int, *, token=None, priority=None):
                 return ReadResult(
                     value=tuple(self.documents(part_id)),
@@ -432,19 +471,7 @@ class TestUploadVersionAndPendingEvidence(unittest.TestCase, _IsolatedEnvMixin):
                 )
 
             def navigate(self, code: str) -> dict:
-                return {
-                    "part": {
-                        "object_id": 301,
-                        "identity": "01.10.01.001",
-                        "name": "支架",
-                        "class_id": 1019,
-                    },
-                    "products": [],
-                    "own_parents": [],
-                    "borrow_parents": [],
-                    "children": [],
-                    "warnings": [],
-                }
+                raise AssertionError("open_uploaded_version must not call service.navigate()")
 
             def documents(self, part_id: int) -> list[dict]:
                 return [
@@ -545,6 +572,60 @@ class TestUploadVersionAndPendingEvidence(unittest.TestCase, _IsolatedEnvMixin):
             warning.assert_called_once()
             self.assertIn("8901", page.status_label.text())
             self.assertEqual(downloaded_calls, [(9001, 5002)])
+        finally:
+            page.shutdown()
+            page.deleteLater()
+
+    def test_open_uploaded_version_fails_closed_on_ambiguous_search(self):
+        class _AmbiguousSearchService:
+            account_key = "127.0.0.1|8900|tester"
+            session_generation = 1
+
+            def connect(self, settings: dict) -> None:
+                return None
+
+            def close(self) -> None:
+                return None
+
+            def abort(self) -> None:
+                return None
+
+            def search_parts_read(self, query_text: str, *, limit: int = 100, token=None, priority=None):
+                return ReadResult(
+                    value=(
+                        PartSearchCandidate(part_id=301, identity="01.10.01.001", name="支架A"),
+                        PartSearchCandidate(part_id=302, identity="01.10.01.001", name="支架B"),
+                    ),
+                    state=ReadState.LOADED,
+                    source="fake",
+                    complete=True,
+                    freshness=FreshnessState.FRESH,
+                    session_generation=self.session_generation,
+                )
+
+            def navigate(self, code: str) -> dict:
+                raise AssertionError("open_uploaded_version must not call service.navigate()")
+
+        page = QtQueryPage(service_factory=lambda: _AmbiguousSearchService())
+        page._fixture_mode = False
+        page.reuse_check.setChecked(False)
+        page.query_ip_edit.setText("127.0.0.1")
+        page.query_port_edit.setText("8900")
+        page.query_user_edit.setText("tester")
+        try:
+            with patch("qt_ui.query_page.QMessageBox.warning") as warning:
+                page.open_uploaded_version(
+                    {
+                        "code": "01.10.01.001",
+                        "part_code": "01.10.01.001",
+                        "drawing_id": 9001,
+                        "class_id": 1002,
+                        "iterator_no": "a.1",
+                    }
+                )
+                ok = _wait_until(self.app, lambda: warning.called, timeout=3.0)
+            self.assertTrue(ok)
+            self.assertIn("匹配到多个零件", str(warning.call_args[0][2]))
         finally:
             page.shutdown()
             page.deleteLater()

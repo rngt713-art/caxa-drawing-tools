@@ -1318,6 +1318,80 @@ class UploadDesignTreeRegressionTests(unittest.TestCase):
             )
         )
 
+    def test_planned_machine_child_attaches_without_product_node_id_and_cache_rejects_borrow_unknown(self):
+        self._seed_parts()
+        other_prod_nid = design_tree.product_node_id(102, self.other_folder)
+        self.panel.sync_planned_nodes(
+            [
+                {
+                    "code": "03.OTHER.NEW",
+                    "name": "整机新品",
+                    "kind": "machine_drawing",
+                    "prechecked": True,
+                    "series_product_exists": True,
+                    "series_product_part_exists": False,
+                }
+            ],
+            [],
+            None,
+            {
+                "machine_products": [
+                    {
+                        "code": "03.OTHER.NEW",
+                        "exists": True,
+                        "part_exists": False,
+                        "product_id": 102,
+                        "folder": self.other_folder,
+                        "folder_exists": True,
+                    }
+                ]
+            },
+        )
+        self.panel._expand_node_preserving_others(other_prod_nid)
+        prod_item = self.panel._nodes.get(other_prod_nid)
+        self.assertIsNotNone(prod_item)
+        child_rows = [
+            prod_item.child(i).data(0, Qt.ItemDataRole.UserRole)
+            for i in range(prod_item.childCount())
+        ]
+        self.assertTrue(
+            any(
+                isinstance(r, dict)
+                and r.get("planned")
+                and r.get("identity") == "03.OTHER.NEW"
+                for r in child_rows
+            )
+        )
+
+        # BORROW and UNKNOWN ancestors must be rejected by check_fresh_cached_target / find_unique_owner_part_node
+        prod_nid = design_tree.product_node_id(101, self.folder)
+        self.cache.upsert_path_skeleton(
+            folder_path=self.folder,
+            product={
+                "product_id": 101,
+                "identity": "03.P101",
+                "name": "测试产品",
+            },
+            chain_nodes=[
+                {"object_id": self.root_part_id, "identity": self.machine, "name": "整机", "link_id": 1, "link_class_id": 1012},
+                {"object_id": 9901, "identity": "01.BRW.1", "name": "借用节点"},
+                {"object_id": 9902, "identity": "01.UNK.1", "name": "未知节点"},
+            ],
+            edges=[
+                PathEdge("product", 101, "part", self.root_part_id, ReferenceState.OWNER, link_id=1, link_class_id=1012),
+                PathEdge("part", self.root_part_id, "part", 9901, ReferenceState.BORROW, link_id=91, link_class_id=1037),
+                PathEdge("part", self.root_part_id, "part", 9902, ReferenceState.UNKNOWN, link_id=92, link_class_id=1037),
+            ],
+            account_key=self.cache.account_key,
+            cache_path=str(self.cache.path),
+        )
+        self.assertIsNone(self.cache.find_unique_owner_part_node("01.BRW.1"))
+        self.assertIsNone(self.cache.find_unique_owner_part_node("01.UNK.1"))
+        ok_b, *_ = self.cache.check_fresh_cached_target(intent="owner", part_id=9901, code="01.BRW.1")
+        ok_u, *_ = self.cache.check_fresh_cached_target(intent="owner", part_id=9902, code="01.UNK.1")
+        self.assertFalse(ok_b)
+        self.assertFalse(ok_u)
+
 
 if __name__ == "__main__":
     unittest.main()

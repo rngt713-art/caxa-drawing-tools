@@ -5,13 +5,18 @@ from __future__ import annotations
 from collections import OrderedDict
 from dataclasses import dataclass, field, replace
 from enum import Enum, IntEnum
-import math
 import re
 import threading
 import time
-from typing import Any, Generic, Iterable, Protocol, TypeVar
+from typing import Any, Callable, Generic, Iterable, Protocol, TypeVar
 import unicodedata
 import uuid
+
+from reference_state import (
+    ReferenceState,
+    parse_optional_bool,
+    parse_reference_state,
+)
 
 
 T = TypeVar("T")
@@ -33,12 +38,6 @@ _DRAWING_EXTENSION_RE = re.compile(
     r"\.(?:pdf|exb|dwg|dxf|docx?|xlsx?)$",
     re.IGNORECASE,
 )
-
-
-class ReferenceState(str, Enum):
-    OWNER = "owner"
-    BORROW = "borrow"
-    UNKNOWN = "unknown"
 
 
 class ReadState(str, Enum):
@@ -153,50 +152,6 @@ def canonical_account_key(settings_or_key: dict | str | None) -> str:
     return "%s|%s|%s" % (ip, port, user)
 
 
-def parse_reference_state(raw: Any) -> ReferenceState:
-    """Strictly parse a CAXA relation reference flag into three states."""
-    if isinstance(raw, ReferenceState):
-        return raw
-    if raw is None:
-        return ReferenceState.UNKNOWN
-    if isinstance(raw, bool):
-        return ReferenceState.BORROW if raw else ReferenceState.OWNER
-    if isinstance(raw, int):
-        if raw == 0:
-            return ReferenceState.OWNER
-        if raw == 1:
-            return ReferenceState.BORROW
-        return ReferenceState.UNKNOWN
-    if isinstance(raw, float):
-        if not math.isfinite(raw):
-            return ReferenceState.UNKNOWN
-        if raw == 0.0:
-            return ReferenceState.OWNER
-        if raw == 1.0:
-            return ReferenceState.BORROW
-        return ReferenceState.UNKNOWN
-    if isinstance(raw, str):
-        text = raw.strip().casefold()
-        if not text:
-            return ReferenceState.UNKNOWN
-        if text in ("false", "no", "n", "0", "否", "owner"):
-            return ReferenceState.OWNER
-        if text in ("true", "yes", "y", "1", "是", "borrow"):
-            return ReferenceState.BORROW
-        return ReferenceState.UNKNOWN
-    return ReferenceState.UNKNOWN
-
-
-def parse_optional_bool(raw: Any) -> bool | None:
-    """Convert strict ReferenceState to bool or None when unknown."""
-    state = parse_reference_state(raw)
-    if state == ReferenceState.OWNER:
-        return False
-    if state == ReferenceState.BORROW:
-        return True
-    return None
-
-
 def normalize_query_input(value: Any) -> dict[str, Any]:
     """Extract a drawing code from a filename or free-form search query."""
     raw = _text(value)
@@ -242,19 +197,25 @@ class CancellationToken:
     def __init__(self) -> None:
         self._cancelled = False
         self._lock = threading.Lock()
-        self._callbacks: list[Any] = []
+        self._callbacks: dict[int, Callable[[], None]] = {}
+        self._next_callback_id = 0
 
     @property
     def is_cancelled(self) -> bool:
         with self._lock:
             return self._cancelled
 
+    @property
+    def callback_count(self) -> int:
+        with self._lock:
+            return len(self._callbacks)
+
     def cancel(self) -> None:
         with self._lock:
             if self._cancelled:
                 return
             self._cancelled = True
-            callbacks = list(self._callbacks)
+            callbacks = list(self._callbacks.values())
             self._callbacks.clear()
         for callback in callbacks:
             try:
@@ -266,18 +227,30 @@ class CancellationToken:
         if self.is_cancelled:
             raise RequestCancelledError("请求已取消")
 
-    def on_cancel(self, callback) -> None:
+    def on_cancel(self, callback: Callable[[], None]) -> Callable[[], None]:
         run_now = False
+        cb_id: int | None = None
         with self._lock:
             if self._cancelled:
                 run_now = True
             else:
-                self._callbacks.append(callback)
+                self._next_callback_id += 1
+                cb_id = self._next_callback_id
+                self._callbacks[cb_id] = callback
         if run_now:
             try:
                 callback()
             except Exception:
                 pass
+            return lambda: None
+
+        def _unsubscribe() -> None:
+            if cb_id is None:
+                return
+            with self._lock:
+                self._callbacks.pop(cb_id, None)
+
+        return _unsubscribe
 
 
 @dataclass(frozen=True)
@@ -792,10 +765,10 @@ class _SingleFlightEntry:
     def __init__(self, key: tuple[Any, ...], sequence: int) -> None:
         self.key = key
         self.sequence = sequence
-        self.lock = threading.Lock()
         self.event = threading.Event()
         self.waiters = 0
         self.started = False
+        self.abandoned = False
         self.result: ReadResult[Any] | None = None
         self.shared_token = CancellationToken()
 
@@ -1154,108 +1127,126 @@ class PartContextResolver:
 
         is_leader = False
         with self._lock:
-            entry = self._inflight.get(sf_key)
-            if entry is None:
+            existing = self._inflight.get(sf_key)
+            if (
+                existing is not None
+                and not existing.abandoned
+                and not existing.shared_token.is_cancelled
+            ):
+                entry = existing
+            else:
                 self._sequence += 1
                 entry = _SingleFlightEntry(sf_key, self._sequence)
                 self._inflight[sf_key] = entry
                 self._latest_cache_sequence[cache_key] = entry.sequence
                 is_leader = True
-            with entry.lock:
-                entry.waiters += 1
+            entry.waiters += 1
 
-        # Waiter cancellation only detaches this subscriber; shared execution
-        # stops early only if all subscribers drop before starting.
+        # Waiter cancellation detaches this subscriber; once all subscribers
+        # drop (waiters == 0), shared_token is cancelled so pagination or next
+        # sections stop cleanly while allowing a fresh entry for new callers.
         cancelled_self = False
-        if token is not None:
+        detached = False
 
-            def _on_waiter_cancel():
-                nonlocal cancelled_self
-                cancelled_self = True
-                should_cancel_entry = False
-                with entry.lock:
-                    entry.waiters = max(0, entry.waiters - 1)
-                    if entry.waiters == 0 and not entry.started:
-                        should_cancel_entry = True
-                if should_cancel_entry:
-                    entry.shared_token.cancel()
-
-            token.on_cancel(_on_waiter_cancel)
-
-        if is_leader:
-            try:
-                with entry.lock:
-                    if entry.shared_token.is_cancelled:
-                        entry.result = ReadResult(
-                            state=ReadState.CANCELLED,
-                            errors=("请求已取消",),
-                            session_generation=sess_gen,
-                        )
-                    else:
-                        entry.started = True
-                if entry.result is None:
-                    result = self._compute_section(
-                        part_id=part_id,
-                        section_name=section_name,
-                        expected_identity=expected_identity,
-                        hints=hints,
-                        ctx=ctx,
-                        token=entry.shared_token,
-                        priority=priority,
-                    )
-                    entry.result = result
-                    now_acct, now_gen = self._current_scope()
-                    if (
-                        result.state in (ReadState.LOADED, ReadState.EMPTY)
-                        and result.complete
-                        and result.freshness != FreshnessState.STALE
-                        and now_acct == acct
-                        and now_gen == sess_gen
-                    ):
-                        with self._lock:
-                            if (
-                                self._latest_cache_sequence.get(cache_key)
-                                == entry.sequence
-                            ):
-                                self._store_section_cache_locked(cache_key, result)
-            except Exception as exc:
-                entry.result = ReadResult(
-                    state=ReadState.ERROR,
-                    errors=(str(exc),),
-                    session_generation=self._current_scope()[1],
-                )
-            finally:
-                with self._lock:
+        def _detach_waiter(*, cancelled: bool) -> None:
+            nonlocal detached
+            should_cancel_shared = False
+            with self._lock:
+                if detached:
+                    return
+                detached = True
+                entry.waiters = max(0, entry.waiters - 1)
+                if cancelled and entry.waiters == 0:
+                    entry.abandoned = True
                     if self._inflight.get(sf_key) is entry:
                         self._inflight.pop(sf_key, None)
-                entry.event.set()
-        else:
-            while not entry.event.is_set():
-                if token is not None and token.is_cancelled:
-                    return ReadResult(
-                        state=ReadState.CANCELLED,
-                        errors=("请求已取消",),
+                    should_cancel_shared = True
+            if should_cancel_shared:
+                entry.shared_token.cancel()
+
+        unsubscribe: Callable[[], None] | None = None
+        if token is not None:
+
+            def _on_waiter_cancel() -> None:
+                nonlocal cancelled_self
+                cancelled_self = True
+                _detach_waiter(cancelled=True)
+
+            unsubscribe = token.on_cancel(_on_waiter_cancel)
+
+        try:
+            if is_leader:
+                try:
+                    with self._lock:
+                        if entry.shared_token.is_cancelled:
+                            entry.result = ReadResult(
+                                state=ReadState.CANCELLED,
+                                errors=("请求已取消",),
+                                session_generation=sess_gen,
+                            )
+                        else:
+                            entry.started = True
+                    if entry.result is None:
+                        result = self._compute_section(
+                            part_id=part_id,
+                            section_name=section_name,
+                            expected_identity=expected_identity,
+                            hints=hints,
+                            ctx=ctx,
+                            token=entry.shared_token,
+                            priority=priority,
+                        )
+                        entry.result = result
+                        now_acct, now_gen = self._current_scope()
+                        if (
+                            result.state in (ReadState.LOADED, ReadState.EMPTY)
+                            and result.complete
+                            and result.freshness != FreshnessState.STALE
+                            and now_acct == acct
+                            and now_gen == sess_gen
+                        ):
+                            with self._lock:
+                                if (
+                                    self._latest_cache_sequence.get(cache_key)
+                                    == entry.sequence
+                                ):
+                                    self._store_section_cache_locked(cache_key, result)
+                except Exception as exc:
+                    entry.result = ReadResult(
+                        state=ReadState.ERROR,
+                        errors=(str(exc),),
                         session_generation=self._current_scope()[1],
                     )
-                entry.event.wait(0.02)
+                finally:
+                    with self._lock:
+                        if self._inflight.get(sf_key) is entry:
+                            self._inflight.pop(sf_key, None)
+                    entry.event.set()
+            else:
+                while not entry.event.is_set():
+                    if (token is not None and token.is_cancelled) or cancelled_self:
+                        return ReadResult(
+                            state=ReadState.CANCELLED,
+                            errors=("请求已取消",),
+                            session_generation=self._current_scope()[1],
+                        )
+                    entry.event.wait(0.02)
 
-        if (token is not None and token.is_cancelled) or cancelled_self:
-            return ReadResult(
-                state=ReadState.CANCELLED,
-                errors=("请求已取消",),
+            if (token is not None and token.is_cancelled) or cancelled_self:
+                return ReadResult(
+                    state=ReadState.CANCELLED,
+                    errors=("请求已取消",),
+                    session_generation=self._current_scope()[1],
+                )
+            return entry.result or ReadResult(
+                state=ReadState.ERROR,
+                errors=("未知读取状态",),
                 session_generation=self._current_scope()[1],
             )
-        if not is_leader:
-            with entry.lock:
-                entry.waiters = max(0, entry.waiters - 1)
-        elif token is None:
-            with entry.lock:
-                entry.waiters = max(0, entry.waiters - 1)
-        return entry.result or ReadResult(
-            state=ReadState.ERROR,
-            errors=("未知读取状态",),
-            session_generation=self._current_scope()[1],
-        )
+        finally:
+            if unsubscribe is not None:
+                unsubscribe()
+            _detach_waiter(cancelled=False)
 
     def _compute_section(
         self,
@@ -1562,6 +1553,13 @@ class PartContextResolver:
                     path_state = PathState.NOT_FOUND
                     break
                 for prod in cur_products:
+                    if token.is_cancelled:
+                        return ReadResult(
+                            value=OwnerChainEvidence(path_state=PathState.CANCELLED),
+                            state=ReadState.CANCELLED,
+                            errors=("请求已取消",),
+                            session_generation=self._current_scope()[1],
+                        )
                     if not any(p.product_id == prod.product_id for p in discovered_products):
                         discovered_products.append(prod)
                     root_res = self._port.product_root_parts_read(

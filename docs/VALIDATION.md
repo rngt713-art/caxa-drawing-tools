@@ -364,3 +364,20 @@ skip scope_denied(... upload=True,auto=False,allow_dup=False)
 - preview.50 已构建并通过 12 秒离屏启动冒烟：
   - EXE SHA-256 `3412dc79e52d0b6ff3a4a7ecb18d303235cb696b2ef05aa0852cdbdc545b692d`
   - ZIP SHA-256 `ac05aa452825056c18013d317c3d6ab8526de9d12004a08dc3bb3a0b5fa8cfc0`
+
+## 15. 2026-12-15 P0/P1 架构审查遗留项修复与 AST 守卫（F-01 至 F-05）
+
+依据 [`2026-12-15_Caxa_Qt6_架构审查与分级修复排期_校正版.md`](archive/review/2026-12-15_Caxa_Qt6_架构审查与分级修复排期_校正版.md)，完成 P0/P1 全部 5 项遗留问题修复（`caxa_helper.cs` 与 `TaskJournal` 持久化等级均未改动）：
+
+- **F-01（三态 `reference` 防退化）**：新增零依赖 [`app/reference_state.py`](../app/reference_state.py) 并在 `part_context.py` 重导出；清理 `uploader.py`、`upload_core.py`、`query_service.py`、`query_logic.py` 和 `DesignTreeCache._row_to_node()` 中的 `bool(reference)` 退化，遇到 `UNKNOWN` 时写边界（`own_part_parent_ids`、02 半成品检查、多 Product 总装件消歧）严格 fail-closed，`DesignTreeCache` 与 Qt 展示明确区分 `"未知"`（`reference=None`）。
+- **F-02（取消回调与 single-flight 语义）**：`CancellationToken.on_cancel()` 返回幂等退订函数并新增 `callback_count` 观测；`_PriorityCommandGate.acquire()` 与 `PartContextResolver._resolve_single_flight()` 在 `finally` 中强制退订并释放 waiter；统一锁管理 `waiters` 与 `abandoned`，确认全部订阅者取消（`waiters == 0`）后停止后续分页/section，且后续新请求不加入已放弃条目。
+- **F-03（短连接 SQLite 设置）**：`DesignTreeCache._connect()` 每次建连均显式设置 `PRAGMA synchronous=NORMAL` 和 `PRAGMA temp_store=MEMORY`；`TaskJournal` 保持默认完整落盘。
+- **F-04（Qt 页面边界封堵）**：在 `DesignTreeCache` 下沉窄查询接口；`UploadDesignTreePanel` 移除 `design_tree.product_node_id` 与 `_normalize_folder_path` 穿透；`QtQueryPage.open_uploaded_version()` 统一经由 `PartContextResolver.search()` + `resolve()` 解析，移除 `service.navigate()` / `service.documents()` 兼容路径。
+- **F-05（AST 架构守卫）**：新增 [`tests/test_architecture_guards.py`](../tests/test_architecture_guards.py)（纯 AST 检测并附带合成负样本自测）。
+
+验证结果（全部在最终代码改动后执行）：
+
+- `python -m compileall -q app tests` 与 `git diff --check` 通过；
+- 全量离线单元测试 `python -m unittest discover -s tests -q`：**`477` 项通过（`skipped=2`）**；
+- 4 套外部验收脚本（`tests/run_external_acceptance.py`）：**`79` 项全部通过**（`independent_acceptance.py` 19、`boundary_acceptance.py` 9、`ui_acceptance.py` 49、`process_only_ui_acceptance.py` 2）；
+- Qt 离屏启动冒烟（`QT_QPA_PLATFORM=offscreen` 实例化并正常关闭 `MainWindow`）通过（`CAXA 图纸工具 v1.4.0`）。

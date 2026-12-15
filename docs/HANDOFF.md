@@ -19,7 +19,13 @@
   `DesignTreeLocator.locate()` 入口、搜索 `PartContext` 复用、空缓存逐级加载
   ProductFolder 对象缓存、顶层 canonical folder 重解析，以及预检/上传的
   有界 Product 复核、目标 Product 目录窄解析和单边关系窄查询。
-- **2026-12-15 已有原件仅升版修复（代码已合入，待重建现场包）**：
+- **2026-12-15 P0/P1 架构审查遗留项修复（F-01 至 F-05，代码已合入，待重建现场包复测）**：
+  - **F-01 三态 `reference` 防退化**：抽离零依赖 [`app/reference_state.py`](../app/reference_state.py)，彻底清除 `uploader.py`、`upload_core.py`、`query_service.py`、`query_logic.py` 和 `DesignTreeCache._row_to_node()` 中的 `bool(reference)` 折叠，`UNKNOWN` 在归属判定和 02 半成品校验上严格 fail-closed，缓存节点保留 `"reference": None`。
+  - **F-02 `CancellationToken` 与 single-flight 收口**：`on_cancel()` 返回幂等退订函数并在 `_PriorityCommandGate.acquire()` 与 `_resolve_single_flight()` `finally` 块强制退订；统一锁管理 `waiters` 与 `abandoned` 标记，全部订阅者取消（`waiters == 0`）后停止后续分页/section，后续新请求新建条目而不加入已放弃任务。
+  - **F-03 `DesignTreeCache` 短连接 PRAGMA 修复**：在 `_connect()` 中为每条连接设置 `PRAGMA synchronous=NORMAL` 和 `PRAGMA temp_store=MEMORY`；`TaskJournal` 保持严格持久化不变。
+  - **F-04 Qt 页面边界封堵**：`DesignTreeCache` 新增窄查询方法（`find_fresh_product_node`、`find_unique_owner_part_node`、`has_fresh_owner_part_node`、`check_fresh_cached_target`）；`UploadDesignTreePanel` 改用 `part_context.normalize_folder_path` 与本地 UI 计划键，移除 `design_tree._normalize_folder_path` 与 `product_node_id` 穿透；`QtQueryPage.open_uploaded_version()` 彻底移除 `service.navigate()` / `service.documents()` 兼容分支，统一走 `PartContextResolver.search()` + `resolve()`。
+  - **F-05 AST 架构守卫**：新增 [`tests/test_architecture_guards.py`](../tests/test_architecture_guards.py) 强制校验核心模块不反向依赖 UI、Qt 页面不穿透私有/节点 ID/`navigate` 边界、写与状态链路不将 `reference` 交给 `bool()`。
+- **2026-12-15 已有原件仅升版修复（F-00，代码已合入，待重建现场包）**：
   - 诊断任务 `T20261215160748-bac63c` 中 `01.59.OV.03-01/-07` 的 PDF 已写入
     `b.2`，但预检读到的已有 `own` 关系在 UI 合并和 bundle 归一化时丢失；
     上传执行又在实时关系复核前重算 `upgrade_only`，随后把 `existing_original`
@@ -58,9 +64,9 @@
 
 ## 当前验证与工件
 
-- 最新离线基线：`456` 项单元测试（`skipped=2`）、`4` 套外部验收共 `79` 项、
-  `compileall` 通过；preview.50 已包含目标 Product 目录窄解析、关系窄查询和
-  预检父级锚点复用。
+- 最新离线基线：`477` 项单元测试（`skipped=2`，含 F-01..F-05 新增回归与 AST 架构守卫）、
+  `4` 套外部验收共 `79` 项、`compileall`、`git diff --check` 与 Qt 离屏启动冒烟全部通过；
+  工作机现场测试包需基于最新代码重新打包（`preview.50` 早于 F-00..F-05）。
 - helper 源码 SHA-256：
   `0eaebb147761ccce949d3f21f273fc46d9766d6fc038cb117d22903456aab794`
 - helper EXE SHA-256：

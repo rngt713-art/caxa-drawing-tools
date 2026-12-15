@@ -297,6 +297,24 @@ class DesignTreeStore(Protocol):
         session_generation: int = 0,
         source: str = "",
     ) -> str: ...
+    def find_fresh_product_node(
+        self, product_id: int, folder_path: str
+    ) -> dict | None: ...
+    def find_unique_owner_part_node(
+        self, identity: str, *, fresh_only: bool = False
+    ) -> dict | None: ...
+    def has_fresh_owner_part_node(
+        self, part_id: int, *, expected_identity: str = ""
+    ) -> bool: ...
+    def check_fresh_cached_target(
+        self,
+        *,
+        intent: str,
+        part_id: int = 0,
+        code: str = "",
+        product_id: int = 0,
+        folder_path: str = "",
+    ) -> tuple[bool, int, int, str]: ...
     def mark_stale_for_write(
         self,
         part_identities: Iterable[str] = (),
@@ -323,6 +341,8 @@ class DesignTreeCache:
         )
         connection.row_factory = sqlite3.Row
         connection.execute("PRAGMA busy_timeout=15000")
+        connection.execute("PRAGMA synchronous=NORMAL")
+        connection.execute("PRAGMA temp_store=MEMORY")
         return connection
 
     @contextmanager
@@ -549,11 +569,7 @@ class DesignTreeCache:
         ref_state = (
             parse_reference_state(row["reference_state"])
             if "reference_state" in keys
-            else (
-                ReferenceState.BORROW
-                if bool(row["reference"])
-                else ReferenceState.OWNER
-            )
+            else parse_reference_state(row["reference"])
         )
         return {
             "node_id": row["node_id"],
@@ -565,9 +581,7 @@ class DesignTreeCache:
             "display_path": str(row["display_path"] or "")
             if "display_path" in keys
             else "",
-            "reference": parse_optional_bool(ref_state)
-            if ref_state != ReferenceState.UNKNOWN
-            else bool(row["reference"]),
+            "reference": parse_optional_bool(ref_state),
             "reference_state": ref_state.value,
             "link_id": int(row["link_id"] or 0) if "link_id" in keys else 0,
             "link_class_id": int(row["link_class_id"] or 0)
@@ -2625,6 +2639,124 @@ class DesignTreeCache:
                     "part_node_id": "",
                 }
         return None
+
+    @staticmethod
+    def _is_owner_chain_from_root(ancestors: list[dict]) -> bool:
+        if not ancestors or ancestors[0].get("node_id") != ROOT_NODE_ID:
+            return False
+        for ancestor in ancestors:
+            if ancestor.get("kind") != "part":
+                continue
+            ref_state = parse_reference_state(ancestor.get("reference_state"))
+            if ref_state != ReferenceState.OWNER:
+                return False
+        return True
+
+    def _find_owner_part_matches(
+        self, identity: str, *, fresh_only: bool = False
+    ) -> list[dict]:
+        norm = _text(identity)
+        if not norm:
+            return []
+        matches: list[dict] = []
+        with self.batch():
+            for candidate in self.find_parts_by_identity(norm):
+                if fresh_only and candidate.get("freshness") != "fresh":
+                    continue
+                ancestors = self.ancestor_path(str(candidate.get("node_id") or ""))
+                if self._is_owner_chain_from_root(ancestors):
+                    matches.append(candidate)
+        return matches
+
+    def find_fresh_product_node(
+        self, product_id: int, folder_path: str
+    ) -> dict | None:
+        """Return a fresh cached Product node if reachable under folder_path."""
+        pid = int(product_id or 0)
+        fpath = _normalize_folder_path(folder_path)
+        if pid <= 0 or not fpath:
+            return None
+        with self.batch():
+            if not self.folder_path_exists(fpath):
+                return None
+            node = self.node(product_node_id(pid, fpath))
+            if node is not None and node.get("freshness") == "fresh":
+                return node
+        return None
+
+    def find_unique_owner_part_node(
+        self, identity: str, *, fresh_only: bool = False
+    ) -> dict | None:
+        """Return the unique cached owner-chain Part node for identity, else None."""
+        matches = self._find_owner_part_matches(identity, fresh_only=fresh_only)
+        return matches[0] if len(matches) == 1 else None
+
+    def has_fresh_owner_part_node(
+        self, part_id: int, *, expected_identity: str = ""
+    ) -> bool:
+        """Return True if part_id has a fresh cached node reachable via owner edges."""
+        pid = int(part_id or 0)
+        if pid <= 0:
+            return False
+        expected_cf = _text(expected_identity).casefold()
+        with self.batch():
+            for row in self.find_part_nodes(pid):
+                if row.get("freshness") != "fresh":
+                    continue
+                if expected_cf and _text(row.get("identity")).casefold() != expected_cf:
+                    continue
+                ancestors = self.ancestor_path(str(row.get("node_id") or ""))
+                if self._is_owner_chain_from_root(ancestors):
+                    return True
+        return False
+
+    def check_fresh_cached_target(
+        self,
+        *,
+        intent: str,
+        part_id: int = 0,
+        code: str = "",
+        product_id: int = 0,
+        folder_path: str = "",
+    ) -> tuple[bool, int, int, str]:
+        """Return (can_resolve_from_fresh_cache, part_id, product_id, folder_path)."""
+        intent_val = str(intent or "").strip().casefold()
+        norm_folder = _normalize_folder_path(folder_path)
+        if intent_val == "folder":
+            return (
+                bool(norm_folder and self.folder_path_exists(norm_folder)),
+                0,
+                0,
+                norm_folder,
+            )
+        if intent_val == "product":
+            pid = int(product_id or 0)
+            fpath = norm_folder
+            if (pid <= 0 or not fpath) and code:
+                prod = self.find_cached_product_for_machine(code)
+                if prod:
+                    pid = pid or int(prod.get("product_id") or 0)
+                    fpath = fpath or _normalize_folder_path(prod.get("folder_path"))
+            pnode = self.find_fresh_product_node(pid, fpath)
+            if pnode is not None:
+                return (True, 0, pid, fpath)
+            return (False, 0, pid, fpath)
+
+        target_pid = int(part_id or 0)
+        if target_pid <= 0 and code:
+            matches = self._find_owner_part_matches(code, fresh_only=True)
+            fresh_ids = {
+                int(row.get("object_id") or 0)
+                for row in matches
+                if int(row.get("object_id") or 0) > 0
+            }
+            if len(fresh_ids) == 1:
+                target_pid = next(iter(fresh_ids))
+        if target_pid > 0 and self.has_fresh_owner_part_node(
+            target_pid, expected_identity=code
+        ):
+            return (True, target_pid, int(product_id or 0), norm_folder)
+        return (False, target_pid, int(product_id or 0), norm_folder)
 
     def mark_stale_for_write(
         self,

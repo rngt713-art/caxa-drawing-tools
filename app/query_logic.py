@@ -527,7 +527,11 @@ def is_process_borrow_target_part(part: dict) -> bool:
 
 def document_relation_color(document: dict) -> str:
     """Use the same own/borrow colors as the read-only design tree."""
-    return "#9a5b13" if bool(document.get("reference")) else "#1d6f42"
+    return (
+        "#9a5b13"
+        if parse_reference_state(document.get("reference")) == ReferenceState.BORROW
+        else "#1d6f42"
+    )
 
 
 def template_label(value) -> str:
