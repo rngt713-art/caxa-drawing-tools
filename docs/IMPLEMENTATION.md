@@ -438,6 +438,14 @@ app/
 - `01.*` 零件出现同一系列借用时生成提醒；借用父级是子件图号前缀时使用更强
   的“更宽图号前缀”说明。提醒不改变自动关系，也不阻止上传，操作员仍需通过
   关系行人工确认或勘误。
+- 对既不在本批、也没有显式 own relation 的新组件，预检调用
+  `resolve_planned_parent_anchors()`：按最近图号候选从 `DesignTreeCache`
+  查唯一父级 Part，再以 `part_basic_by_id` 复核 live identity，把
+  `planned_parent_code`、`planned_parent_part_id`、名称和来源写回 item。
+- 上传页设计树 overlay 与上传清单都使用同一 planned parent 字段；上传执行
+  通过 `explicit_parent_id` 直接复用已复核 Part ID，不再按短图号运行
+  `query_parts`。锚点身份失效时以 `resolve_parent_anchor` 阻断；人工修改
+  item 或切换到不同 own relation 时清除旧锚点，必须重新预检。
 - 该汇总只读取本地规范化后的 `relations`，不产生额外 CAXA 查询。
 
 ## 12. 工艺文档 `-EN` 与人工机型覆盖

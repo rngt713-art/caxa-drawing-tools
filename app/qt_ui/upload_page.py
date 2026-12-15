@@ -1159,6 +1159,17 @@ class QtUploadPage(QWidget):
             item["borrow"] = bool(borrow_parent)
             item["borrow_to"] = borrow_parent
             item["parent_code"] = own_parent
+            planned_parent = drawing_bundle.normalize_code(
+                item.get("planned_parent_code")
+            )
+            if own_parent and planned_parent and own_parent != planned_parent:
+                for key in (
+                    "planned_parent_code",
+                    "planned_parent_part_id",
+                    "planned_parent_name",
+                    "planned_parent_source",
+                ):
+                    item.pop(key, None)
             status = str(item.get("status") or "")
             if item["borrow"] and status in ("", "待上传"):
                 item["status"] = "待上传（次级条目）"

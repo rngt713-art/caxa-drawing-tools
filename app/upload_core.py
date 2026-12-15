@@ -1837,23 +1837,56 @@ def upload_bundle(manifest: dict, account: dict, *, on_duplicate: str = "append_
                 }),
             )
             try:
+                rel = own_relation_by_child.get(code) or {}
+                relation_type = str(rel.get("link_type") or "")
                 explicit_parent = own_parent_map.get(code) or drawing_bundle.normalize_code(
                     item.get("parent_code")
                 )
-                rel = own_relation_by_child.get(code) or {}
-                result = uploader.upload_item(
-                    item,
-                    batch_codes,
-                    on_machine_missing=None,
-                    explicit_parent=explicit_parent,
-                    relation_type=str(rel.get("link_type") or ""),
-                    series_product_name=str(
+                explicit_parent_id = 0
+                planned_parent = drawing_bundle.normalize_code(
+                    item.get("planned_parent_code")
+                )
+                planned_parent_id = int(
+                    item.get("planned_parent_part_id") or 0
+                )
+                if (
+                    not explicit_parent
+                    and planned_parent
+                    and relation_type != "borrow"
+                ):
+                    explicit_parent = planned_parent
+                if (
+                    explicit_parent
+                    and planned_parent
+                    and explicit_parent == planned_parent
+                ):
+                    explicit_parent_id = planned_parent_id
+                upload_kwargs = {
+                    "on_machine_missing": None,
+                    "explicit_parent": explicit_parent,
+                    "relation_type": relation_type,
+                    "series_product_name": str(
                         item.get("series_product_name") or ""
                     ).strip(),
-                    series_product_folder=str(
+                    "series_product_folder": str(
                         item.get("series_product_folder") or ""
                     ).strip(),
-                )
+                }
+                try:
+                    result = uploader.upload_item(
+                        item,
+                        batch_codes,
+                        explicit_parent_id=explicit_parent_id,
+                        **upload_kwargs,
+                    )
+                except TypeError as exc:
+                    if "explicit_parent_id" not in str(exc):
+                        raise
+                    result = uploader.upload_item(
+                        item,
+                        batch_codes,
+                        **upload_kwargs,
+                    )
                 class_id = result.get("class_id")
                 item["status"] = ITEM_DONE
                 item["target"] = result.get("target", "")
@@ -2662,6 +2695,141 @@ def _find_machine_product_with_cache(
     )
 
 
+def resolve_planned_parent_anchors(
+    uploader,
+    design_cache: design_tree.DesignTreeCache | None,
+    items: list[dict],
+    relations: list[dict],
+    existing_original_codes: set[str] | None = None,
+) -> list[dict]:
+    """Persist the parent Part used by precheck for new component drawings.
+
+    The upload tree and design tree must execute the same parent decision.
+    Resolve the nearest existing code parent once during precheck, verify the
+    cached Part through the narrow live identity read, and write the anchor
+    back to the item so upload_item does not repeat short-code EAP searches.
+    """
+    existing = {
+        drawing_bundle.normalize_code(code)
+        for code in (existing_original_codes or ())
+        if drawing_bundle.normalize_code(code)
+    }
+    batch_codes = {
+        drawing_bundle.normalize_code(item.get("code"))
+        for item in items or ()
+        if drawing_bundle.normalize_code(item.get("code"))
+    }
+    own_parent_by_child: dict[str, str] = {}
+    for relation in relations or ():
+        if str(relation.get("link_type") or "") != "own":
+            continue
+        child = drawing_bundle.normalize_code(relation.get("child_code"))
+        parent = drawing_bundle.normalize_code(relation.get("parent_code"))
+        if child and parent:
+            own_parent_by_child.setdefault(child, parent)
+
+    anchors: list[dict] = []
+    for item in items or ():
+        code = drawing_bundle.normalize_code(item.get("code"))
+        if (
+            not code
+            or str(item.get("kind") or "") != "component"
+            or code in existing
+        ):
+            continue
+
+        preferred = own_parent_by_child.get(code, "")
+        candidates = (
+            [preferred]
+            if preferred
+            else relations_module.prefix_parent_candidates(code)
+        )
+        chosen = None
+        for parent_code in candidates:
+            if not parent_code or parent_code in batch_codes:
+                continue
+            cached_ids: set[int] = set()
+            if design_cache is not None:
+                try:
+                    cached_ids = {
+                        int(row.get("object_id") or 0)
+                        for row in design_cache.find_parts_by_identity(parent_code)
+                        if int(row.get("object_id") or 0) > 0
+                    }
+                except Exception:
+                    cached_ids = set()
+
+            verified = None
+            if len(cached_ids) == 1:
+                part_id = next(iter(cached_ids))
+                verifier = getattr(uploader, "verify_cached_part", None)
+                if callable(verifier):
+                    verified = verifier(part_id, parent_code)
+                elif part_id > 0:
+                    verified = {"object_id": part_id, "identity": parent_code}
+                source = "design_cache"
+            else:
+                continue
+
+            if verified is None:
+                continue
+            part_id = int(
+                verified.get("object_id") or verified.get("part_id") or 0
+            )
+            actual = str(
+                verified.get("identity") or verified.get("IdentityNo") or ""
+            ).strip().upper()
+            if part_id <= 0 or actual != parent_code:
+                continue
+            chosen = {
+                "code": code,
+                "parent_code": parent_code,
+                "parent_part_id": part_id,
+                "parent_name": str(verified.get("name") or "").strip(),
+                "source": source,
+            }
+            break
+
+        if chosen is None:
+            finder = getattr(uploader, "find_part", None)
+            if callable(finder):
+                for parent_code in candidates:
+                    if not parent_code or parent_code in batch_codes:
+                        continue
+                    found = finder(parent_code)
+                    if not found:
+                        continue
+                    part_id = int(
+                        found.get("object_id") or found.get("part_id") or 0
+                    )
+                    actual = str(
+                        found.get("identity") or found.get("IdentityNo") or ""
+                    ).strip().upper()
+                    if part_id <= 0 or actual != parent_code:
+                        continue
+                    chosen = {
+                        "code": code,
+                        "parent_code": parent_code,
+                        "parent_part_id": part_id,
+                        "parent_name": str(found.get("name") or "").strip(),
+                        "source": "precheck_eap",
+                    }
+                    break
+
+        if chosen is None:
+            item.pop("planned_parent_code", None)
+            item.pop("planned_parent_part_id", None)
+            item.pop("planned_parent_name", None)
+            item.pop("planned_parent_source", None)
+            continue
+        item["planned_parent_code"] = chosen["parent_code"]
+        item["planned_parent_part_id"] = chosen["parent_part_id"]
+        item["planned_parent_name"] = chosen["parent_name"]
+        item["planned_parent_source"] = chosen["source"]
+        anchors.append(chosen)
+    return anchors
+
+
 def precheck_with_caxa(
     manifest: dict,
     account: dict,
@@ -2715,6 +2883,13 @@ def precheck_with_caxa(
         )
         original_rules = apply_existing_original_rules(
             selected, relations, existing_parts
+        )
+        planned_parent_anchors = resolve_planned_parent_anchors(
+            uploader,
+            active_cache,
+            selected,
+            relations,
+            existing_codes,
         )
         analysis = relations_module.analyze_relations(relations)
         planned_parent_items = relations_module.relation_parent_preview(
@@ -2968,6 +3143,7 @@ def precheck_with_caxa(
                 if rel.get("existing_relation")
             ],
             "planned_parent_items": planned_parent_items,
+            "planned_parent_anchors": planned_parent_anchors,
             "planned_parent_warnings": [
                 row for row in planned_parent_items if row.get("warnings")
             ],

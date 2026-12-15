@@ -247,6 +247,30 @@ def collect_planned_tree_nodes(
                     }
                     return placements[code]
 
+            planned_parent = drawing_bundle.normalize_code(
+                item.get("planned_parent_code")
+            )
+            planned_parent_id = int(
+                item.get("planned_parent_part_id") or 0
+            )
+            if planned_parent and planned_parent_id > 0:
+                placements[code] = {
+                    "code": code,
+                    "name": str(item.get("name") or "").strip(),
+                    "anchor_kind": "part",
+                    "anchor_code": planned_parent,
+                    "anchor_part_id": planned_parent_id,
+                    "anchor_name": str(
+                        item.get("planned_parent_name") or ""
+                    ).strip(),
+                    "parent_kind": "part",
+                    "parent_key": planned_parent,
+                    "anchor_source": str(
+                        item.get("planned_parent_source") or "precheck"
+                    ),
+                }
+                return placements[code]
+
             if code.startswith("02."):
                 prow = process_parent_map.get(code)
                 if (

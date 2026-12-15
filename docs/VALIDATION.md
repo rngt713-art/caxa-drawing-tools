@@ -11,7 +11,7 @@
 | 检查 | 当前结果 |
 | --- | --- |
 | Python 字节码编译 | `python -m compileall -q app` 通过 |
-| 全量单元测试 | `python -m unittest discover -s tests -q`：`452` 项通过，`skipped=2` |
+| 全量单元测试 | `python -m unittest discover -s tests -q`：`456` 项通过，`skipped=2` |
 | 独立验收 | `19` 项通过 |
 | 边界/C# 源码验收 | `9` 项通过 |
 | 真实 Tk UI 验收 | `49` 项通过 |
@@ -36,11 +36,12 @@
 | --- | --- | --- |
 | `app/caxa/caxa_helper/caxa_helper.cs` | `0eaebb147761ccce949d3f21f273fc46d9766d6fc038cb117d22903456aab794` | 目标 Product 目录窄解析、单边关系窄查询与 `find_product_folder` 缓存复用 |
 | `app/caxa/caxa_helper/caxa_helper.exe` | `4d42575f52e4a818f601c72fae45098e08ce03563e9244d41d6056026d771cb6` | 当前 x86 helper（含 `find_part_relation` 与目标 Product 目录解析） |
-| `outputs/release-v1.4.0-qt6-preview.49/CAXA-Drawing-Uploader-Qt6-Preview.exe` | `c063c5607cc72dc8f0b7babe601413fd60e39a5923a29df443e8af30c2d491e2` | 全量扫描收口版（内嵌新 helper） |
-| `outputs/CAXA-Qt6-preview.49-窄查询与路径优化版.zip` | `9ae2c80005242a94a4381a1606ebcb3e82ea5d81550215b6641a7ca7d92ced36` | 当前现场验收包 |
+| `outputs/release-v1.4.0-qt6-preview.50/CAXA-Drawing-Uploader-Qt6-Preview.exe` | `3412dc79e52d0b6ff3a4a7ecb18d303235cb696b2ef05aa0852cdbdc545b692d` | 预检父级锚点复用版（内嵌新 helper） |
+| `outputs/CAXA-Qt6-preview.50-预检父级锚点复用版.zip` | `ac05aa452825056c18013d317c3d6ab8526de9d12004a08dc3bb3a0b5fa8cfc0` | 当前现场验收包 |
 
 当前代码在 `feat/qt6-frontend` 的 `42491154844e51ab53e521806b584f51dca6d1f5`
-基础上，完成 §13 的 Product 目录窄解析与 Part 关系窄查询优化。
+基础上，完成 §13 的 Product 目录窄解析、Part 关系窄查询和 §14 的预检父级
+锚点复用。
 
 ## 3. 当前现场状态
 
@@ -54,6 +55,7 @@
 | Locator 上下文复用 | **本机真实 CAXA 只读通过** | 完整 `PartContext` 定位约 `6.7ms`，数据库命令数为 `0` |
 | Product 目录路径解析 | **离线通过，待工作机只读复测** | `product_folder_paths` 只读取目标 `RelatedProductFolders()`，不扫描目录内全部 Product |
 | 单边 Part 关系核验 | **离线通过，待工作机写测** | `find_part_relation` 通过子件侧 EAP 查询确认 exists/reference；旧 helper 兼容回退 `part_info` |
+| 预检父级锚点复用 | **本机真实 CAXA 只读通过** | `04.13.V132-01` 从设计树缓存解析到 `04.13 / 14369` 约 `0.115s`，上传将按 Part ID 复核 |
 | 查询取消与会话重建 | **离线通过，待现场回归** | 验证普通切换只取消请求；关闭/重建会话才终止 helper |
 | 跨账号缓存隔离 | **离线通过，待现场回归** | 账号、缓存路径和 `session_generation` 不匹配时拒绝提交 |
 | 上传现网锚点复核 | **离线通过，待业务小批写测** | 进入写入前重新验证 Part、Product、Folder 和现有文档；失败即阻断 |
@@ -321,3 +323,42 @@ skip scope_denied(... upload=True,auto=False,allow_dup=False)
 - preview.49 已构建并通过 12 秒离屏启动冒烟：
   - EXE SHA-256 `c063c5607cc72dc8f0b7babe601413fd60e39a5923a29df443e8af30c2d491e2`
   - ZIP SHA-256 `9ae2c80005242a94a4381a1606ebcb3e82ea5d81550215b6641a7ca7d92ced36`
+
+## 14. 2026-12-15 预检父级槽点传递到上传执行
+
+现场任务 `T20261215145924-73fc3c` 中，预检和设计树已确认
+`04.13.V132-01` 应在既有 `04.13` 下新建，但上传 trace 的
+`explicit_parent` 为空。上传阶段重新从短图号候选解析父级，
+`query_parts("04.13")` 现场冷态耗时约 `64.7s`，而真正 PDF helper
+挂接仅约 `3.2s`。
+
+根因是预检 placement 只用于展示，未形成上传执行锚点：
+
+- 自动图号关系只会在父级也属于本批时生成，既有 `04.13` 不在本批；
+- 设计树 overlay 能显示计划位置，但 item 快照没有父级 Part ID；
+- `upload_bundle` 只能看到空 `parent_code`，于是重新调用
+  `resolve_parent_part()`。
+
+修复：
+
+- 预检新增 `resolve_planned_parent_anchors()`：按最近图号候选从设计树缓存
+  查父级 Part，并用 `part_basic_by_id` 做 live identity 复核；
+- 将 `planned_parent_code`、`planned_parent_part_id`、父级名称和来源写入
+  item，随上传快照持久化；
+- 设计树和上传清单优先使用同一 planned parent 字段生成 overlay；
+- `upload_item()` 增加 `explicit_parent_id`，`resolve_parent_part()` 对已确认
+  Part ID 只做身份复核，不再调用短图号 `query_parts`；
+- 预检锚点失效时以 `resolve_parent_anchor` 阻断，不静默重新选父级；
+- item 被人工修改或预检计划父级发生变化时清除旧锚点，要求重新预检。
+
+验证：
+
+- 本机真实 CAXA 只读探针：
+  `04.13.V132-01 -> 04.13 / 14369`，缓存父级解析与 live 复核合计约
+  `0.115s`，未调用 `query_parts("04.13")`；
+- 新增设计树 planned overlay、预检缓存父级解析、Part ID 直接解析和
+  `upload_bundle` 透传回归；
+- 全量单元测试 `456` 项通过（`skipped=2`）；
+- preview.50 已构建并通过 12 秒离屏启动冒烟：
+  - EXE SHA-256 `3412dc79e52d0b6ff3a4a7ecb18d303235cb696b2ef05aa0852cdbdc545b692d`
+  - ZIP SHA-256 `ac05aa452825056c18013d317c3d6ab8526de9d12004a08dc3bb3a0b5fa8cfc0`

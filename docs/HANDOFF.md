@@ -15,11 +15,11 @@
   Product 目录窄解析与 Part 关系窄查询优化。
 - Qt6 查询、设计树和 PartContext 统一架构已完成，现已进入稳定维护阶段。
   当前约束见 [`CORE_CONSTRAINTS.md`](CORE_CONSTRAINTS.md)。
-- 当前测试包为 `v1.4.0-qt6-preview.49`，包含搜索分页、统一
+- 当前测试包为 `v1.4.0-qt6-preview.50`，包含搜索分页、统一
   `DesignTreeLocator.locate()` 入口、搜索 `PartContext` 复用、空缓存逐级加载
   ProductFolder 对象缓存、顶层 canonical folder 重解析，以及预检/上传的
   有界 Product 复核、目标 Product 目录窄解析和单边关系窄查询。
-- **2026-12-15 全量扫描收口（已合入 preview.49，待工作机复测）**：
+- **2026-12-15 全量扫描收口（preview.49 起合入，preview.50 增加预检父级锚点传递，待工作机复测）**：
   - `product_folder_paths` 改为复用目录骨架索引并以目标 Product 的
     `RelatedProductFolders()` / `CanonicalProductFolderPaths()` 解析路径，
     删除遍历每个目录 `RelatedProducts` 的全库 Product 反向路径表；
@@ -30,6 +30,10 @@
     Product 时不再默认触发全量 `list_products`；
   - `find_product_folder` 对 canonical 路径复用目录对象缓存，短名称保留递归
     兼容回退。
+  - 预检为无显式 own relation 的新组件解析并核验父级 Part，写入
+    `planned_parent_code/part_id`；设计树 overlay 和上传执行共用该锚点。
+    `04.13.V132-01 → 04.13 / 14369` 本机只读解析约 `0.115s`，上传不再
+    重跑短图号 `query_parts("04.13")`。
 - 本轮修复了“填写新品名后再次预检仍扫描全量 Product 索引”和预检后无法按
   已确认锚点定位的问题，以及单图升版两个 CAXA 对话框未自动确认的问题。
   preview.48 还允许查询页对既有 `Z01` 等历史不规范图号执行单文档升版，
@@ -39,22 +43,22 @@
   - 已实现并重编：新增 `TryFindPart2PartLinkByChildQuery()`，在 `CmdLinkPartCore` 建链前查重与 `LinkSubPart` 异常恢复时优先走子件侧权威 EAP 查询 `ObjectStore.NewQuery()`（`QueriedClassID=1037`、`QueryRoleB` 匹配 `child.IdentityNo`，严格校验 `RoleAObject.ObjectId == parentId && RoleBObject.ObjectId == childId` 与 `reference`），仅当子件查询不可用或字段无法解析时回退 `FindPart2PartChild()`，并将失败安全语义（不可读端点抛异常阻断重复插入）完整保留。[`tests/test_helper_link_readback.py`](../tests/test_helper_link_readback.py) 已补充 O(1) 离线回归。
 - 查询页主搜索和设计树逻辑没有修改。用户已完整真机测试查询页；除“借用粘贴”
   和“为此图纸升版”外，其余部分均通过。“借用粘贴”继续待验收；“为此图纸升版”
-  已完成升版，但弹窗自动确认和既有不规范图号兼容仍需用 preview.49 真机复测。
+  已完成升版，但弹窗自动确认和既有不规范图号兼容仍需用 preview.50 真机复测。
 
 ## 当前验证与工件
 
-- 最新离线基线：`452` 项单元测试（`skipped=2`）、`4` 套外部验收共 `79` 项、
-  `compileall` 通过；preview.49 已包含目标 Product 目录窄解析与关系窄查询
-  helper。
+- 最新离线基线：`456` 项单元测试（`skipped=2`）、`4` 套外部验收共 `79` 项、
+  `compileall` 通过；preview.50 已包含目标 Product 目录窄解析、关系窄查询和
+  预检父级锚点复用。
 - helper 源码 SHA-256：
   `0eaebb147761ccce949d3f21f273fc46d9766d6fc038cb117d22903456aab794`
 - helper EXE SHA-256：
   `4d42575f52e4a818f601c72fae45098e08ce03563e9244d41d6056026d771cb6`
-- preview.49 EXE SHA-256：
-  `c063c5607cc72dc8f0b7babe601413fd60e39a5923a29df443e8af30c2d491e2`
-- preview.49 ZIP：
-  `outputs/CAXA-Qt6-preview.49-窄查询与路径优化版.zip`
-  SHA-256 `9ae2c80005242a94a4381a1606ebcb3e82ea5d81550215b6641a7ca7d92ced36`
+- preview.50 EXE SHA-256：
+  `3412dc79e52d0b6ff3a4a7ecb18d303235cb696b2ef05aa0852cdbdc545b692d`
+- preview.50 ZIP：
+  `outputs/CAXA-Qt6-preview.50-预检父级锚点复用版.zip`
+  SHA-256 `ac05aa452825056c18013d317c3d6ab8526de9d12004a08dc3bb3a0b5fa8cfc0`
 - 本机真实 CAXA 只读探针已完成：预热后空缓存目标查询约 `0.77–0.80s`；
   OF 系列目录展开约 `10–17ms`；`V1` 的 `366` 项结果可按 `100` 项/页翻看。
 - `03.NA.050200-T01` 下 5 个借用子项在不传例外上下文时全部通过公共重解析定位。
@@ -79,7 +83,7 @@
    现场验收，重点是连续切换、取消后重查、空缓存定位、搜索结果分页、
    上传锚点和跨账号缓存隔离。
 2. 查询页“借用粘贴”仍需单独真机验收。“为此图纸升版”的弹窗自动确认已修复，
-   待用 preview.49 复测，并补测 `Z01` 等既有不规范图号的单文档升版。
+   待用 preview.50 复测，并补测 `Z01` 等既有不规范图号的单文档升版。
 3. 复测 helper 瞬态错误 `"行为传播执行被终止"` 触发的会话重建与
    `session_generation` 失效；旧结果不得覆盖新会话或新请求。
 4. 在业务现场完成上传页设计树的连续操作验收，确认定位后父级兄弟

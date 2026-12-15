@@ -33,6 +33,9 @@ DesignTreeLoader、DesignTreeStore、PartReadPort/QueryService、helper 只读�
    和 canonical folder；不得重新搜索、重读父链或重新解析 Product。
 6. 上传计划节点、计划关系和文档变更覆盖层继续由上传页拥有。覆盖层只引用
    已确认的现网锚点，不得写入基础设计树缓存。
+7. 预检已经确认并显示的计划父级必须作为上传锚点持久化到清单；写入时按
+   `part_id` 和 identity 重新验证。不得在预检后丢弃该结果，再按短图号重新
+   自动推导父级。
 
 ## 2. 领域模型与状态语义
 
@@ -108,6 +111,9 @@ DesignTreeLoader、DesignTreeStore、PartReadPort/QueryService、helper 只读�
    为百毫秒以内，映射命中后应达到毫秒级。
 6. 搜索结果超过单页时必须提供分页/明确截断提示。当前 helper 搜索上限为 500，
    UI 每页 100 项；达到上限必须要求细化关键词。
+7. 预检确认的新建 Part 父级必须通过 `planned_parent_code` /
+   `planned_parent_part_id` 传给上传执行。已有唯一父级 Part ID 时，上传前
+   只做 identity 复核，不得重新执行短图号 `OP_Contain` 搜索。
 
 ## 7. 兼容与变更控制
 

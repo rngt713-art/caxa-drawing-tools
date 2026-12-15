@@ -2246,7 +2246,13 @@ class CaxaUploader:
         self._part_cache[str(machine).strip().upper()] = dict(part)
         return product, part
 
-    def resolve_parent_part(self, code: str, batch_codes: set, explicit_parent: str = ""):
+    def resolve_parent_part(
+        self,
+        code: str,
+        batch_codes: set,
+        explicit_parent: str = "",
+        explicit_parent_id: int = 0,
+    ):
         """Return (parent_id, parent_in_batch, parent_identity).
 
         An explicitly requested parent is authoritative: when it is missing the
@@ -2256,6 +2262,20 @@ class CaxaUploader:
         if explicit_parent:
             ep = drawing_bundle.normalize_code(explicit_parent)
             if ep and ep != code:
+                if int(explicit_parent_id or 0) > 0:
+                    verified = self.verify_cached_part(
+                        int(explicit_parent_id), ep
+                    )
+                    if verified is None:
+                        raise CaxaError(
+                            "预检父级锚点已失效或身份不一致：%s" % ep,
+                            stage="resolve_parent_anchor",
+                        )
+                    return (
+                        int(explicit_parent_id),
+                        False,
+                        ep,
+                    )
                 found = self.find_part(ep)
                 if found is not None:
                     return found["object_id"], False, ep
@@ -2281,7 +2301,8 @@ class CaxaUploader:
                     explicit_parent: str = "", relation_type: str = "",
                     staged: staging.StagedFile | None = None,
                     series_product_name: str = "",
-                    series_product_folder: str = ""):
+                    series_product_folder: str = "",
+                    explicit_parent_id: int = 0):
         """Upload one item; the payload always comes from a staged copy."""
         self._reset_upload_trace()
         code = drawing_bundle.normalize_code(item["code"])
@@ -2574,7 +2595,10 @@ class CaxaUploader:
                 stage="resolve_parent",
             )
         parent_id, parent_in_batch, parent_identity = self.resolve_parent_part(
-            code, batch_codes, explicit_parent=explicit_parent
+            code,
+            batch_codes,
+            explicit_parent=explicit_parent,
+            explicit_parent_id=explicit_parent_id,
         )
         if parent_id is None and parent_identity:
             raise CaxaError(

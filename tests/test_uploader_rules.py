@@ -611,6 +611,137 @@ class OwnBorrowTests(unittest.TestCase):
             any(call.get("cmd") == "list_products" for call in bridge.calls)
         )
 
+    def test_resolve_planned_parent_anchor_prefers_verified_part_id(self):
+        class Cache:
+            def find_parts_by_identity(self, identity):
+                return (
+                    [{"object_id": 14369, "identity": "04.13"}]
+                    if identity == "04.13"
+                    else []
+                )
+
+        class AnchorUploader:
+            def verify_cached_part(self, part_id, identity):
+                return {
+                    "object_id": int(part_id),
+                    "identity": str(identity),
+                    "name": "传动部件",
+                }
+
+            def find_part(self, identity):
+                raise AssertionError(
+                    "cached planned anchor must not trigger an EAP search"
+                )
+
+        item = {
+            "code": "04.13.V132-01",
+            "kind": "component",
+        }
+        anchors = upload_core.resolve_planned_parent_anchors(
+            AnchorUploader(),
+            Cache(),
+            [item],
+            [],
+            set(),
+        )
+        self.assertEqual(
+            anchors,
+            [
+                {
+                    "code": "04.13.V132-01",
+                    "parent_code": "04.13",
+                    "parent_part_id": 14369,
+                    "parent_name": "传动部件",
+                    "source": "design_cache",
+                }
+            ],
+        )
+        self.assertEqual(item["planned_parent_code"], "04.13")
+        self.assertEqual(item["planned_parent_part_id"], 14369)
+
+    def test_upload_item_uses_verified_explicit_parent_id(self):
+        uploader = CaxaUploader(RuleBridge())
+        verified = {
+            "object_id": 14369,
+            "identity": "04.13",
+            "name": "传动部件",
+        }
+        uploader.verify_cached_part = lambda part_id, identity: (
+            verified if int(part_id) == 14369 and identity == "04.13" else None
+        )
+        uploader.find_part = lambda identity: (
+            (_ for _ in ()).throw(
+                AssertionError("verified parent must not be searched again")
+            )
+        )
+        parent_id, parent_in_batch, parent_identity = (
+            uploader.resolve_parent_part(
+                "04.13.V132-01",
+                {"04.13.V132-01"},
+                explicit_parent="04.13",
+                explicit_parent_id=14369,
+            )
+        )
+        self.assertEqual(
+            (parent_id, parent_in_batch, parent_identity),
+            (14369, False, "04.13"),
+        )
+
+    def test_upload_bundle_passes_prechecked_parent_anchor(self):
+        class RecordingUploader(_support.FakeUploader):
+            def upload_item(
+                self,
+                item,
+                batch_codes,
+                on_machine_missing=None,
+                explicit_parent="",
+                relation_type="",
+                explicit_parent_id=0,
+                staged=None,
+                series_product_name="",
+                series_product_folder="",
+            ):
+                self.parent_anchor = (
+                    explicit_parent,
+                    int(explicit_parent_id or 0),
+                    str(item.get("planned_parent_code") or ""),
+                )
+                return super().upload_item(
+                    item,
+                    batch_codes,
+                    on_machine_missing=on_machine_missing,
+                    explicit_parent=explicit_parent,
+                    relation_type=relation_type,
+                    staged=staged,
+                    series_product_name=series_product_name,
+                    series_product_folder=series_product_folder,
+                )
+
+        with _support.temp_dir("prechecked_parent_upload_") as root:
+            item = _support.make_item(
+                root, "04.13.V132-01", "传动部件"
+            )
+            item.update(
+                {
+                    "planned_parent_code": "04.13",
+                    "planned_parent_part_id": 14369,
+                    "planned_parent_name": "传动部件",
+                    "planned_parent_source": "design_cache",
+                    "prechecked": True,
+                }
+            )
+            result, _bridge = _support.run_upload(
+                _support.make_manifest([item]),
+                os.path.join(root, "journal.sqlite3"),
+                uploader_cls=RecordingUploader,
+            )
+        self.assertTrue(result["ok"], result)
+        instance = RecordingUploader.instances[-1]
+        self.assertEqual(
+            instance.parent_anchor,
+            ("04.13", 14369, "04.13"),
+        )
+
     def test_product_is_found_by_exact_identity_before_tree_scan(self):
         class HiddenProductBridge(RuleBridge):
             def call(self, cmd, timeout=240.0, idempotent=None):

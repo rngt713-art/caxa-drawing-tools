@@ -542,6 +542,7 @@ class UploadTreeWidget(QTreeWidget):
                             else (
                                 str(item.get("machine") or "")
                                 or str(item.get("parent_code") or "")
+                                or str(item.get("planned_parent_code") or "")
                                 or str(item.get("borrow_to") or "")
                             )
                         )

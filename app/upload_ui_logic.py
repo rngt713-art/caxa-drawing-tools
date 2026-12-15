@@ -324,6 +324,16 @@ def apply_precheck_items(items: list[dict], result_manifest: dict) -> int:
         ):
             if key in source:
                 item[key] = source[key]
+        for key in (
+            "planned_parent_code",
+            "planned_parent_part_id",
+            "planned_parent_name",
+            "planned_parent_source",
+        ):
+            if key in source:
+                item[key] = source[key]
+            else:
+                item.pop(key, None)
         item["prechecked"] = True
         merged += 1
     return merged
@@ -334,6 +344,13 @@ def invalidate_successes(items: list[dict], reason: str) -> int:
     changed = 0
     for item in items:
         item.pop("prechecked", None)
+        for key in (
+            "planned_parent_code",
+            "planned_parent_part_id",
+            "planned_parent_name",
+            "planned_parent_source",
+        ):
+            item.pop(key, None)
         if item.get("status") == ITEM_DONE or item.get("drawing_id"):
             item["status"] = ITEM_PENDING
             item["note"] = reason
@@ -345,6 +362,13 @@ def invalidate_successes(items: list[dict], reason: str) -> int:
 
 def invalidate_item(item: dict, reason: str = "条目已修改，需重新上传") -> bool:
     item.pop("prechecked", None)
+    for key in (
+        "planned_parent_code",
+        "planned_parent_part_id",
+        "planned_parent_name",
+        "planned_parent_source",
+    ):
+        item.pop(key, None)
     if item.get("status") == ITEM_DONE or item.get("drawing_id"):
         item["status"] = ITEM_PENDING
         item["note"] = reason

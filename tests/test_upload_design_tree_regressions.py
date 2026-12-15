@@ -217,6 +217,28 @@ if HAS_PYSIDE6:
 
 @unittest.skipUnless(HAS_PYSIDE6, "PySide6 is required for design tree tests")
 class UploadDesignTreeRegressionTests(unittest.TestCase):
+    def test_persisted_planned_parent_controls_planned_overlay(self):
+        code = "04.13.V132-01"
+        items = [
+            {
+                "code": code,
+                "kind": "component",
+                "prechecked": True,
+                "planned_parent_code": "04.13",
+                "planned_parent_part_id": 14369,
+                "planned_parent_name": "传动部件",
+                "planned_parent_source": "design_cache",
+            }
+        ]
+        model = upload_design_tree.collect_planned_tree_nodes(
+            items, [], {}, {}
+        )
+        placement = model["placements"][code]
+        self.assertEqual(placement["anchor_kind"], "part")
+        self.assertEqual(placement["anchor_code"], "04.13")
+        self.assertEqual(placement["anchor_part_id"], 14369)
+        self.assertEqual(model["change_types"][code], "新增")
+
     folder = "产品/试验系列"
     other_folder = "其他系列"
     machine = "03.TEST.001"
