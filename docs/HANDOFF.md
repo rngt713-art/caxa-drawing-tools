@@ -1,6 +1,6 @@
 # 项目交接（HANDOFF）
 
-> 当前快照日期：2026-12-14。开始修改查询、设计树、helper 或上传写链路前，
+> 当前快照日期：2026-12-15。开始修改查询、设计树、helper 或上传写链路前，
 > 先读 [`CORE_CONSTRAINTS.md`](CORE_CONSTRAINTS.md)、
 > [`BUSINESS_REQUIREMENTS.md`](BUSINESS_REQUIREMENTS.md)、
 > [`IMPLEMENTATION.md`](IMPLEMENTATION.md)；涉及 C# helper 时加读
@@ -10,8 +10,8 @@
 
 - 正式 GitHub Release 仍为 `v1.3.3`。
 - 当前维护分支为 `feat/qt6-frontend`，代码基线
-  `b5532148bfebb92abe33b1376575be3f94d329d7`
-  （`fix(query): paginate multi-result part search`）。
+  `42491154844e51ab53e521806b584f51dca6d1f5`
+  （`fix(upgrade): allow legacy single-document upgrades`）。
 - Qt6 查询、设计树和 PartContext 统一架构已完成，现已进入稳定维护阶段。
   当前约束见 [`CORE_CONSTRAINTS.md`](CORE_CONSTRAINTS.md)。
 - 当前测试包为 `v1.4.0-qt6-preview.48`，包含搜索分页、统一

@@ -39,7 +39,9 @@
 | `outputs/release-v1.4.0-qt6-preview.48/CAXA-Drawing-Uploader-Qt6-Preview.exe` | `36f750348b5856c9771b34edce2035b352e691f6f0845e0ee1dc6fa0b97cfa78` | 既有不规范图号单图升版 + O(1) helper 查重版 |
 | `outputs/CAXA-Qt6-preview.48-既有不规范图号单图升版修复版.zip` | `8339d4a04fc634d9f1e8c71fba8f1b9a428f8113129b991f8ee8454119283d4d` | 当前现场验收包 |
 
-基础代码基线仍推进于 `feat/qt6-frontend`（已合入 `2ae7ea6` 并在 §11 优化 `caxa_helper.cs` 与重编 `caxa_helper.exe`）。
+当前代码基线为 `feat/qt6-frontend` 的
+`42491154844e51ab53e521806b584f51dca6d1f5`（已合入 `2ae7ea6`、§11 的
+`caxa_helper.cs` 优化与重编，以及 §12 的既有不规范图号单文档升版）。
 
 ## 3. 当前现场状态
 
