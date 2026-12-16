@@ -66,7 +66,7 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File .\build_all.ps1 -QtPreview
 ```
 
 - 默认产物：`dist/CAXA-Drawing-Uploader-Qt6-Preview.exe`。
-- 构建前同样校验 `caxa_helper.exe` 必须与当前 `caxa_helper.cs` 的编译记录一致。
+- 构建前同样校验 `caxa_helper.exe` 必须与当前 6 个 helper `.cs` 文件的聚合编译记录一致。
 - 产物嵌入图标、`pypdfium2` 和当前 helper，排除 Tk 相关模块。
 - 当前源码 `VERSION=1.4.0`，可发布测试用 GitHub prerelease；正式 Release
   仍为 `v1.3.3`。实际分发继续使用 onefile，onedir 仅作为本地测试构建。

@@ -66,13 +66,7 @@ class DrawingNameMatchTests(unittest.TestCase):
 
 class HelperProductQueryGuardTests(unittest.TestCase):
     def test_query_product_uses_fixed_readonly_sql(self):
-        source = (
-            Path(__file__).resolve().parents[1]
-            / "app"
-            / "caxa"
-            / "caxa_helper"
-            / "caxa_helper.cs"
-        ).read_text(encoding="utf-8")
+        source = _support.read_helper_source()
         method = source.split(
             "static Dictionary<string, object> CmdQueryProduct",
             1,
@@ -86,13 +80,7 @@ class HelperProductQueryGuardTests(unittest.TestCase):
 
 class HelperDrawingCodeFallbackTests(unittest.TestCase):
     def test_drawing_draw_no_falls_back_to_instance_property(self):
-        source = (
-            Path(__file__).resolve().parents[1]
-            / "app"
-            / "caxa"
-            / "caxa_helper"
-            / "caxa_helper.cs"
-        ).read_text(encoding="utf-8")
+        source = _support.read_helper_source()
         method = source.split(
             "static string DrawingDrawNo(IEAPDrawingEntity drawing)",
             1,

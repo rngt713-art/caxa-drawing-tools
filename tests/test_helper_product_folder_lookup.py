@@ -9,7 +9,6 @@ import unittest
 import _support as support
 
 
-HELPER = Path(__file__).resolve().parents[1] / "app" / "caxa" / "caxa_helper" / "caxa_helper.cs"
 CSC = shutil.which("csc") or os.path.join(
     os.environ.get("WINDIR", r"C:\Windows"), "Microsoft.NET", "Framework", "v4.0.30319", "csc.exe",
 )
@@ -530,7 +529,7 @@ class SeriesFolderIndexTest
 @unittest.skipUnless(os.name == "nt" and os.path.isfile(CSC), "Windows C# compiler required")
 class ProductFolderLookupTests(unittest.TestCase):
     def test_positive_read_versus_incomplete_or_confirmed_absence(self):
-        helper = HELPER.read_text(encoding="utf-8")
+        helper = support.read_helper_source()
         methods = "\n\n".join(
             _method(helper, signature) for signature in (
                 "    static IEAPProductFolderEntity FindScopedProductFolder(",
@@ -555,7 +554,7 @@ class ProductFolderLookupTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_product_index_returns_every_actual_folder_path(self):
-        helper = HELPER.read_text(encoding="utf-8")
+        helper = support.read_helper_source()
         methods = "\n\n".join(
             _method(helper, signature) for signature in (
                 "    static Dictionary<string, object> CmdListProducts(",
@@ -584,7 +583,7 @@ class ProductFolderLookupTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_series_folder_index_is_cached_in_helper_session(self):
-        helper = HELPER.read_text(encoding="utf-8")
+        helper = support.read_helper_source()
         methods = "\n\n".join(
             _method(helper, signature) for signature in (
                 "    static Dictionary<string, object> CmdProductFolderIndex(",

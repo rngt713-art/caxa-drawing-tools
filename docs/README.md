@@ -17,7 +17,7 @@
 ## 推荐阅读顺序
 
 1. **任何改代码或评审前必读**：[CORE_CONSTRAINTS.md](CORE_CONSTRAINTS.md) → [BUSINESS_REQUIREMENTS.md](BUSINESS_REQUIREMENTS.md) → [HANDOFF.md](HANDOFF.md) → [IMPLEMENTATION.md](IMPLEMENTATION.md)。
-2. **涉及 `caxa_helper.cs` 或 CAXA 客户端行为时加读**：[CAXA_INTERNALS.md](CAXA_INTERNALS.md)。
+2. **涉及 helper C# 源码或 CAXA 客户端行为时加读**：[CAXA_INTERNALS.md](CAXA_INTERNALS.md)。
 3. **准备编译、离线回归、真机测试或发版时阅读**：[BUILD_AND_TEST.md](BUILD_AND_TEST.md) → [VALIDATION.md](VALIDATION.md)。
 
 ## 文档维护约定

@@ -350,9 +350,7 @@ class HelperLinkReadbackTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.root = cls.enterClassContext(_support.temp_dir("helper_link_readback_"))
-        source = Path(_support.APP_DIR, "caxa", "caxa_helper", "caxa_helper.cs").read_text(
-            encoding="utf-8"
-        )
+        source = _support.read_helper_source()
         ok_and_error = source[source.index("    static Dictionary<string, object> Ok("):
                               source.index("    static Dictionary<string, object> AttrDict(")]
         unlink_begin = source.index("    static bool FolderHasProduct(")

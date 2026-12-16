@@ -15,9 +15,7 @@ class HelperConfirmationGuardTests(unittest.TestCase):
         directory = _support.temp_dir("helper_guards_")
         root = cls.enterClassContext(directory)
         cls.exe = str(Path(root, "HelperGuards.exe"))
-        source = Path(
-            _support.APP_DIR, "caxa", "caxa_helper", "caxa_helper.cs"
-        ).read_text(encoding="utf-8")
+        source = _support.read_helper_source()
         confirmation_start = source.index("                    int uploadSequence =")
         confirmation_end = source.index("                    // 2)", confirmation_start)
         linking_start = source.index('            stage = "link_documents";')
@@ -48,9 +46,7 @@ class HelperConfirmationGuardTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_helper_win32_entrypoint_button_guard_and_max_json_length(self):
-        source = Path(
-            _support.APP_DIR, "caxa", "caxa_helper", "caxa_helper.cs"
-        ).read_text(encoding="utf-8")
+        source = _support.read_helper_source()
         self.assertIn('EntryPoint = "SendMessageTimeoutW"', source)
         self.assertIn("MaxJsonLength = int.MaxValue", source)
         self.assertIn("ShowWindowAsync", source)
@@ -64,9 +60,7 @@ class HelperConfirmationGuardTests(unittest.TestCase):
         self.assertIn("IsButtonControl(h)", source[click_start:click_end])
 
     def test_low_level_import_uses_only_one_expected_class(self):
-        source = Path(
-            _support.APP_DIR, "caxa", "caxa_helper", "caxa_helper.cs"
-        ).read_text(encoding="utf-8")
+        source = _support.read_helper_source()
         start = source.index("string[] classes = new[] { targetClass };")
         end = source.index("if (dr == null && lowMaster != null)", start)
         low_import = source[start:end]
@@ -76,9 +70,7 @@ class HelperConfirmationGuardTests(unittest.TestCase):
         self.assertNotIn('classList.Add("CappDocument")', low_import)
 
     def test_2d_upload_reads_back_instead_of_blind_multi_path_fallback(self):
-        source = Path(
-            _support.APP_DIR, "caxa", "caxa_helper", "caxa_helper.cs"
-        ).read_text(encoding="utf-8")
+        source = _support.read_helper_source()
         start = source.index("bool skipLowImport = false;")
         end = source.index("CAXA.A5.EAP.CommonLibrary.Session.ObjectStore.ICaxObjectBase lowMaster", start)
         section = source[start:end]
@@ -88,9 +80,7 @@ class HelperConfirmationGuardTests(unittest.TestCase):
         self.assertNotIn("DrawingType.Document", section)
 
     def test_find_dup_dialog_checks_visibility_case_and_skip_logging(self):
-        source = Path(
-            _support.APP_DIR, "caxa", "caxa_helper", "caxa_helper.cs"
-        ).read_text(encoding="utf-8")
+        source = _support.read_helper_source()
         start = source.index("static bool MatchesAutoTargetName(")
         end = source.index("static IntPtr FindSameUserLoginDialog(", start)
         section = source[start:end]
@@ -104,9 +94,7 @@ class HelperConfirmationGuardTests(unittest.TestCase):
         self.assertNotIn('SetCheckBoxChecked(dup, "应用到所有")', source[conf_start:conf_end])
 
     def test_helper_unlink_enforces_require_reference_and_link_returns_class_id(self):
-        source = Path(
-            _support.APP_DIR, "caxa", "caxa_helper", "caxa_helper.cs"
-        ).read_text(encoding="utf-8")
+        source = _support.read_helper_source()
         unlink_start = source.index("static Dictionary<string, object> CmdUnlinkPartRelation(")
         unlink_end = source.index("static List<IEAPProductEntity> GetAllProductsList()", unlink_start)
         unlink_body = source[unlink_start:unlink_end]
@@ -117,9 +105,7 @@ class HelperConfirmationGuardTests(unittest.TestCase):
         self.assertIn('"link_class_id"', source[link_start:link_end])
 
     def test_select_option_and_click_primary_button_guards(self):
-        source = Path(
-            _support.APP_DIR, "caxa", "caxa_helper", "caxa_helper.cs"
-        ).read_text(encoding="utf-8")
+        source = _support.read_helper_source()
         sel_start = source.index("static bool SelectOptionAndVerify(")
         sel_end = source.index("static bool ClickUniqueChild(", sel_start)
         sel_body = source[sel_start:sel_end]

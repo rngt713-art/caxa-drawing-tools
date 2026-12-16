@@ -6,12 +6,12 @@
 
 ## 1. 当前验证基线
 
-截至 2026-12-15：
+截至 2026-12-16：
 
 | 检查 | 当前结果 |
 | --- | --- |
 | Python 字节码编译 | `python -m compileall -q app tests` 通过 |
-| 全量单元测试 | `python -m unittest discover -s tests -p "test_*.py"`：`461` 项通过，`skipped=2` |
+| 全量单元测试 | `python -m unittest discover -s tests -p "test_*.py"`：`477` 项通过，`skipped=2` |
 | 独立验收 | `19` 项通过 |
 | 边界/C# 源码验收 | `9` 项通过 |
 | 真实 Tk UI 验收 | `49` 项通过 |
@@ -34,14 +34,15 @@
 
 | 工件 | SHA-256 | 说明 |
 | --- | --- | --- |
-| `app/caxa/caxa_helper/caxa_helper.cs` | `0eaebb147761ccce949d3f21f273fc46d9766d6fc038cb117d22903456aab794` | 目标 Product 目录窄解析、单边关系窄查询与 `find_product_folder` 缓存复用 |
-| `app/caxa/caxa_helper/caxa_helper.exe` | `4d42575f52e4a818f601c72fae45098e08ce03563e9244d41d6056026d771cb6` | 当前 x86 helper（含 `find_part_relation` 与目标 Product 目录解析） |
+| `app/caxa/caxa_helper/*.cs`（6 文件聚合） | `528ff2e6ef73a246d769a8c209b9e434027e7cad3ee4354840ad2579c053d9c6` | Core / Product-Part / SQL-Read / Write-Workflow / Link-Program / DialogGuard 聚合指纹 |
+| `app/caxa/caxa_helper/caxa_helper.exe` | `4328de44ad2f9a47866aec99bef9558086146cc7cb6734cd6471c2c49b5c26d4` | 当前 x86 helper（6 个 partial class 文件重新编译） |
 | `outputs/release-v1.4.0-qt6-preview.50/CAXA-Drawing-Uploader-Qt6-Preview.exe` | `3412dc79e52d0b6ff3a4a7ecb18d303235cb696b2ef05aa0852cdbdc545b692d` | 预检父级锚点复用版（内嵌新 helper） |
 | `outputs/CAXA-Qt6-preview.50-预检父级锚点复用版.zip` | `ac05aa452825056c18013d317c3d6ab8526de9d12004a08dc3bb3a0b5fa8cfc0` | 当前现场验收包 |
 
 当前代码在 `feat/qt6-frontend` 的 `42491154844e51ab53e521806b584f51dca6d1f5`
 基础上，完成 §13 的 Product 目录窄解析、Part 关系窄查询和 §14 的预检父级
-锚点复用，并包含 2026-12-15 的“已有原件仅升版与已有关系区分”修复。当前
+锚点复用，并包含 2026-12-15 至 2026-12-16 的“已有原件仅升版与已有关系区分”、
+F-01～F-08 架构治理以及 F-06/F-07/F-09 结构拆分。当前
 `preview.50` 工件早于本次修复，现场复测需重新构建。
 
 ## 3. 当前现场状态
@@ -381,3 +382,37 @@ skip scope_denied(... upload=True,auto=False,allow_dup=False)
 - 全量离线单元测试 `python -m unittest discover -s tests -q`：**`477` 项通过（`skipped=2`）**；
 - 4 套外部验收脚本（`tests/run_external_acceptance.py`）：**`79` 项全部通过**（`independent_acceptance.py` 19、`boundary_acceptance.py` 9、`ui_acceptance.py` 49、`process_only_ui_acceptance.py` 2）；
 - Qt 离屏启动冒烟（`QT_QPA_PLATFORM=offscreen` 实例化并正常关闭 `MainWindow`）通过（`CAXA 图纸工具 v1.4.0`）。
+
+## 16. 2026-12-16 F-06/F-07/F-08/F-09 结构拆分
+
+- **F-06（`DesignTreeLocator`）**：`_locate_owner_from_context()` 收口为
+  `_locate_owner(..., context=ctx, prefer_cache=False)` 的兼容包装；统一复用
+  context 的 Product canonical folder 与 `root_edges`，保留
+  `DesignTreeLocator.locate()` 唯一入口和原错误/歧义语义。文件由 1,716 行降到
+  1,563 行。
+- **F-07（`CaxaQueryService` 内部子服务）**：新增
+  `app/query_errors.py`、`app/document_preview_service.py` 和
+  `app/drawing_export_service.py`；`CaxaQueryService` 保持全部公共签名不变并
+  委托 PDF 预览/页数计算和图纸包/图号清单导出，主文件降到约 2,577 行。
+  `PartReadAdapter`、helper 会话与优先级闸门继续留在门面内。
+- **F-08（`caxa_helper.cs` 多文件拆分）**：拆成 6 个 `partial class CaxaHelper`
+  文件；`build_helper.ps1` 与 `build_all.ps1` 改为显式编译 6 文件集合并按文件名
+  排序聚合源码 SHA-256；`tests/_support.py::read_helper_source()` 统一读取完整
+  helper 源码。x86 重编通过：
+  - helper 聚合源码 SHA-256
+    `528ff2e6ef73a246d769a8c209b9e434027e7cad3ee4354840ad2579c053d9c6`
+  - helper EXE SHA-256
+    `4328de44ad2f9a47866aec99bef9558086146cc7cb6734cd6471c2c49b5c26d4`
+- **F-09（上传计划覆盖层）**：`planned_node_id()`、
+  `document_change_node_id()`、`_item_has_existing_original()` 与
+  `collect_planned_tree_nodes()` 移至
+  [`app/qt_ui/upload_plan_overlay.py`](../app/qt_ui/upload_plan_overlay.py)；
+  `upload_design_tree.py` 保留同名导入兼容现有调用。Qt 页面状态机仍待后续拆分。
+
+验证结果：
+
+- `python -m unittest discover -s tests -p "test_*.py"`：`477` 项通过，`skipped=2`；
+- helper 定向测试：`28` 项通过；
+- 4 套外部验收：`79` 项全部通过（19 + 9 + 49 + 2）；
+- x86 `build_helper.ps1 -Force` 编译成功并更新 `build/caxa_helper.json`；
+- `python -m compileall -q app tests` 与 `git diff --check` 通过。

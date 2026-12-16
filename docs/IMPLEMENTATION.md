@@ -18,7 +18,10 @@ app/
 ├── qt_main.py                # PySide6/Qt6 预览端入口与双页签/升版/写后同步路由
 ├── part_context.py           # 领域 DTO、三态 ReferenceState、ReadResult、PathState、PartReadPort 与 PartContextResolver
 ├── query_view.py             # Tk 独立只读查询页、文档表、预览/版本/流程视图
-├── query_service.py          # PartReadPort 实现、单命令优先级闸门、Tk 同名公共查询兼容、版本下载与 PDF/导出
+├── query_service.py          # CaxaQueryService 门面：PartReadPort、单命令优先级闸门、Tk 同名兼容与版本下载
+├── query_errors.py           # 查询/取消共享异常，供门面与内部子服务复用
+├── document_preview_service.py # PDF 页数、预览渲染与缓存（门面委托）
+├── drawing_export_service.py # 单零件/子项/图号清单批量导出与 ZIP/清单（门面委托）
 ├── clipboard_files.py        # Windows CF_HDROP 真实文件剪贴板
 ├── diagnostics.py            # 脱敏诊断包、日志/SQLite 快照与清单
 ├── design_tree.py            # DesignTreeStore SQLite Schema v3 缓存（稳定边节点 ID、node_write_seq、children_staging 与 freshness）
@@ -39,7 +42,8 @@ app/
 ├── qt_ui/
 │   ├── design_tree_presenter.py # 两页共用的保留其余展开分支的目标链展开器
 │   ├── upload_page.py        # Qt6 上传页与单图升版协调入口
-│   ├── upload_design_tree.py # Qt6 上传页右侧设计树、计划变更覆盖层与公共定位接入
+│   ├── upload_design_tree.py # Qt6 上传页右侧设计树、覆盖层渲染与公共定位接入
+│   ├── upload_plan_overlay.py # 纯 Python 上传计划覆盖层、计划节点 ID 与已有原件判定
 │   ├── upload_tree.py        # Qt6 层级树、拖放和关系编辑
 │   ├── query_page.py         # Qt6 设计树、查询、取消、定位、文档与预览
 │   ├── query_preview.py      # Qt6 PDF 预览控件
@@ -52,7 +56,12 @@ app/
     ├── fixture_bridge.py     # 无 CAXA 环境下同步实现 PartReadPort / 新 helper 只读协议与三态 reference 的离线夹具
     ├── uploader.py           # 面向 CAXA 业务的 Part/Product/Drawing/Relation/Workflow 操作
     └── caxa_helper/
-        └── caxa_helper.cs    # .NET Framework 4 / x86 COM 调用 CAXA EAP SDK、part_basic_by_id、严格 TryParseReferenceFlag 与弹窗守卫
+        ├── caxa_helper.cs    # Core：字段、基础工具与对象查找
+        ├── PlmProductPartCommands.cs # PLM、登录、Product/ProductFolder 与 Part 命令
+        ├── SqlReadCommands.cs # 固定只读 SQL、分页、导航与只读查询命令
+        ├── WriteDocumentWorkflowCommands.cs # 创建、上传、文档写入/读取与流程
+        ├── LinkAndProgramCommands.cs # Part 建链、关系窄查询与协议主循环
+        └── DialogGuard.cs    # Win32/UIA 自动确认与弹窗守卫
 ```
 
 > **边界提示**：`app/recognize_*` 等视觉识别模块已弃用；`agent-mcp/` 仅为冻结的一次性接入示例，与正式上传端核心演进保持隔离。
@@ -157,8 +166,12 @@ app/
 
 ---
 
-## 6. `CaxaBridge` 与 `caxa_helper.exe`（`bridge.py`、`caxa_helper.cs`）
+## 6. `CaxaBridge` 与 `caxa_helper.exe`（`bridge.py`、helper partial 文件集合）
 
+- **源码组织与构建指纹**：`caxa_helper` 由 6 个 `partial class CaxaHelper` 的
+  `.cs` 文件组成（见 §1 模块地图）。`build_helper.ps1` / `build_all.ps1` 只编译
+  这 6 个固定文件，按文件名排序拼接后计算聚合 SHA-256 并写入
+  `build/caxa_helper.json`；同目录 `dump_api.cs` / `smoke.cs` 不参与 helper 构建。
 - **子进程管线**：`CaxaBridge` 使用同一把锁串行管理子进程启动、`login` 状态与标准输入/输出收发；启动后立即启动独立后台线程持续排空 `stderr` 并保留最近 300 行，避免缓冲区写满挂死并在超时/崩溃时作为诊断附加到 `CaxaError.detail`。
 - **读写命令分界**：
   - `READ_COMMANDS`（包含 `product_folder_index`、`part_info`、`part_drawings`、`find_product_by_part`、`workflow_info` 等）查询超时可安全报错并按规则清理会话；

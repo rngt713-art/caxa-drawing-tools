@@ -14,7 +14,17 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-$cs = Join-Path $PSScriptRoot "caxa_helper.cs"
+$helperSourceNames = @(
+    "caxa_helper.cs",
+    "DialogGuard.cs",
+    "LinkAndProgramCommands.cs",
+    "PlmProductPartCommands.cs",
+    "SqlReadCommands.cs",
+    "WriteDocumentWorkflowCommands.cs"
+)
+$csFiles = @(
+    $helperSourceNames | ForEach-Object { Join-Path $PSScriptRoot $_ }
+)
 $out = Join-Path $PSScriptRoot "caxa_helper.exe"
 $buildRecord = Join-Path $PSScriptRoot "..\..\..\build\caxa_helper.json"
 $csc = "C:\Windows\Microsoft.NET\Framework\v4.0.30319\csc.exe"
@@ -60,9 +70,35 @@ $refs = @(
     $frameworkRefs
 )
 
-if (-not (Test-Path $cs)) { throw "找不到源码：$cs" }
-Write-Host "源码：$cs"
-$sourceHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $cs).Hash.ToLowerInvariant()
+$missingSources = @($csFiles | Where-Object { -not (Test-Path -LiteralPath $_ -PathType Leaf) })
+if ($missingSources.Count -gt 0) {
+    throw ("找不到 helper C# 源码：" + ($missingSources -join ", "))
+}
+
+function Get-HelperSourceHash([string[]]$Files) {
+    $stream = New-Object System.IO.MemoryStream
+    try {
+        foreach ($file in $Files) {
+            $nameBytes = [System.Text.Encoding]::UTF8.GetBytes(
+                (Split-Path $file -Leaf) + "`0"
+            )
+            [void]$stream.Write($nameBytes, 0, $nameBytes.Length)
+            $bytes = [System.IO.File]::ReadAllBytes($file)
+            [void]$stream.Write($bytes, 0, $bytes.Length)
+            $stream.WriteByte(0)
+        }
+        $sha = [System.Security.Cryptography.SHA256]::Create()
+        $digest = $sha.ComputeHash($stream.ToArray())
+        return ([BitConverter]::ToString($digest) -replace '-', '').ToLowerInvariant()
+    }
+    finally {
+        $stream.Dispose()
+    }
+}
+
+Write-Host "源码文件（按文件名排序）："
+$csFiles | ForEach-Object { Write-Host "  $_" }
+$sourceHash = Get-HelperSourceHash -Files $csFiles
 Write-Host "源码 SHA256：$sourceHash"
 
 $missing = @()
@@ -102,13 +138,13 @@ if (Test-Path -LiteralPath $icon -PathType Leaf) {
     $arguments += "/win32icon:$icon"
 }
 foreach ($ref in $refs) { $arguments += "/r:$ref" }
-$arguments += $cs
+$arguments += $csFiles
 
 & $csc @arguments
 if ($LASTEXITCODE -ne 0 -or -not (Test-Path $out)) {
     throw "编译失败（退出码 $LASTEXITCODE）"
 }
-if ((Get-FileHash -Algorithm SHA256 -LiteralPath $cs).Hash.ToLowerInvariant() -ne $sourceHash) {
+if ((Get-HelperSourceHash -Files $csFiles) -ne $sourceHash) {
     throw "编译期间 helper 源码发生变化，请重新编译。"
 }
 $exeHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $out).Hash.ToLowerInvariant()

@@ -1,6 +1,6 @@
 # 项目交接（HANDOFF）
 
-> 当前快照日期：2026-12-15。开始修改查询、设计树、helper 或上传写链路前，
+> 当前快照日期：2026-12-16。开始修改查询、设计树、helper 或上传写链路前，
 > 先读 [`CORE_CONSTRAINTS.md`](CORE_CONSTRAINTS.md)、
 > [`BUSINESS_REQUIREMENTS.md`](BUSINESS_REQUIREMENTS.md)、
 > [`IMPLEMENTATION.md`](IMPLEMENTATION.md)；涉及 C# helper 时加读
@@ -25,6 +25,22 @@
   - **F-03 `DesignTreeCache` 短连接 PRAGMA 修复**：在 `_connect()` 中为每条连接设置 `PRAGMA synchronous=NORMAL` 和 `PRAGMA temp_store=MEMORY`；`TaskJournal` 保持严格持久化不变。
   - **F-04 Qt 页面边界封堵**：`DesignTreeCache` 新增窄查询方法（`find_fresh_product_node`、`find_unique_owner_part_node`、`has_fresh_owner_part_node`、`check_fresh_cached_target`）；`UploadDesignTreePanel` 改用 `part_context.normalize_folder_path` 与本地 UI 计划键，移除 `design_tree._normalize_folder_path` 与 `product_node_id` 穿透；`QtQueryPage.open_uploaded_version()` 彻底移除 `service.navigate()` / `service.documents()` 兼容分支，统一走 `PartContextResolver.search()` + `resolve()`。
   - **F-05 AST 架构守卫**：新增 [`tests/test_architecture_guards.py`](../tests/test_architecture_guards.py) 强制校验核心模块不反向依赖 UI、Qt 页面不穿透私有/节点 ID/`navigate` 边界、写与状态链路不将 `reference` 交给 `bool()`。
+- **2026-12-16 F-06 至 F-09 结构拆分（代码已合入，待重建现场包复测）**：
+  - **F-06 `DesignTreeLocator`**：`_locate_owner_from_context()` 收口为
+    `_locate_owner(..., context=ctx, prefer_cache=False)` 兼容包装；统一复用
+    PartContext 的 canonical folder 与 `root_edges`，主文件 1,716→1,563 行。
+  - **F-07 `CaxaQueryService`**：拆出 [`query_errors.py`](../app/query_errors.py)、
+    [`document_preview_service.py`](../app/document_preview_service.py) 与
+    [`drawing_export_service.py`](../app/drawing_export_service.py)；
+    门面保留全部公共签名，主文件 3,220→2,577 行。
+  - **F-08 helper 多文件**：`caxa_helper.cs` 拆为 6 个 `partial class CaxaHelper`
+    文件（Core、Product/Part、SQL/Read、Write/Document/Workflow、
+    Link/Program、DialogGuard）；构建脚本改为按固定 6 文件集合编译与聚合哈希，
+    测试统一用 `_support.read_helper_source()`。
+  - **F-09 上传计划覆盖层**：计划节点 ID、已有原件判断和
+    `collect_planned_tree_nodes()` 移至
+    [`upload_plan_overlay.py`](../app/qt_ui/upload_plan_overlay.py)，
+    `upload_design_tree.py` 保留同名导入。Qt 页面状态机仍待后续拆分。
 - **2026-12-15 已有原件仅升版修复（F-00，代码已合入，待重建现场包）**：
   - 诊断任务 `T20261215160748-bac63c` 中 `01.59.OV.03-01/-07` 的 PDF 已写入
     `b.2`，但预检读到的已有 `own` 关系在 UI 合并和 bundle 归一化时丢失；
@@ -66,11 +82,11 @@
 
 - 最新离线基线：`477` 项单元测试（`skipped=2`，含 F-01..F-05 新增回归与 AST 架构守卫）、
   `4` 套外部验收共 `79` 项、`compileall`、`git diff --check` 与 Qt 离屏启动冒烟全部通过；
-  工作机现场测试包需基于最新代码重新打包（`preview.50` 早于 F-00..F-05）。
-- helper 源码 SHA-256：
-  `0eaebb147761ccce949d3f21f273fc46d9766d6fc038cb117d22903456aab794`
+  工作机现场测试包需基于最新代码重新打包（`preview.50` 早于 F-00..F-09）。
+- helper 6 文件聚合源码 SHA-256：
+  `528ff2e6ef73a246d769a8c209b9e434027e7cad3ee4354840ad2579c053d9c6`
 - helper EXE SHA-256：
-  `4d42575f52e4a818f601c72fae45098e08ce03563e9244d41d6056026d771cb6`
+  `4328de44ad2f9a47866aec99bef9558086146cc7cb6734cd6471c2c49b5c26d4`
 - preview.50 EXE SHA-256：
   `3412dc79e52d0b6ff3a4a7ecb18d303235cb696b2ef05aa0852cdbdc545b692d`
 - preview.50 ZIP：

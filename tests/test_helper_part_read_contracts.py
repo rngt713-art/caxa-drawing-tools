@@ -29,12 +29,6 @@ from part_context import (
 from query_service import CaxaQueryService, QueryCancelledError
 
 
-HELPER_CS = (
-    Path(_support.APP_DIR)
-    / "caxa"
-    / "caxa_helper"
-    / "caxa_helper.cs"
-)
 CSC = shutil.which("csc") or os.path.join(
     os.environ.get("WINDIR", r"C:\Windows"),
     "Microsoft.NET",
@@ -91,7 +85,7 @@ def _connected_service(bridge, cache_root: str) -> CaxaQueryService:
 
 class HelperStaticAndCompiledContractTests(unittest.TestCase):
     def test_csharp_helper_source_contracts(self):
-        source = HELPER_CS.read_text(encoding="utf-8")
+        source = _support.read_helper_source()
         self.assertIn("TryParseReferenceFlag(", source)
         self.assertIsNone(re.search(r"\bParseReferenceFlag\b", source))
         self.assertNotIn("bool.TryParse(referenceText", source)
@@ -155,7 +149,7 @@ class HelperStaticAndCompiledContractTests(unittest.TestCase):
         "Windows C# compiler required",
     )
     def test_compiled_try_parse_reference_flag_behavior(self):
-        source = HELPER_CS.read_text(encoding="utf-8")
+        source = _support.read_helper_source()
         start = source.index("    static bool TryParseReferenceFlag(")
         end = source.index("\n    }", start) + len("\n    }")
         method_src = source[start:end]

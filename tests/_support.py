@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+from pathlib import Path
 import shutil
 import sys
 import tempfile
@@ -12,6 +13,23 @@ import contextlib
 APP_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "app")
 if APP_DIR not in sys.path:
     sys.path.insert(0, APP_DIR)
+
+
+def read_helper_source() -> str:
+    """Read all partial C# helper sources in deterministic filename order."""
+    helper_dir = Path(APP_DIR) / "caxa" / "caxa_helper"
+    return "\n".join(
+        (helper_dir / name).read_text(encoding="utf-8")
+        for name in (
+            "caxa_helper.cs",
+            "DialogGuard.cs",
+            "LinkAndProgramCommands.cs",
+            "PlmProductPartCommands.cs",
+            "SqlReadCommands.cs",
+            "WriteDocumentWorkflowCommands.cs",
+        )
+    )
+
 
 import drawing_bundle  # noqa: E402
 import journal as journal_module  # noqa: E402

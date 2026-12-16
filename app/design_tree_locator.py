@@ -130,22 +130,6 @@ class DesignTreeLocator:
                 priority=priority,
             )
         target_id = _int_id(part_id)
-        if (
-            context is not None
-            and target_id > 0
-            and context.ref.part_id == target_id
-            and context.owner_chain.is_usable()
-        ):
-            context_result = self._locate_owner_from_context(
-                context,
-                part_id=target_id,
-                expected_identity=expected_identity,
-                folder_path=folder_path or hint_map.get("folder_path") or "",
-                hints=hint_map,
-                token=token,
-            )
-            if context_result.state != PathState.INCOMPLETE:
-                return context_result
         return self._locate_owner(
             target_id,
             expected_identity=expected_identity,
@@ -155,6 +139,7 @@ class DesignTreeLocator:
             prefer_cache=prefer_cache,
             token=token,
             priority=priority,
+            context=context,
         )
 
     def _locate_owner_from_context(
@@ -167,249 +152,18 @@ class DesignTreeLocator:
         hints: dict[str, Any] | None = None,
         token: CancellationToken | None = None,
     ) -> LocateResult:
-        """Persist a path from an already-resolved search PartContext.
-
-        Search already obtained Product, owner chain and target properties.
-        Only the Product-root link is queried here to recover its stable edge ID.
-        """
-        pid = _int_id(part_id or ctx.ref.part_id)
-        expected = _text(expected_identity or ctx.ref.identity)
-        if pid <= 0:
-            return LocateResult(
-                state=PathState.NOT_FOUND,
-                intent=PathIntent.OWNER,
-                context=ctx,
-                errors=("缺少有效的 part_id",),
-            )
-        basic = ctx.basic.value
-        if (
-            expected
-            and basic is not None
-            and basic.identity
-            and basic.identity.casefold() != expected.casefold()
-        ):
-            return LocateResult(
-                state=PathState.INCOMPLETE,
-                intent=PathIntent.OWNER,
-                context=ctx,
-                errors=(
-                    "Part(%d) 实测图号 %s 与定位图号 %s 不一致"
-                    % (pid, basic.identity, expected),
-                ),
-            )
-        if (
-            ctx.basic.state == ReadState.ERROR
-            or ctx.owner_chain.state == ReadState.ERROR
-            or not ctx.owner_chain.is_usable()
-        ):
-            return LocateResult(
-                state=PathState.INCOMPLETE,
-                intent=PathIntent.OWNER,
-                context=ctx,
-                warnings=ctx.owner_chain.warnings,
-                errors=ctx.owner_chain.errors or ctx.basic.errors,
-            )
-        evidence: OwnerChainEvidence | None = ctx.owner_chain.value
-        if evidence is None or evidence.path_state != PathState.RESOLVED:
-            return LocateResult(
-                state=(
-                    evidence.path_state
-                    if evidence is not None
-                    else PathState.INCOMPLETE
-                ),
-                intent=PathIntent.OWNER,
-                context=ctx,
-                warnings=evidence.warnings if evidence is not None else (),
-                errors=evidence.errors if evidence is not None else (),
-                evidence=(
-                    {"candidate_chains": evidence.candidate_chains}
-                    if evidence is not None
-                    else {}
-                ),
-            )
-
-        products = tuple(ctx.products.value or evidence.products or ())
-        matched_ids = set(evidence.matched_product_ids)
-        candidates = [
-            product
-            for product in products
-            if not matched_ids or product.product_id in matched_ids
-        ]
+        """Compatibility wrapper for callers that already hold a PartContext."""
         hint_map = dict(hints or {})
-        product_hint = _int_id(hint_map.get("product_id"))
-        if product_hint > 0:
-            narrowed = [
-                product
-                for product in candidates
-                if product.product_id == product_hint
-            ]
-            if narrowed:
-                candidates = narrowed
-        if len(candidates) != 1:
-            return LocateResult(
-                state=(
-                    PathState.AMBIGUOUS
-                    if candidates
-                    else PathState.INCOMPLETE
-                ),
-                intent=PathIntent.OWNER,
-                context=ctx,
-                warnings=(
-                    "搜索上下文包含多个所属 Product，需显式消歧",
-                )
-                if len(candidates) > 1
-                else (),
-                errors=(
-                    "无法从搜索上下文唯一确定所属 Product",
-                )
-                if not candidates
-                else (),
-            )
-        product = candidates[0]
-
-        paths = list(
-            dict.fromkeys(
-                normalized
-                for normalized in (
-                    normalize_folder_path(value)
-                    for value in product.folder_paths
-                )
-                if normalized
-            )
-        )
-        hint_path = normalize_folder_path(folder_path)
-        if hint_path:
-            exact = [
-                value
-                for value in paths
-                if folder_path_key(value) == folder_path_key(hint_path)
-            ]
-            if exact:
-                paths = exact
-        if len(paths) != 1:
-            return LocateResult(
-                state=(
-                    PathState.AMBIGUOUS
-                    if paths
-                    else PathState.INCOMPLETE
-                ),
-                intent=PathIntent.OWNER,
-                context=ctx,
-                warnings=(
-                    "Product 对应多个 ProductFolder，需显式消歧",
-                )
-                if len(paths) > 1
-                else (),
-                errors=(
-                    "搜索上下文缺少 ProductFolder canonical path",
-                )
-                if not paths
-                else (),
-            )
-        resolved_folder = paths[0]
-
-        root_edge = next(
-            (
-                edge
-                for edge in evidence.root_edges
-                if edge.parent_id == product.product_id
-                and edge.child_id == evidence.root_part_id
-            ),
-            None,
-        )
-        if root_edge is None:
-            root_res = self._resolver.port.product_root_parts_read(
-                product.product_id,
-                token=token,
-                priority=RequestPriority.INTERACTIVE,
-            )
-            if root_res.state == ReadState.CANCELLED:
-                return LocateResult(
-                    state=PathState.CANCELLED,
-                    intent=PathIntent.OWNER,
-                    context=ctx,
-                    errors=("请求已取消",),
-                )
-            if not root_res.is_usable() or not root_res.complete:
-                return LocateResult(
-                    state=PathState.INCOMPLETE,
-                    intent=PathIntent.OWNER,
-                    context=ctx,
-                    warnings=root_res.warnings,
-                    errors=root_res.errors or ("Product 根零件关系读取不完整",),
-                )
-            root_edge = next(
-                (
-                    edge
-                    for edge in (root_res.value or ())
-                    if edge.child_id == evidence.root_part_id
-                ),
-                None,
-            )
-        if root_edge is None:
-            return LocateResult(
-                state=PathState.INCOMPLETE,
-                intent=PathIntent.OWNER,
-                context=ctx,
-                errors=("Product 根零件关系未包含目标根零件",),
-            )
-
-        f_nid = folder_node_id(resolved_folder)
-        p_nid = product_node_id(product.product_id, resolved_folder)
-        root_nid = product_root_node_id(
-            p_nid,
-            evidence.root_part_id,
-            link_id=root_edge.link_id,
-            link_class_id=root_edge.link_class_id,
-        )
-        target_nid = root_nid
-        for edge in evidence.edges:
-            target_nid = part_node_id(
-                target_nid,
-                edge.child_id,
-                link_id=edge.link_id,
-                link_class_id=edge.link_class_id,
-            )
-        full_edges = (root_edge, *evidence.edges)
-        committed_nid = self._store.upsert_path_skeleton(
-            folder_path=resolved_folder,
-            product=product.to_legacy_dict(),
-            chain_nodes=[
-                {
-                    "object_id": node_id,
-                    "identity": identity,
-                    "name": name,
-                }
-                for node_id, identity, name in evidence.chain_nodes
-            ],
-            edges=full_edges,
-            account_key=self._resolver.port.account_key,
-            cache_path=self._store.path,
-            session_generation=ctx.session_generation,
-            source=ctx.owner_chain.source,
-        )
-        design_path = DesignPath(
-            folder_path=resolved_folder,
-            product_id=product.product_id,
-            root_part_id=evidence.root_part_id,
-            edges=full_edges,
-            kind=PathIntent.OWNER,
-            product_identity=product.identity,
-            product_name=product.name,
-            root_identity=evidence.chain_nodes[0][1],
-            root_name=evidence.chain_nodes[0][2],
-            target_part_id=pid,
-            folder_node_id=f_nid,
-            product_node_id=p_nid,
-            target_node_id=committed_nid or target_nid,
-        )
-        return LocateResult(
-            state=PathState.RESOLVED,
-            intent=PathIntent.OWNER,
-            design_path=design_path,
-            node_id=design_path.target_node_id,
+        return self._locate_owner(
+            _int_id(part_id or ctx.ref.part_id),
+            expected_identity=_text(expected_identity or ctx.ref.identity),
+            product_id=_int_id(hint_map.get("product_id")),
+            folder_path=folder_path,
+            hints=hint_map,
+            prefer_cache=False,
+            token=token,
+            priority=RequestPriority.INTERACTIVE,
             context=ctx,
-            evidence={"source": "resolved_part_context"},
         )
 
     def _ensure_folders_loaded(
@@ -1223,6 +977,7 @@ class DesignTreeLocator:
         token: CancellationToken | None,
         priority: RequestPriority,
         resolve_ctx: ResolveContext | None = None,
+        context: PartContext | None = None,
     ) -> LocateResult:
         if part_id <= 0:
             return LocateResult(
@@ -1232,7 +987,12 @@ class DesignTreeLocator:
             )
 
         norm_folder_hint = normalize_folder_path(folder_path)
-        if prefer_cache:
+        context_reused = bool(
+            context is not None
+            and context.ref.part_id == part_id
+            and context.owner_chain.is_usable()
+        )
+        if prefer_cache and not context_reused:
             cached = self._cached_owner_candidates(
                 part_id,
                 expected_identity=expected_identity,
@@ -1257,16 +1017,20 @@ class DesignTreeLocator:
                     evidence={"source": "cache"},
                 )
 
-        sections = ("basic", "products", "owner_chain")
-        ctx = self._resolver.resolve(
-            part_id,
-            expected_identity=expected_identity,
-            hints=hints,
-            sections=sections,
-            token=token,
-            priority=priority,
-            resolve_ctx=resolve_ctx,
-        )
+        if context_reused:
+            ctx = context
+            assert ctx is not None
+        else:
+            sections = ("basic", "products", "owner_chain")
+            ctx = self._resolver.resolve(
+                part_id,
+                expected_identity=expected_identity,
+                hints=hints,
+                sections=sections,
+                token=token,
+                priority=priority,
+                resolve_ctx=resolve_ctx,
+            )
         if ctx.basic.state == ReadState.CANCELLED or (
             ctx.owner_chain.state == ReadState.CANCELLED
         ):
@@ -1284,6 +1048,23 @@ class DesignTreeLocator:
                 warnings=ctx.basic.warnings,
                 errors=ctx.basic.errors,
             )
+        basic = ctx.basic.value
+        if (
+            expected_identity
+            and basic is not None
+            and basic.identity
+            and basic.identity.casefold()
+            != expected_identity.casefold()
+        ):
+            return LocateResult(
+                state=PathState.INCOMPLETE,
+                intent=PathIntent.OWNER,
+                context=ctx,
+                errors=(
+                    "Part(%d) 实测图号 %s 与定位图号 %s 不一致"
+                    % (part_id, basic.identity, expected_identity),
+                ),
+            )
 
         oc_res = ctx.owner_chain
         evidence: OwnerChainEvidence | None = oc_res.value
@@ -1294,6 +1075,14 @@ class DesignTreeLocator:
                 context=ctx,
                 warnings=oc_res.warnings,
                 errors=oc_res.errors,
+            )
+        if oc_res.state == ReadState.ERROR or not oc_res.is_usable():
+            return LocateResult(
+                state=PathState.INCOMPLETE,
+                intent=PathIntent.OWNER,
+                context=ctx,
+                warnings=oc_res.warnings,
+                errors=oc_res.errors or ctx.basic.errors,
             )
         if evidence.path_state in (
             PathState.CANCELLED,
@@ -1341,88 +1130,136 @@ class DesignTreeLocator:
         cached_product_folder_keys: set[str] = set()
         for prod in candidate_products:
             # Verify Product-Part root link identity & canonical folder path
-            root_parts_res = self._resolver.port.product_root_parts_read(
-                prod.product_id, token=token, priority=priority
-            )
-            all_warnings.extend(root_parts_res.warnings)
-            all_errors.extend(root_parts_res.errors)
-            if root_parts_res.state == ReadState.CANCELLED:
-                return LocateResult(
-                    state=PathState.CANCELLED,
-                    intent=PathIntent.OWNER,
-                    context=ctx,
-                    errors=("请求已取消",),
-                )
-            if not root_parts_res.complete or not root_parts_res.is_usable():
-                any_incomplete = True
-                continue
             root_edge = next(
                 (
-                    e
-                    for e in (root_parts_res.value or ())
-                    if e.child_id == evidence.root_part_id
+                    edge
+                    for edge in evidence.root_edges
+                    if edge.parent_id == prod.product_id
+                    and edge.child_id == evidence.root_part_id
                 ),
                 None,
             )
             if root_edge is None:
-                continue
-
-            raw_folders: list[str] = []
-            verified_folder_keys: set[str] = set()
-            if norm_folder_hint:
-                raw_folders.append(norm_folder_hint)
-            for fp in prod.folder_paths:
-                nfp = normalize_folder_path(fp)
-                if nfp and nfp not in raw_folders:
-                    raw_folders.append(nfp)
-                if nfp:
-                    verified_folder_keys.add(folder_path_key(nfp))
-            if prefer_cache:
-                for product_node in self._store.find_product_nodes(prod.product_id):
-                    ancestors = self._store.ancestor_path(
-                        str(product_node.get("node_id") or "")
-                    )
-                    folder_row = next(
-                        (
-                            row
-                            for row in reversed(ancestors)
-                            if str(row.get("kind") or "") == "folder"
-                        ),
-                        None,
-                    )
-                    if folder_row is None:
-                        continue
-                    cached_path = self._canonical_display_for_folder(
-                        _text(folder_row.get("display_path") or folder_row.get("identity"))
-                    )
-                    if cached_path and cached_path not in raw_folders:
-                        raw_folders.append(cached_path)
-                    if cached_path:
-                        cached_product_folder_keys.add(
-                            folder_path_key(cached_path)
-                        )
-            if not raw_folders:
-                pfp_res = self._resolver.port.product_folder_paths_read(
-                    prod.product_id,
-                    force_refresh=not prefer_cache,
-                    token=token,
-                    priority=priority,
+                root_parts_res = self._resolver.port.product_root_parts_read(
+                    prod.product_id, token=token, priority=priority
                 )
-                all_warnings.extend(pfp_res.warnings)
-                all_errors.extend(pfp_res.errors)
-                if pfp_res.state == ReadState.CANCELLED:
+                all_warnings.extend(root_parts_res.warnings)
+                all_errors.extend(root_parts_res.errors)
+                if root_parts_res.state == ReadState.CANCELLED:
                     return LocateResult(
                         state=PathState.CANCELLED,
                         intent=PathIntent.OWNER,
                         context=ctx,
                         errors=("请求已取消",),
                     )
-                if not pfp_res.complete:
+                if not root_parts_res.complete or not root_parts_res.is_usable():
                     any_incomplete = True
-                for fp in pfp_res.value or ():
+                    continue
+                root_edge = next(
+                    (
+                        e
+                        for e in (root_parts_res.value or ())
+                        if e.child_id == evidence.root_part_id
+                    ),
+                    None,
+                )
+            if root_edge is None:
+                continue
+
+            raw_folders: list[str] = []
+            verified_folder_keys: set[str] = set()
+            context_folder_keys: set[str] = set()
+            if context_reused:
+                context_paths = list(
+                    dict.fromkeys(
+                        normalized
+                        for normalized in (
+                            normalize_folder_path(path)
+                            for path in prod.folder_paths
+                        )
+                        if normalized
+                    )
+                )
+                if norm_folder_hint:
+                    hint_key = folder_path_key(norm_folder_hint)
+                    exact = [
+                        path
+                        for path in context_paths
+                        if folder_path_key(path) == hint_key
+                    ]
+                    if exact:
+                        context_paths = exact
+                if not context_paths:
+                    any_incomplete = True
+                    all_errors.append(
+                        "搜索上下文缺少 ProductFolder canonical path"
+                    )
+                    continue
+                raw_folders = list(context_paths)
+                verified_folder_keys = {
+                    folder_path_key(path) for path in raw_folders
+                }
+                context_folder_keys = set(verified_folder_keys)
+            else:
+                if norm_folder_hint:
+                    raw_folders.append(norm_folder_hint)
+                for fp in prod.folder_paths:
                     nfp = normalize_folder_path(fp)
                     if nfp and nfp not in raw_folders:
                         raw_folders.append(nfp)
+                    if nfp:
+                        verified_folder_keys.add(folder_path_key(nfp))
+                if prefer_cache:
+                    for product_node in self._store.find_product_nodes(
+                        prod.product_id
+                    ):
+                        ancestors = self._store.ancestor_path(
+                            str(product_node.get("node_id") or "")
+                        )
+                        folder_row = next(
+                            (
+                                row
+                                for row in reversed(ancestors)
+                                if str(row.get("kind") or "") == "folder"
+                            ),
+                            None,
+                        )
+                        if folder_row is None:
+                            continue
+                        cached_path = self._canonical_display_for_folder(
+                            _text(
+                                folder_row.get("display_path")
+                                or folder_row.get("identity")
+                            )
+                        )
+                        if cached_path and cached_path not in raw_folders:
+                            raw_folders.append(cached_path)
+                        if cached_path:
+                            cached_product_folder_keys.add(
+                                folder_path_key(cached_path)
+                            )
+                if not raw_folders:
+                    pfp_res = self._resolver.port.product_folder_paths_read(
+                        prod.product_id,
+                        force_refresh=not prefer_cache,
+                        token=token,
+                        priority=priority,
+                    )
+                    all_warnings.extend(pfp_res.warnings)
+                    all_errors.extend(pfp_res.errors)
+                    if pfp_res.state == ReadState.CANCELLED:
+                        return LocateResult(
+                            state=PathState.CANCELLED,
+                            intent=PathIntent.OWNER,
+                            context=ctx,
+                            errors=("请求已取消",),
+                        )
+                    if not pfp_res.complete:
+                        any_incomplete = True
+                    for fp in pfp_res.value or ():
+                        nfp = normalize_folder_path(fp)
+                        if nfp and nfp not in raw_folders:
+                            raw_folders.append(nfp)
 
             seen_folder_keys: set[str] = set()
             for candidate_fp in raw_folders:
@@ -1433,6 +1270,11 @@ class DesignTreeLocator:
                     and self._store.folder_path_exists(candidate_fp)
                 ):
                     resolved_fp = self._canonical_display_for_folder(candidate_fp)
+                    complete_flag = True
+                    rw = ()
+                    re_errs = ()
+                elif context_reused and candidate_key in context_folder_keys:
+                    resolved_fp = normalize_folder_path(candidate_fp)
                     complete_flag = True
                     rw = ()
                     re_errs = ()
@@ -1571,6 +1413,11 @@ class DesignTreeLocator:
                 context=ctx,
                 warnings=tuple(dict.fromkeys(all_warnings)),
                 errors=tuple(dict.fromkeys(all_errors)),
+                evidence=(
+                    {"source": "resolved_part_context"}
+                    if context_reused
+                    else {}
+                ),
             )
 
         if len(valid_paths) > 1:

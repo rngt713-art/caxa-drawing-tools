@@ -24,9 +24,7 @@ class HelperUploadContextTests(unittest.TestCase):
     def setUpClass(cls):
         cls.temp = _support.temp_dir("helper_context_")
         cls.root = cls.temp.__enter__()
-        source = Path(_support.APP_DIR, "caxa", "caxa_helper", "caxa_helper.cs").read_text(
-            encoding="utf-8"
-        )
+        source = _support.read_helper_source()
         begin = source.index("    static Dictionary<string, object> CmdUpload(")
         end = source.index("    static Dictionary<string, object> CmdUploadCore(", begin)
         method = source[begin:end]

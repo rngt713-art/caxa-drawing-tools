@@ -1,4 +1,4 @@
-﻿# 图纸上传/识别两个入口的 Windows 构建脚本（在工作设备上运行）
+# 图纸上传/识别两个入口的 Windows 构建脚本（在工作设备上运行）
 #
 # 用法示例（在工作设备、已安装 CAXA 2011 客户端与 Python 依赖后）：
 #   pwsh -NoProfile -ExecutionPolicy Bypass -File .\build_all.ps1 -All
@@ -46,6 +46,41 @@ if (-not ($Helper -or $Uploader -or $Recognizer -or $QtPreview)) {
 function Get-Sha256([string]$Path) {
     if (-not (Test-Path $Path)) { return "(missing)" }
     return (Get-FileHash -Algorithm SHA256 -Path $Path).Hash.ToLowerInvariant()
+}
+
+function Get-HelperSourceHash([string]$Directory) {
+    $sourceNames = @(
+        "caxa_helper.cs",
+        "DialogGuard.cs",
+        "LinkAndProgramCommands.cs",
+        "PlmProductPartCommands.cs",
+        "SqlReadCommands.cs",
+        "WriteDocumentWorkflowCommands.cs"
+    )
+    $files = @(
+        $sourceNames | ForEach-Object { Join-Path $Directory $_ }
+    )
+    if (@($files | Where-Object { -not (Test-Path -LiteralPath $_ -PathType Leaf) }).Count -gt 0) {
+        return "(missing)"
+    }
+    $stream = New-Object System.IO.MemoryStream
+    try {
+        foreach ($file in $files) {
+            $nameBytes = [System.Text.Encoding]::UTF8.GetBytes(
+                (Split-Path $file -Leaf) + "`0"
+            )
+            [void]$stream.Write($nameBytes, 0, $nameBytes.Length)
+            $bytes = [System.IO.File]::ReadAllBytes($file)
+            [void]$stream.Write($bytes, 0, $bytes.Length)
+            $stream.WriteByte(0)
+        }
+        $sha = [System.Security.Cryptography.SHA256]::Create()
+        $digest = $sha.ComputeHash($stream.ToArray())
+        return ([BitConverter]::ToString($digest) -replace '-', '').ToLowerInvariant()
+    }
+    finally {
+        $stream.Dispose()
+    }
 }
 
 function Assert-File([string]$Path, [string]$What) {
@@ -140,7 +175,6 @@ function Resolve-VerifiedHelperExe {
     $helperExe = Join-Path $HelperDir "caxa_helper.exe"
     if (-not $PlanOnly) {
         Assert-File $helperExe "已按当前源码编译的 CAXA helper"
-        $helperSource = Join-Path $HelperDir "caxa_helper.cs"
         $helperBuildRecord = Join-Path $Root "build\caxa_helper.json"
         $record = $null
         if (Test-Path -LiteralPath $helperBuildRecord -PathType Leaf) {
@@ -151,7 +185,7 @@ function Resolve-VerifiedHelperExe {
             }
         }
         if (-not $record -or
-            $record.source_sha256 -ne (Get-Sha256 $helperSource) -or
+            $record.source_sha256 -ne (Get-HelperSourceHash $HelperDir) -or
             $record.exe_sha256 -ne (Get-Sha256 $helperExe)) {
             throw "helper 与当前源码的编译记录不匹配，请先运行 .\build_all.ps1 -Helper -Force。"
         }

@@ -249,12 +249,7 @@ class HelperDocumentBorrowTests(unittest.TestCase):
         cls.root = cls.enterClassContext(
             _support.temp_dir("helper_document_borrow_")
         )
-        source = Path(
-            _support.APP_DIR,
-            "caxa",
-            "caxa_helper",
-            "caxa_helper.cs",
-        ).read_text(encoding="utf-8")
+        source = _support.read_helper_source()
         response_helpers = source[
             source.index(
                 "    static Dictionary<string, object> Ok("
