@@ -1,4 +1,4 @@
-# CAXA 图纸上传与只读查询工具 v1.3.3
+# CAXA 图纸上传与只读查询工具 v1.4.1
 
 用于把扫描或可读工程图 PDF 识别、拆页、命名，并上传到 CAXA 协同管理
 2011，可选建立设计树借用关系并发起“审核打印”流程。内置独立
@@ -14,15 +14,15 @@
   `https://github.com/rngt713-art/caxa-drawing-tools.git`
 - 版本号以仓库根目录 `VERSION`、Git tag `vX.Y.Z` 和界面标题标识。日常安装
   EXE 固定名为 `图纸上传助手.exe`，不再把版本号写进文件名。
-- 源码版本：`v1.4.0`，当前仍在 `feat/qt6-frontend` 预发布验收阶段；正式
-  GitHub Release 仍为 `v1.3.3`。
+- 源码与正式 Release 版本：`v1.4.1`。当前 `main` 正式版采用
+  PySide6/Qt6 双页签界面，并保留 Tk 兼容入口与独立识别端。
 
 ## 当前状态
 
-- Windows 客户端，Python/Tk 上传界面，C# x86 helper 调用 CAXA EAP 2011r3。
-- `feat/qt6-frontend` 预览分支提供 PySide6/Qt6 上传与查询界面；查询页左侧支持
-  ProductFolder 首屏、逐级展开的只读设计树、从查询结果反向定位，以及查询中
-  可直接取消。
+- Windows 客户端，PySide6/Qt6 上传与查询界面，C# x86 helper 调用 CAXA EAP
+  2011r3；Tk 上传/查询代码和独立识别端继续保留兼容。
+- 当前正式版提供 PySide6/Qt6 上传与查询双页签；查询页左侧支持 ProductFolder
+  首屏、逐级展开的只读设计树、从查询结果反向定位，以及查询中可直接取消。
 - PartContext、DesignPath 与统一设计树定位架构已完成并进入稳定维护阶段
   （`06bb619` 及后续稳定性补强：`PartContextResolver`、`DesignTreeLoader`、
   `DesignTreeLocator`、`part_basic_by_id`、三态 `ReferenceState`、SQLite Schema `v3`
@@ -49,15 +49,14 @@
   `HT合同特殊/HGB系列` 等嵌套路径。`OM/OV/OW` 统一使用 `OW系列`；
   历史目录 `NS防爆箱` 和设计目录 `W6` 保持人工指定。
 - 同一界面清单使用稳定 `batch_id`，追加勾选或只处理部分行不会重传已确认项。
-- Qt6 预览分支最新离线回归：`456` 项单元测试（`skipped=2`）、`4` 套外部验收共
-  `79` 项（独立 `19`、边界/C# `9`、真实 Tk UI `49`、工艺 Tk UI `2`）及 Qt6 离屏
-  启动冒烟全部通过；当前测试包为 `v1.4.0-qt6-preview.50`，使用统一
+- 最新离线回归：`477` 项单元测试（`skipped=2`）、`4` 套外部验收共 `79` 项
+  （独立 `19`、边界/C# `9`、真实 Tk UI `49`、工艺 Tk UI `2`）及 Qt6 离屏启动
+  冒烟全部通过；正式版 `v1.4.1` 使用统一
   `DesignTreeLocator.locate()` 入口，并包含搜索 `PartContext` 复用定位、
   顶层 canonical folder 重解析、预检有界 Product 复核、上传连接参数映射修复、
   既有 `Z01` 等不规范图号单文档升版、目标 Product 目录窄解析、单边关系窄查询、
   预检父级 Part 锚点复用、ProductFolder 对象缓存、多结果分页、启动预热和
-  逐级完整加载。工作机
-  真机验收与后续发布状态详见
+  逐级完整加载。实际图纸小批验收已通过，记录详见
   [验证记录](docs/VALIDATION.md)。
 - 私有开发仓库新增 `fixtures/caxa/2026-12-09` 合成离线夹具，用于复现
   `DrawNo` 为空、`drawno` 有值的重复 Drawing 场景，并固化取消任务不得重传的
@@ -77,7 +76,7 @@
   会醒目提醒，选择“仅升版”时明确标注不会写入关系。
 - 工艺文档图号末尾 `-EN` 只表示语言版本，推导整机时自动忽略；人工修改整机号
   会在保存前再次确认，并允许确认后按人工属性上传。
-- Qt6 预览版支持导出脱敏诊断包、按 ERP/Excel 图号清单批量导出图纸，以及设计树
+- 当前正式版支持导出脱敏诊断包、按 ERP/Excel 图号清单批量导出图纸，以及设计树
   名称/图号排序；查询取消、SQL 回退、缓存完整性和后台线程清理已加固。
 - 上传页右侧设计树会标出全部受影响文档，并用 `【新增】`、`【图纸新增】`、
   `【图纸升版】`、`【工艺文档新增】`、`【工艺文档升版】` 区分计划变更。
@@ -184,19 +183,17 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File .\build_all.ps1 -All
 pwsh -NoProfile -ExecutionPolicy Bypass -File .\build_all.ps1 -Uploader
 ```
 
-上传端构建名固定为 `图纸上传助手.exe`。发布新版本时先更新 `VERSION` 和
+上传端由 `app/qt_main.py` 构建，固定名为 `图纸上传助手.exe`。发布新版本时先更新 `VERSION` 和
 `app/version.py`，再提交、打 tag、构建并上传 Release。
 
-Qt6 预览分支单独构建，不包含在 `-All` 中：
+需要单独构建开发者预览副本时仍可使用：
 
 ```powershell
 pwsh -NoProfile -ExecutionPolicy Bypass -File .\build_all.ps1 -QtPreview
 ```
 
-默认产物为 `dist\CAXA-Drawing-Uploader-Qt6-Preview.exe`。当前源码版本为
-`1.4.0`，可发布带预览 tag 的 GitHub prerelease；正式 GitHub Release 仍以
-`release/latest` 指向的 `v1.3.3` 为准。预览分支的实际分发包继续使用 onefile，
-onedir 仅用于本地测试。
+产物为 `dist\CAXA-Drawing-Uploader-Qt6-Preview.exe`。正式版 `v1.4.1` 的实际
+分发继续使用 onefile，安装文件名固定为 `图纸上传助手.exe`；onedir 仅用于本地测试。
 
 helper 必须由安装了 CAXA 2011r3 引用 DLL 的工作机从
 `app/caxa/caxa_helper/caxa_helper.cs` 编译。不要用旧 EXE 冒充新源码。

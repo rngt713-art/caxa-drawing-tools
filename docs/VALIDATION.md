@@ -6,7 +6,7 @@
 
 ## 1. 当前验证基线
 
-截至 2026-12-16：
+截至 2026-12-17：
 
 | 检查 | 当前结果 |
 | --- | --- |
@@ -24,26 +24,27 @@
 
 ## 2. 当前构建指纹
 
-正式发布仍为 `v1.3.3`：
+正式发布为 `v1.4.1`：
 
 | 工件 | SHA-256 |
 | --- | --- |
-| `dist/图纸上传助手.exe` | `5eb1eb7f6fd813cdf0e996a80a970ad2f66aa51f09d3a11044d0fec5c40a5419` |
+| `dist/图纸上传助手.exe`（Qt6 正式上传端） | `24b5f2a5e1b7bf2d15b97d4e1b7a5a62ae1c6bd54e2d6efbf0fd21b3d29f60c5` |
+| `dist/图纸识别助手.exe` | `0681c911090c35102f2da047d2e09948e72be37dc2ae52e3d0a980386e36107e` |
 
-当前 Qt6 预览分支：
+当前正式构建：
 
 | 工件 | SHA-256 | 说明 |
 | --- | --- | --- |
 | `app/caxa/caxa_helper/*.cs`（6 文件聚合） | `528ff2e6ef73a246d769a8c209b9e434027e7cad3ee4354840ad2579c053d9c6` | Core / Product-Part / SQL-Read / Write-Workflow / Link-Program / DialogGuard 聚合指纹 |
 | `app/caxa/caxa_helper/caxa_helper.exe` | `4328de44ad2f9a47866aec99bef9558086146cc7cb6734cd6471c2c49b5c26d4` | 当前 x86 helper（6 个 partial class 文件重新编译） |
-| `outputs/release-v1.4.0-qt6-preview.50/CAXA-Drawing-Uploader-Qt6-Preview.exe` | `3412dc79e52d0b6ff3a4a7ecb18d303235cb696b2ef05aa0852cdbdc545b692d` | 预检父级锚点复用版（内嵌新 helper） |
-| `outputs/CAXA-Qt6-preview.50-预检父级锚点复用版.zip` | `ac05aa452825056c18013d317c3d6ab8526de9d12004a08dc3bb3a0b5fa8cfc0` | 当前现场验收包 |
+| `outputs/release-v1.4.1/CAXA-Drawing-Uploader-v1.4.1.exe` | `24b5f2a5e1b7bf2d15b97d4e1b7a5a62ae1c6bd54e2d6efbf0fd21b3d29f60c5` | 正式 Release 版本化上传端（内嵌 helper） |
+| `outputs/release-v1.4.1/CAXA-Drawing-Uploader.exe` | `24b5f2a5e1b7bf2d15b97d4e1b7a5a62ae1c6bd54e2d6efbf0fd21b3d29f60c5` | 自动更新稳定资产名（同版本化 EXE） |
 
-当前代码在 `feat/qt6-frontend` 的 `42491154844e51ab53e521806b584f51dca6d1f5`
-基础上，完成 §13 的 Product 目录窄解析、Part 关系窄查询和 §14 的预检父级
-锚点复用，并包含 2026-12-15 至 2026-12-16 的“已有原件仅升版与已有关系区分”、
-F-01～F-08 架构治理以及 F-06/F-07/F-09 结构拆分。当前
-`preview.50` 工件早于本次修复，现场复测需重新构建。
+当前 `main` 已合并 `feat/qt6-frontend`，正式上传端使用 `app/qt_main.py` 构建；
+代码包含 Qt6 上传/查询、多页 PDF 预览与导出、Product 目录窄解析、Part 关系
+窄查询、预检父级锚点复用、“已有原件仅升版与已有关系区分”、F-01～F-08
+架构治理以及 F-06/F-07/F-09 结构拆分。正式 `v1.4.1` 已重新构建并通过实际图纸
+小批测试。
 
 ## 3. 当前现场状态
 
@@ -416,3 +417,17 @@ skip scope_denied(... upload=True,auto=False,allow_dup=False)
 - 4 套外部验收：`79` 项全部通过（19 + 9 + 49 + 2）；
 - x86 `build_helper.ps1 -Force` 编译成功并更新 `build/caxa_helper.json`；
 - `python -m compileall -q app tests` 与 `git diff --check` 通过。
+
+## 17. 2026-12-17 正式 v1.4.1 构建与发布
+
+- 实际图纸小批测试由用户在 `v1.4.0` Qt6 测试包上完成并通过；按用户要求，正式
+  `v1.4.1` 只更新版本号与正式构建入口，不重复运行全套测试和启动冒烟。
+- `build_all.ps1` 的 `-Uploader` / `-All` 正式上传端已切换到 `qt_main.py`，产出
+  固定名 `dist/图纸上传助手.exe`；`-QtPreview` 仅保留为开发者预览副本。
+- 正式构建结果：
+  - `图纸上传助手.exe`：`24b5f2a5e1b7bf2d15b97d4e1b7a5a62ae1c6bd54e2d6efbf0fd21b3d29f60c5`
+  - `图纸识别助手.exe`：`0681c911090c35102f2da047d2e09948e72be37dc2ae52e3d0a980386e36107e`
+  - 内嵌 `caxa_helper.exe` 提取复核：`4328de44ad2f9a47866aec99bef9558086146cc7cb6734cd6471c2c49b5c26d4`
+- Release 资产位于 `outputs/release-v1.4.1/`；稳定更新资产名为
+  `CAXA-Drawing-Uploader.exe`，版本化副本为 `CAXA-Drawing-Uploader-v1.4.1.exe`，
+  两者哈希相同。

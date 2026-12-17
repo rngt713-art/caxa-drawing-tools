@@ -57,19 +57,20 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File .\build_all.ps1 -All -Force
 - 上传端产出固定文件名 `图纸上传助手.exe`（嵌入 `app/assets/app-icon.ico` 与对应 PNG 图标，内含当前 `caxa_helper.exe`）。
 - 如需构建纯净源码归档用于内部分发，可执行 `.\pack_source.ps1`（默认排除 `vendor/`、`config.json`、`caxa_helper.exe`、`dist/build` 及测试临时目录）。
 
-### 2.3 编译 Qt6 预览版
+### 2.3 编译 Qt6 上传端
 
-Qt6 预览版使用独立入口 `app/qt_main.py`，不会包含在 `-All` 中：
+正式上传端使用 `app/qt_main.py`，由 `-Uploader` 和 `-All` 构建为固定文件名
+`图纸上传助手.exe`。需要单独生成开发者预览副本时仍可使用：
 
 ```powershell
 pwsh -NoProfile -ExecutionPolicy Bypass -File .\build_all.ps1 -QtPreview
 ```
 
-- 默认产物：`dist/CAXA-Drawing-Uploader-Qt6-Preview.exe`。
+- 正式产物：`dist/图纸上传助手.exe`；开发者预览产物：
+  `dist/CAXA-Drawing-Uploader-Qt6-Preview.exe`。
 - 构建前同样校验 `caxa_helper.exe` 必须与当前 6 个 helper `.cs` 文件的聚合编译记录一致。
 - 产物嵌入图标、`pypdfium2` 和当前 helper，排除 Tk 相关模块。
-- 当前源码 `VERSION=1.4.0`，可发布测试用 GitHub prerelease；正式 Release
-  仍为 `v1.3.3`。实际分发继续使用 onefile，onedir 仅作为本地测试构建。
+- 当前正式版本为 `v1.4.1`。实际分发继续使用 onefile，onedir 仅作为本地测试构建。
 - 每次替换预览 EXE 后先关闭旧进程，再核对文件 SHA-256 和窗口内版本号。
 
 ---
@@ -166,9 +167,9 @@ Get-Content "$env:TEMP\caxa_autoconfirmer.log" -Tail 50
 | **T6** | **弹窗边界与空密码/依赖 PATH** | 清空密码登录未设密测试账号；上传期间手工在 CAXA 客户端开启其他无关弹窗 | 空密码可保存并登录；无关人工弹窗与缺失 EAP PATH 机器均不发生误点或 `0x8007007E` |
 | **T7** | **只读图纸查询与预览** | 查询 `03` 整机、`04` 组件和 `01` 子件；粘贴带中文名文件名；输入 `01.21.01.SFD2-17` 做前缀查询；右键和 `Ctrl+C` 复制图纸 | 文件名自动提取图号；多个命中显示名称/代号选择表；点击其他 Part 后切换文档并显示属性；剪贴板含真实 `CF_HDROP` 文件，可在资源管理器粘贴；PDF 可逐页预览并测试旋转、缩放和拖拽 |
 
-### 4.3 Qt6 预览版验收
+### 4.3 Qt6 上传与查询端验收
 
-Qt6 预览版在 T7 基础上追加以下检查：
+Qt6 正式上传端在 T7 基础上追加以下检查：
 
 1. 分别输入完整图号、图号前缀、纯中文名称和名称片段；确认
    `IdentityNo` 和 Part 名称都参与子串匹配。

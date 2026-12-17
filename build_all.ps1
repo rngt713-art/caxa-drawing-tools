@@ -9,7 +9,7 @@
 # 说明：
 # - Helper（caxa_helper.exe）必须引用现场 CAXA 2011 的 DLL，只有工作设备能编译；
 #   本脚本检测不到 DLL 时会明确失败，不会拿旧 exe 冒充新版本。
-# - 上传端（upload_main.py）与识别端（recognize_main.py）分别用 PyInstaller 打包，
+# - 上传端（qt_main.py）与识别端（recognize_main.py）分别用 PyInstaller 打包，
 #   默认输出目录为 dist\，产物名为 图纸上传助手.exe 与 图纸识别助手.exe。
 # - 本脚本不访问网络、不启动 CAXA、不探测服务器。
 
@@ -193,41 +193,12 @@ function Resolve-VerifiedHelperExe {
     return $helperExe
 }
 
-if ($Uploader) {
-    Write-Host "`n== 上传端（upload_main.py） =="
-    Assert-File (Join-Path $AppDir "upload_main.py") "上传端入口"
-    $helperExe = Resolve-VerifiedHelperExe
+function Get-QtExtraArguments([string]$HelperExe) {
     $iconIco = Join-Path $AppDir "assets\app-icon.ico"
     $iconPng = Join-Path $AppDir "assets\app-icon.png"
-    Assert-File $iconIco "上传端 ICO 图标"
-    Assert-File $iconPng "上传端 PNG 图标"
-    $uploaderExtra = @(
-        "--collect-all", "tkinterdnd2",
-        "--icon", $iconIco,
-        "--add-data", "$iconIco;assets",
-        "--add-data", "$iconPng;assets",
-        "--collect-all", "pypdfium2"
-    )
-    if (Test-Path $helperExe) {
-        $uploaderExtra += "--add-binary"
-        $uploaderExtra += "$helperExe;caxa/caxa_helper"
-    }
-    Invoke-PyInstaller `
-        (Join-Path $AppDir "upload_main.py") `
-        "图纸上传助手" `
-        "uploader" `
-        $uploaderExtra
-}
-
-if ($QtPreview) {
-    Write-Host "`n== Qt6 预览版（qt_main.py） =="
-    Assert-File (Join-Path $AppDir "qt_main.py") "Qt6 预览版入口"
-    $helperExe = Resolve-VerifiedHelperExe
-    $iconIco = Join-Path $AppDir "assets\app-icon.ico"
-    $iconPng = Join-Path $AppDir "assets\app-icon.png"
-    Assert-File $iconIco "Qt6 预览版 ICO 图标"
-    Assert-File $iconPng "Qt6 预览版 PNG 图标"
-    $qtExtra = @(
+    Assert-File $iconIco "Qt6 上传端 ICO 图标"
+    Assert-File $iconPng "Qt6 上传端 PNG 图标"
+    $extra = @(
         "--icon", $iconIco,
         "--add-data", "$iconIco;assets",
         "--add-data", "$iconPng;assets",
@@ -240,14 +211,34 @@ if ($QtPreview) {
     foreach ($distName in ($qtMetaDists -split "`r?`n")) {
         $trimmed = $distName.Trim()
         if ($trimmed) {
-            $qtExtra += "--copy-metadata"
-            $qtExtra += $trimmed
+            $extra += "--copy-metadata"
+            $extra += $trimmed
         }
     }
-    if (Test-Path $helperExe) {
-        $qtExtra += "--add-binary"
-        $qtExtra += "$helperExe;caxa/caxa_helper"
+    if (Test-Path $HelperExe) {
+        $extra += "--add-binary"
+        $extra += "$HelperExe;caxa/caxa_helper"
     }
+    return $extra
+}
+
+if ($Uploader) {
+    Write-Host "`n== 上传端（qt_main.py） =="
+    Assert-File (Join-Path $AppDir "qt_main.py") "上传端入口"
+    $helperExe = Resolve-VerifiedHelperExe
+    $uploaderExtra = @(Get-QtExtraArguments $helperExe)
+    Invoke-PyInstaller `
+        (Join-Path $AppDir "qt_main.py") `
+        "图纸上传助手" `
+        "uploader" `
+        $uploaderExtra
+}
+
+if ($QtPreview) {
+    Write-Host "`n== Qt6 开发者预览包（qt_main.py） =="
+    Assert-File (Join-Path $AppDir "qt_main.py") "Qt6 开发者预览入口"
+    $helperExe = Resolve-VerifiedHelperExe
+    $qtExtra = @(Get-QtExtraArguments $helperExe)
     Invoke-PyInstaller `
         (Join-Path $AppDir "qt_main.py") `
         "CAXA-Drawing-Uploader-Qt6-Preview" `

@@ -6,16 +6,16 @@
 
 ## 1. 总体架构与模块地图
 
-项目当前并行维护两套桌面界面：正式 `main` 使用 **Tkinter**，
-`feat/qt6-frontend` 使用 **PySide6 / Qt6**。两套界面共享 Python 业务编排和
+项目正式 `main` 使用 **PySide6 / Qt6** 上传与查询双页签界面，同时保留
+**Tkinter** 上传/查询兼容代码和独立识别端。各入口共享 Python 业务编排和
 C# x86 子进程（`caxa_helper.exe`），不依赖云端服务。上传、创建、删除、解除
 挂接、流程写入及写前/写后安全校验仍只通过 EAP SDK；公共只读查询路径允许
 helper 复用 CAXA 自带配置和 `CxDalDatabaseMgr` 执行代码内固定的只读查询白名单。
 
 ```text
 app/
-├── upload_main.py            # Tk 正式端入口、事件循环、busy 冻结、拖放与右键菜单
-├── qt_main.py                # PySide6/Qt6 预览端入口与双页签/升版/写后同步路由
+├── upload_main.py            # Tk 兼容上传入口、事件循环、busy 冻结、拖放与右键菜单
+├── qt_main.py                # 正式 PySide6/Qt6 上传/查询入口与双页签/升版/写后同步路由
 ├── part_context.py           # 领域 DTO、三态 ReferenceState、ReadResult、PathState、PartReadPort 与 PartContextResolver
 ├── query_view.py             # Tk 独立只读查询页、文档表、预览/版本/流程视图
 ├── query_service.py          # CaxaQueryService 门面：PartReadPort、单命令优先级闸门、Tk 同名兼容与版本下载

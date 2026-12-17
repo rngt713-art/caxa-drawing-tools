@@ -1,6 +1,6 @@
 # 项目交接（HANDOFF）
 
-> 当前快照日期：2026-12-16。开始修改查询、设计树、helper 或上传写链路前，
+> 当前快照日期：2026-12-17。开始修改查询、设计树、helper 或上传写链路前，
 > 先读 [`CORE_CONSTRAINTS.md`](CORE_CONSTRAINTS.md)、
 > [`BUSINESS_REQUIREMENTS.md`](BUSINESS_REQUIREMENTS.md)、
 > [`IMPLEMENTATION.md`](IMPLEMENTATION.md)；涉及 C# helper 时加读
@@ -8,17 +8,14 @@
 
 ## 当前状态
 
-- 正式 GitHub Release 仍为 `v1.3.3`。
-- 当前维护分支为 `feat/qt6-frontend`，在基线
-  `42491154844e51ab53e521806b584f51dca6d1f5`
-  （`fix(upgrade): allow legacy single-document upgrades`）之上完成了本轮
-  Product 目录窄解析与 Part 关系窄查询优化。
-- Qt6 查询、设计树和 PartContext 统一架构已完成，现已进入稳定维护阶段。
+- 正式 GitHub Release 为 `v1.4.1`；`feat/qt6-frontend` 已合并到 `main`。
+- 正式上传端由 `app/qt_main.py` 构建为 `图纸上传助手.exe`，采用 PySide6/Qt6
+  上传/查询双页签界面；Tk 兼容代码和独立识别端继续保留。
+- Qt6 查询、设计树和 PartContext 统一架构已完成，现进入 `main` 稳定维护阶段。
   当前约束见 [`CORE_CONSTRAINTS.md`](CORE_CONSTRAINTS.md)。
-- 当前测试包为 `v1.4.0-qt6-preview.50`，包含搜索分页、统一
-  `DesignTreeLocator.locate()` 入口、搜索 `PartContext` 复用、空缓存逐级加载
-  ProductFolder 对象缓存、顶层 canonical folder 重解析，以及预检/上传的
-  有界 Product 复核、目标 Product 目录窄解析和单边关系窄查询。
+- 正式包 `v1.4.1` 已通过实际图纸小批测试，包含搜索分页、统一
+  `DesignTreeLocator.locate()` 入口、空缓存逐级加载、ProductFolder 对象缓存、
+  多页 PDF 预览与导出、预检父级锚点复用、单边关系窄查询和上传写安全修复。
 - **2026-12-15 P0/P1 架构审查遗留项修复（F-01 至 F-05，代码已合入，待重建现场包复测）**：
   - **F-01 三态 `reference` 防退化**：抽离零依赖 [`app/reference_state.py`](../app/reference_state.py)，彻底清除 `uploader.py`、`upload_core.py`、`query_service.py`、`query_logic.py` 和 `DesignTreeCache._row_to_node()` 中的 `bool(reference)` 折叠，`UNKNOWN` 在归属判定和 02 半成品校验上严格 fail-closed，缓存节点保留 `"reference": None`。
   - **F-02 `CancellationToken` 与 single-flight 收口**：`on_cancel()` 返回幂等退订函数并在 `_PriorityCommandGate.acquire()` 与 `_resolve_single_flight()` `finally` 块强制退订；统一锁管理 `waiters` 与 `abandoned` 标记，全部订阅者取消（`waiters == 0`）后停止后续分页/section，后续新请求新建条目而不加入已放弃任务。
@@ -50,7 +47,7 @@
     作为观察字段在 UI、bundle、归一化中保留并刷新失效值；上传改为先实时复核
     关系、再应用已有原件默认值；已有 `own` 边保留 `own`，仅缺失边才转借用。
   - 勾选「仅升版」的已有组件现在直接挂到既有 Part，不解析归属/借用父级，
-    不执行任何关系写入。全量单测 `461` 项（`skipped=2`）、外部验收 `79` 项、
+    不执行任何关系写入。全量单测 `477` 项（`skipped=2`）、外部验收 `79` 项、
     `compileall` 与 `git diff --check` 均通过。
 - **2026-12-15 全量扫描收口（preview.49 起合入，preview.50 增加预检父级锚点传递，待工作机复测）**：
   - `product_folder_paths` 改为复用目录骨架索引并以目标 Product 的
@@ -80,18 +77,18 @@
 
 ## 当前验证与工件
 
-- 最新离线基线：`477` 项单元测试（`skipped=2`，含 F-01..F-05 新增回归与 AST 架构守卫）、
+- 最新离线基线：`477` 项单元测试（`skipped=2`，含 F-01..F-09 新增回归与 AST 架构守卫）、
   `4` 套外部验收共 `79` 项、`compileall`、`git diff --check` 与 Qt 离屏启动冒烟全部通过；
-  工作机现场测试包需基于最新代码重新打包（`preview.50` 早于 F-00..F-09）。
+  正式 `v1.4.1` 已按最终代码重新构建并完成实际图纸小批测试。
 - helper 6 文件聚合源码 SHA-256：
   `528ff2e6ef73a246d769a8c209b9e434027e7cad3ee4354840ad2579c053d9c6`
 - helper EXE SHA-256：
   `4328de44ad2f9a47866aec99bef9558086146cc7cb6734cd6471c2c49b5c26d4`
-- preview.50 EXE SHA-256：
-  `3412dc79e52d0b6ff3a4a7ecb18d303235cb696b2ef05aa0852cdbdc545b692d`
-- preview.50 ZIP：
-  `outputs/CAXA-Qt6-preview.50-预检父级锚点复用版.zip`
-  SHA-256 `ac05aa452825056c18013d317c3d6ab8526de9d12004a08dc3bb3a0b5fa8cfc0`
+- 正式上传端 `dist/图纸上传助手.exe` SHA-256：
+  `24b5f2a5e1b7bf2d15b97d4e1b7a5a62ae1c6bd54e2d6efbf0fd21b3d29f60c5`
+- 正式 Release 资产目录：
+  `outputs/release-v1.4.1/`（版本化 EXE、稳定 EXE、helper、README、
+  RELEASE_NOTES 与 `SHA256SUMS-v1.4.1.txt`）。
 - 本机真实 CAXA 只读探针已完成：预热后空缓存目标查询约 `0.77–0.80s`；
   OF 系列目录展开约 `10–17ms`；`V1` 的 `366` 项结果可按 `100` 项/页翻看。
 - `03.NA.050200-T01` 下 5 个借用子项在不传例外上下文时全部通过公共重解析定位。
