@@ -92,6 +92,8 @@ app/
   创建 Product；该路径不得加载全量 Product 索引。全量根零件反查只保留给已有
   Part、Product identity 异常的兼容场景。
 - **会话缓存系列目录**：helper 只读命令 `product_folder_index` 在会话内递归一次 ProductFolder 树（不扫描目录下 Product），Python 端 `load_series_folder_index()` 与 `resolve_series_product_folder()` 动态匹配实际目录名与别名组（`OM/OV/OW → OW系列`、`LSYZ`、`GPZ`、`QT`、精确 `NS`、`SFC/SFD`、`HT合同特殊/HGB系列` 等），`03.W6.*` 留白交人工指定。
+- **整机 Part 名称**：`collect_machine_targets()` 解析现网预检回填的名称、人工 `machine_part_name`、整机图 `name` 并写入 `machine_part_name_resolved`。上传端自身不读取或 OCR PDF 标题栏；只有工艺文档的计划初始允许名称为空，预检无法从现网整机 Part 或整机图推断时写入 `machine_part_name_required=true`，Qt 上传页将其标为必填并阻止开始上传，`upload_bundle()` 也执行同样门禁。`CaxaUploader.ensure_machine()` 新建 Part 后调用 helper `ensure_part_name` 回读，复用已有空名 Part 时补写，已有非空名称原样保留。helper 命令只在 Part 名称为空时执行 `Name + Update()`，写后重新 `GetPart` 校验。
+- **工艺文档树层级**：`UploadTreeWidget` 有整机图时以 03 整机图行作为整机 Part 父节点，组件图与工艺文档作为同级下级；只有工艺文档时创建仅展示的整机零件节点作为父级，不把它当作可上传条目或 CAXA 实体。
 
 ### 3.3 已有原件与真实关系预检
 
@@ -111,7 +113,7 @@ app/
 - SQLite 启用 `WAL` 模式与 `busy_timeout=5000`，核心表包含：
   - `tasks`：以 `batch_id + server + port + user`（缺 `batch_id` 时兼容回退选中项内容摘要）确定任务身份；
   - `operations`：按 `upload`、`relation`、`workflow` 分阶段记录 `status`、远端 `object_id`、`class_id`、`class_name`、`iterator_no`、`link_type`、`detail` JSON（含源文件 SHA-256、流程覆盖 `drawing_ids` 等）；
-  - `device_state`：按主机 `MachineGuid + 计算机名` 哈希保存本机 `PlmComApi.dll` 注册标记。
+  - `device_state`：按主机 `MachineGuid + 计算机名` 哈希保存本机 `PlmComApi.dll` 注册标记；上传端继续信任该标记以跳过后续 COM 检查，首次注册或 `CAXA_FORCE_PLM_REGISTRATION=1` 时由 helper 校验 PATH、实际重注并回读 COM 激活结果。
 - **任务级独占锁**：`run_lock` 通过 PID 文件锁保护“查建任务 + 远端写操作”，并集成 Win32 `_pid_alive()` 存活性检测与 0 字节陈旧异常锁清理，避免多开并发写同时防止死锁卡死。
 - **异常退出残留状态收敛**：`TaskJournal` 初始化时调用
   `reconcile_orphan_running_operations()`。任务锁 PID 仍存活时保持
@@ -231,7 +233,7 @@ app/
 ## 7. UI 并发模型、配置安全与自动更新
 
 - **UI 并发隔离**：点击执行上传、预检、核实、撤回借用时由 `set_busy(True)` 冻结全部输入控件与菜单操作；后台工作线程只读取 `snapshot_settings()` / `snapshot_manifest()` 产出的只读字典副本，所有 UI 变更通过事件队列回到主线程；`_poll_events()` 在 `finally` 中安全重调度（附带窗口 `winfo_exists()` 销毁防护），日志文本框硬上限 5,000 行。
-- **配置与 DPAPI**：`config.py` 通过同目录临时文件 + `fsync` + `os.replace` 原子保存设置，避免写入中途截断；Windows DPAPI 调用显式声明 64 位指针/结构体 ctypes 参数与返回签名（`argtypes`/`restype`），防止 64 位地址截断导致解密异常。
+- **配置与 DPAPI**：`config.py` 通过同目录临时文件 + `fsync` + `os.replace` 原子保存设置，避免写入中途截断；Windows DPAPI 调用显式声明 64 位指针/结构体 ctypes 参数与返回签名（`argtypes`/`restype`），防止 64 位地址截断导致解密异常。空密文表示合法的空密码，非空密文在当前 Windows 用户下解密失败则单独报告；上传页和独立查询配置都会要求重新输入，禁止把恢复备份后解不开的旧密文静默覆盖为空密码。
 - **自动更新器（`update_checker.py`）**：严格校验 GitHub Release API 与资产下载地址 HTTPS 合法性，强制逐块核对 `sha256:` digest；替换旧 EXE 时先写出临时新文件与 `.old-时间戳` 备份，再以原子替换更新原安装路径，若替换或新版首次拉起失败则自动回滚旧文件并记录 `%LOCALAPPDATA%\caxa_upload_journal\update_error.log`。
 
 ---

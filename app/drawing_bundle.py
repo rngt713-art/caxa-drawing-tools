@@ -405,6 +405,63 @@ def series_product_folder(machine_code: str) -> str:
     return relations.series_product_folder(machine_code)
 
 
+def machine_part_name_for_items(
+    items: list[dict],
+    machine: str,
+    *,
+    include_inferred: bool = True,
+) -> str:
+    """Return the planned 03 machine-Part name from one item group.
+
+    Priority is the name observed on an existing CAXA Part during precheck,
+    then explicit/manual ``machine_part_name``, then the whole-machine
+    drawing's name.  Process documents do not provide an automatic name here;
+    the uploader never OCRs PDF title blocks.
+    """
+    norm_machine = normalize_code(machine)
+    if not norm_machine.startswith("03."):
+        return ""
+    members = [
+        item
+        for item in items or ()
+        if isinstance(item, dict)
+        and (
+            (
+                str(item.get("kind") or "") == "machine_drawing"
+                and normalize_code(item.get("code")) == norm_machine
+            )
+            or (
+                str(item.get("kind") or "") == "process_doc"
+                and normalize_code(item.get("machine")) == norm_machine
+            )
+        )
+    ]
+    drawing_members = [
+        item
+        for item in members
+        if str(item.get("kind") or "") == "machine_drawing"
+    ]
+    if include_inferred:
+        for item in drawing_members + [
+            member for member in members if member not in drawing_members
+        ]:
+            value = str(item.get("machine_part_name_inferred") or "").strip()
+            if value:
+                return value
+    explicit_order = drawing_members + [
+        item for item in members if item not in drawing_members
+    ]
+    for item in explicit_order:
+        value = str(item.get("machine_part_name") or "").strip()
+        if value:
+            return value
+    for item in drawing_members:
+        value = str(item.get("name") or "").strip()
+        if value:
+            return value
+    return ""
+
+
 def normalize_manifest_relations(manifest: dict, log=None) -> list[dict]:
     """Migrate + normalise the single executable relation list."""
     canonical = relations.normalize_manifest_relations(
@@ -477,6 +534,7 @@ def export_bundle(
                 reviewed["display_name"] = reviewed["name"]
             reviewed["name"] = ""
         reviewed_items.append(reviewed)
+
     errors = validate_bundle({
         "schema": SCHEMA,
         "schema_version": SCHEMA_VERSION,
@@ -607,7 +665,7 @@ def validate_bundle(manifest: dict, *, base_dir: str | Path | None = None) -> li
                 )
             else:
                 seen_codes[code] = index
-        for key in ("code", "name", "kind", "machine"):
+        for key in ("code", "name", "kind", "machine", "machine_part_name"):
             if key in item and not isinstance(item[key], str):
                 errors.append("第 %d 项的 %s 必须是字符串" % (index, key))
         relative = item.get("file")

@@ -141,6 +141,12 @@ class QueryLogicTests(unittest.TestCase):
         self.assertTrue(any("[归属] 04.22.HX18E20H-02" in text for text in texts))
         self.assertTrue(any("[借用] 04.22.HX18E20H-03" in text for text in texts))
         self.assertFalse(any(row["kind"] == "borrow_parent" for row in rows))
+        borrow_row = next(row for row in rows if row["kind"] == "child_borrow")
+        self.assertEqual(borrow_row["data"]["parent_id"], 31911)
+        self.assertEqual(
+            borrow_row["data"]["parent_identity"],
+            "04.22.HX18E20H-01",
+        )
 
     def test_document_categories_and_columns(self):
         documents = query_logic.normalize_documents(

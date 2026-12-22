@@ -623,7 +623,7 @@ partial class CaxaHelper
                             {
                                 case "login": resp = CmdLogin(req); break;
                                 case "ensure_plm_com_registered":
-                                    resp = CmdEnsurePlmComRegistered(); break;
+                                    resp = CmdEnsurePlmComRegistered(req); break;
                                 case "logout": resp = CmdLogout(); break;
                                 case "dump_tree": resp = CmdDumpTree(req); break;
                                 case "find": resp = CmdFind(req); break;
@@ -698,6 +698,8 @@ partial class CaxaHelper
                                 case "create_part": resp = CmdCreatePart(req); break;
                                 case "ensure_part_material_code":
                                     resp = CmdEnsurePartMaterialCode(req); break;
+                                case "ensure_part_name":
+                                    resp = CmdEnsurePartName(req); break;
                                 case "create_product": resp = CmdCreateProduct(req); break;
                                 case "reference": resp = CmdReference(req); break;
                                 case "upload": resp = CmdUpload(req); break;

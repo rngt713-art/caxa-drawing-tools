@@ -91,7 +91,56 @@ class HelperStaticAndCompiledContractTests(unittest.TestCase):
         self.assertNotIn("bool.TryParse(referenceText", source)
         self.assertIn('case "part_basic_by_id":', source)
         self.assertIn('case "find_part_relation":', source)
+        self.assertIn('case "ensure_part_name":', source)
+        self.assertIn("CmdEnsurePlmComRegistered(req)", source)
         self.assertIn("_helperSessionGeneration", source)
+
+        find_plm_section = source.split(
+            "static string FindPlmComApiDll()", 1
+        )[1].split(
+            "static List<string> GetCaxaDependencyDirectories(", 1
+        )[0]
+        self.assertIn("GetCaxaRegistryInstallLocations()", find_plm_section)
+        self.assertIn("IsX86PeFile(", find_plm_section)
+
+        register_section = source.split(
+            "static Dictionary<string, object> RegisterPlmCom(", 1
+        )[1].split(
+            "static Dictionary<string, object> CmdEnsurePlmComRegistered(", 1
+        )[0]
+        self.assertIn(
+            "TryActivateExistingPlmCom(out verifyError)",
+            register_section,
+        )
+        self.assertIn("post_registration_verified", register_section)
+        self.assertIn("EnsureCaxaDependencyPath(dllPath)", register_section)
+
+        ensure_section = source.split(
+            "static Dictionary<string, object> CmdEnsurePlmComRegistered(", 1
+        )[1].split(
+            "static Dictionary<string, object> CmdLogin(", 1
+        )[0]
+        self.assertIn("RegisterPlmCom(force)", ensure_section)
+
+        login_section = source.split(
+            "static Dictionary<string, object> CmdLogin(", 1
+        )[1].split(
+            "static Dictionary<string, object> CmdLogout(", 1
+        )[0]
+        self.assertIn(
+            "EnsureCaxaDependencyPath(FindPlmComApiDll())",
+            login_section,
+        )
+
+        part_name_section = source.split(
+            "static Dictionary<string, object> CmdEnsurePartName(", 1
+        )[1].split(
+            "static Dictionary<string, object> CmdCreateProduct(", 1
+        )[0]
+        self.assertIn("part.Name = requested", part_name_section)
+        self.assertIn("part.Update()", part_name_section)
+        self.assertIn("ensure_part_name:verify", part_name_section)
+        self.assertIn("preserved_existing", part_name_section)
 
         basic_section = source.split(
             "static Dictionary<string, object> CmdPartBasicById(", 1
@@ -230,6 +279,132 @@ class HelperStaticAndCompiledContractTests(unittest.TestCase):
                 timeout=30,
             )
             self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+
+    @unittest.skipUnless(
+        os.name == "nt" and os.path.isfile(CSC),
+        "Windows C# compiler required",
+    )
+    def test_compiled_ensure_part_name_only_fills_blank_and_reads_back(self):
+        source = _support.read_helper_source()
+        start = source.index(
+            "    static Dictionary<string, object> CmdEnsurePartName("
+        )
+        end = source.index(
+            "\n    static Dictionary<string, object> CmdCreateProduct(",
+            start,
+        )
+        method_src = source[start:end]
+        harness = (
+            "using System;\n"
+            "using System.Collections.Generic;\n"
+            """
+class IEAPPartEntity {
+    public string Name { get; set; }
+    public int Updates;
+    public bool ClearOnUpdate;
+    public void Update() {
+        Updates++;
+        if (ClearOnUpdate) Name = "";
+    }
+}
+class FakeService {
+    public bool HasLogin = true;
+    public IEAPPartEntity Part;
+    public IEAPPartEntity GetPart(int id) { return Part; }
+}
+class EnsurePartNameHarness {
+    static FakeService _svc;
+    static Dictionary<string, object> Ok(object extra = null) {
+        var result = new Dictionary<string, object> { { "ok", true } };
+        if (extra != null)
+            foreach (var pair in (Dictionary<string, object>)extra)
+                result[pair.Key] = pair.Value;
+        return result;
+    }
+    static Dictionary<string, object> Err(string message) {
+        return new Dictionary<string, object> {
+            { "ok", false }, { "error", message }
+        };
+    }
+    static Dictionary<string, object> WriteError(
+        string message, string stage, Dictionary<string, object> created = null,
+        int objectId = 0, string detail = "") {
+        var result = Err(message);
+        result["stage"] = stage;
+        result["partial"] = true;
+        result["uncertain"] = true;
+        return result;
+    }
+"""
+            + method_src
+            + """
+    static Dictionary<string, object> Request(int id, string name) {
+        return new Dictionary<string, object> {
+            { "part_id", id }, { "name", name }
+        };
+    }
+    static void Main() {
+        _svc = new FakeService();
+        _svc.Part = new IEAPPartEntity { Name = "" };
+        var filled = CmdEnsurePartName(Request(7, "天然气压缩机系统"));
+        if (!Convert.ToBoolean(filled["ok"]) ||
+            !Convert.ToBoolean(filled["changed"]) ||
+            Convert.ToString(filled["name"]) != "天然气压缩机系统" ||
+            _svc.Part.Updates != 1)
+            throw new Exception("blank name was not filled and verified");
+
+        _svc.Part = new IEAPPartEntity { Name = "既有名称" };
+        var kept = CmdEnsurePartName(Request(8, "新名称"));
+        if (!Convert.ToBoolean(kept["ok"]) ||
+            Convert.ToBoolean(kept["changed"]) ||
+            !Convert.ToBoolean(kept["preserved_existing"]) ||
+            Convert.ToString(kept["name"]) != "既有名称" ||
+            _svc.Part.Updates != 0)
+            throw new Exception("existing name was overwritten");
+
+        _svc.Part = new IEAPPartEntity {
+            Name = "", ClearOnUpdate = true
+        };
+        var failed = CmdEnsurePartName(Request(9, "无法回读"));
+        if (Convert.ToBoolean(failed["ok"]) ||
+            Convert.ToString(failed["stage"]) != "ensure_part_name:verify")
+            throw new Exception("failed readback was reported as success");
+    }
+}
+"""
+        )
+        with _support.temp_dir("ensure_part_name_cs_") as tmp:
+            cs = Path(tmp) / "EnsurePartNameHarness.cs"
+            exe = cs.with_suffix(".exe")
+            cs.write_text(harness, encoding="utf-8-sig")
+            subprocess.run(
+                [
+                    CSC,
+                    "/nologo",
+                    "/platform:x86",
+                    "/out:" + str(exe),
+                    str(cs),
+                ],
+                capture_output=True,
+                text=True,
+                encoding="mbcs",
+                errors="replace",
+                check=True,
+                timeout=30,
+            )
+            result = subprocess.run(
+                [str(exe)],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=30,
+            )
+            self.assertEqual(
+                result.returncode,
+                0,
+                result.stdout + result.stderr,
+            )
 
 
 class PartReadPortEnvelopeTests(unittest.TestCase):

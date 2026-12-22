@@ -298,6 +298,13 @@ def build_navigation_rows(navigation: dict) -> list[dict]:
             else:
                 relation = "未知"
                 child_kind = "child_unknown"
+            # Keep the relation parent on the rendered row. Selecting a child
+            # activates it as the page's current Part, so looking up the parent
+            # from the page later can incorrectly turn a borrowed child into
+            # its own parent.
+            child_data = dict(child)
+            child_data["parent_id"] = part_id
+            child_data["parent_identity"] = part["identity"]
             add_row(
                 "child:%s:%s:%s" % (suffix, child["child_id"], child_index),
                 search_iid,
@@ -307,7 +314,7 @@ def build_navigation_rows(navigation: dict) -> list[dict]:
                     "[%s]" % relation,
                 ),
                 child_kind,
-                child,
+                child_data,
                 (child_kind,),
             )
 

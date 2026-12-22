@@ -1525,6 +1525,113 @@ class CaxaUploader:
             }
         )
 
+    def ensure_part_name(self, part_id: int, name: str):
+        clean_name = str(name or "").strip()
+        pid = int(part_id)
+        if pid <= 0 or not clean_name:
+            return {
+                "part_id": pid,
+                "name": "",
+                "requested_name": clean_name,
+                "changed": False,
+                "skipped": True,
+            }
+        if self.bridge is None:
+            return {
+                "part_id": pid,
+                "name": clean_name,
+                "requested_name": clean_name,
+                "changed": False,
+                "skipped": True,
+            }
+        try:
+            response = self.bridge.call(
+                {
+                    "cmd": "ensure_part_name",
+                    "part_id": pid,
+                    "name": clean_name,
+                }
+            )
+        except CaxaError as exc:
+            if _is_unknown_helper_command(exc):
+                warning = (
+                    "当前 CAXA helper 不支持补写整机零件名称；"
+                    "零件 #%d 请到 CAXA 客户端人工补名称" % pid
+                )
+                self.log("警告：" + warning)
+                return {
+                    "part_id": pid,
+                    "name": "",
+                    "requested_name": clean_name,
+                    "changed": False,
+                    "skipped": True,
+                    "warning": warning,
+                }
+            raise CaxaError(
+                "整机零件名称补写失败（part_id=%d）：%s" % (pid, exc),
+                stage=exc.stage or "ensure_part_name",
+                detail=exc.detail,
+                response_lost=exc.response_lost,
+                timed_out=exc.timed_out,
+                partial=exc.partial,
+            ) from exc
+        actual_name = str(
+            response.get("name")
+            or response.get("requested_name")
+            or clean_name
+        ).strip()
+        result = {
+            "part_id": pid,
+            "name": actual_name,
+            "requested_name": clean_name,
+            "changed": bool(response.get("changed")),
+            "skipped": bool(response.get("skipped")),
+            "preserved_existing": bool(response.get("preserved_existing")),
+        }
+        self._invalidate_part_info_cache(pid)
+        for cache in (self._part_cache, self._machine_part_cache):
+            for value in list(cache.values()):
+                if int((value or {}).get("object_id") or 0) != pid:
+                    continue
+                if actual_name:
+                    value["name"] = actual_name
+        return result
+
+    def _apply_machine_part_name(self, part: dict, part_name: str) -> dict:
+        clean_name = str(part_name or "").strip()
+        if not clean_name:
+            return part
+        part_id = int(part.get("object_id") or part.get("part_id") or 0)
+        if part_id <= 0:
+            return part
+        result = self.ensure_part_name(part_id, clean_name)
+        actual_name = str(result.get("name") or "").strip()
+        if actual_name:
+            part["name"] = actual_name
+        part["machine_part_name_changed"] = bool(result.get("changed"))
+        if result.get("warning"):
+            part["machine_part_name_warning"] = str(result["warning"])
+        elif result.get("changed"):
+            self.log(
+                "已补全整机零件名称：Part %d → %s"
+                % (part_id, actual_name or clean_name)
+            )
+        elif result.get("preserved_existing") and actual_name:
+            self.log(
+                "整机零件 Part %d 已有名称「%s」，保持不改写"
+                % (part_id, actual_name)
+            )
+        self._trace_upload(
+            "machine_part_name",
+            part_id=part_id,
+            name=actual_name,
+            requested_name=clean_name,
+            changed=bool(result.get("changed")),
+            preserved_existing=bool(result.get("preserved_existing")),
+            warning=str(result.get("warning") or ""),
+        )
+        return part
+
     def create_product(self, identity: str, name: str, folder_name: str = ""):
         r = self.bridge.call(
             {
@@ -2226,6 +2333,11 @@ class CaxaUploader:
         if existing_part is not None:
             existing_part["created_new_part"] = False
             existing_part["link_failed"] = False
+            if not str(existing_part.get("name") or "").strip():
+                self._apply_machine_part_name(existing_part, part_name)
+            self._part_cache[str(machine or "").strip().upper()] = dict(
+                existing_part
+            )
             self.log(
                 "复用已有整机零件：%s（不解析或移动 Product）"
                 % machine
@@ -2293,6 +2405,7 @@ class CaxaUploader:
         else:
             part = dict(part)
             part["link_failed"] = False
+        self._apply_machine_part_name(part, part_name)
         self._machine_part_cache[
             (int(product["object_id"]), str(machine).strip().upper())
         ] = dict(part)
@@ -2362,6 +2475,13 @@ class CaxaUploader:
         name = str(item.get("name") or "").strip()
         machine = drawing_bundle.normalize_code(item.get("machine"))
         kind = str(item.get("kind") or "")
+        machine_part_name = str(
+            item.get("machine_part_name")
+            or item.get("machine_part_name_resolved")
+            or ""
+        ).strip()
+        if not machine_part_name and kind == "machine_drawing":
+            machine_part_name = name
         explicit_upgrade = bool(
             item.get("explicit_upgrade")
             or item.get("allow_duplicate_append")
@@ -2414,6 +2534,19 @@ class CaxaUploader:
                     "单文档升版缺少已确认的目标零件 ID",
                     stage="single_document_upgrade",
                 )
+            machine_part_name_result = ""
+            if (
+                machine_part_name
+                and kind in ("machine_drawing", "process_doc")
+                and machine.startswith("03.")
+            ):
+                name_info = self.ensure_part_name(
+                    target_part_id,
+                    machine_part_name,
+                )
+                machine_part_name_result = str(
+                    name_info.get("name") or ""
+                ).strip()
             result = self.attach_file(
                 target_part_id,
                 staged.path,
@@ -2428,6 +2561,7 @@ class CaxaUploader:
                 "file_name": file_name,
                 "caxa_path": "既有零件 #%d → 文档 %s"
                 % (target_part_id, file_name),
+                "machine_part_name": machine_part_name_result,
                 "staged_sha256": staged.sha256,
                 "status": STATUS_UPLOADED,
                 **result,
@@ -2489,7 +2623,7 @@ class CaxaUploader:
             try:
                 product, machine_part = self.ensure_machine(
                     machine,
-                    part_name=name if kind == "machine_drawing" else "",
+                    part_name=machine_part_name,
                     create_part=may_create,
                     product_name=series_product_name,
                     product_folder=series_product_folder,
@@ -2503,6 +2637,12 @@ class CaxaUploader:
                     ),
                     link_failed=bool(
                         (machine_part or {}).get("link_failed")
+                    ),
+                    part_name=str(
+                        (machine_part or {}).get("name") or ""
+                    ).strip(),
+                    part_name_changed=bool(
+                        (machine_part or {}).get("machine_part_name_changed")
                     ),
                 )
             except MachineMissing:
@@ -2580,6 +2720,9 @@ class CaxaUploader:
                 "target": "整机 %s 工艺文档" % machine,
                 "file_name": file_name,
                 "caxa_path": caxa_path,
+                "machine_part_name": str(
+                    (machine_part or {}).get("name") or ""
+                ).strip(),
                 "staged_sha256": staged.sha256,
                 "status": STATUS_UPLOADED,
                 **result,
@@ -2625,6 +2768,9 @@ class CaxaUploader:
                 "target": "整机 %s 图纸" % machine,
                 "file_name": file_name,
                 "caxa_path": caxa_path,
+                "machine_part_name": str(
+                    (machine_part or {}).get("name") or ""
+                ).strip(),
                 "staged_sha256": staged.sha256,
                 "status": STATUS_UPLOADED,
                 **result,

@@ -137,6 +137,9 @@ class QtUploadPage(QWidget):
             "password": self.password_edit.text(),
         }
 
+    def _on_password_text_edited(self, _text: str) -> None:
+        self._password_decrypt_failed = False
+
     def is_busy(self) -> bool:
         return bool(self.busy)
 
@@ -370,8 +373,15 @@ class QtUploadPage(QWidget):
         self.ip_edit = QLineEdit(str(self.cfg.get("caxa_server_ip") or ""), self.settings_panel)
         self.port_edit = QLineEdit(str(self.cfg.get("caxa_server_port") or "8900"), self.settings_panel)
         self.user_edit = QLineEdit(str(self.cfg.get("caxa_user") or ""), self.settings_panel)
-        self.password_edit = QLineEdit(config.get_password(self.cfg), self.settings_panel)
+        password_text, password_ok = config.get_password_status(self.cfg)
+        self._password_decrypt_failed = not password_ok
+        self.password_edit = QLineEdit(password_text, self.settings_panel)
         self.password_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self.password_edit.textEdited.connect(self._on_password_text_edited)
+        if self._password_decrypt_failed:
+            self.password_edit.setPlaceholderText(
+                "已保存密码无法在当前 Windows 用户下解密，请重新输入"
+            )
         self.performer_edit = QLineEdit(str(self.cfg.get("workflow_performer") or ""), self.settings_panel)
 
         fields = (
@@ -414,6 +424,9 @@ class QtUploadPage(QWidget):
         self.tree.upgradeOnlyToggled.connect(self._on_upgrade_only_toggled)
         self.tree.inlineFilenameCommitted.connect(self._on_inline_filename_committed)
         self.tree.inlineProductCommitted.connect(self._on_inline_product_committed)
+        self.tree.inlineMachinePartCommitted.connect(
+            self._on_inline_machine_part_committed
+        )
         self.tree.inlineSeriesCommitted.connect(self._on_inline_series_committed)
         self.tree.editItemRequested.connect(self._edit_item)
         self.tree.addRelationRequested.connect(self.add_relation_dialog)
@@ -1628,6 +1641,12 @@ class QtUploadPage(QWidget):
         for item in series_product_items(self.items, code):
             item["series_product_name"] = clean_name
 
+    def _set_machine_part_name(self, code: str, name: str) -> None:
+        clean_name = str(name or "").strip()
+        for item in series_product_items(self.items, code):
+            item["machine_part_name"] = clean_name
+            item["machine_part_name_resolved"] = clean_name
+
     def _on_inline_filename_committed(self, item: dict, value: str) -> None:
         if self._blocked_by_busy():
             return
@@ -1669,6 +1688,7 @@ class QtUploadPage(QWidget):
         elif new_kind == "component":
             candidate["series_product_name"] = ""
             candidate["series_product_folder"] = ""
+            candidate["machine_part_name"] = ""
         problems = drawing_bundle.item_problems(candidate, check_content=False)
         if problems:
             QMessageBox.warning(self, "信息不完整", "；".join(problems))
@@ -1712,6 +1732,36 @@ class QtUploadPage(QWidget):
         msg = "已保存到当前上传计划：%s · %s" % (
             code,
             new_name or "已清空产品名称",
+        )
+        self._set_status(msg)
+        self.log(msg)
+
+    def _on_inline_machine_part_committed(self, code: str, value: str) -> None:
+        if self._blocked_by_busy():
+            return
+        members = series_product_items(self.items, code)
+        if not members:
+            return
+        new_name = str(value or "").strip()
+        if all(
+            str(
+                item.get("machine_part_name")
+                or item.get("machine_part_name_resolved")
+                or ""
+            ).strip()
+            == new_name
+            for item in members
+        ):
+            return
+        self._set_machine_part_name(code, new_name)
+        for item in members:
+            ui_logic.invalidate_item(item, "整机零件名称已修改，需重新上传")
+        if self.bundle is not None:
+            self.bundle["items"] = self.items
+        self.refresh_tree()
+        msg = "已保存到当前上传计划：%s · 整机零件名称 %s" % (
+            code,
+            new_name or "已清空",
         )
         self._set_status(msg)
         self.log(msg)
@@ -1790,6 +1840,7 @@ class QtUploadPage(QWidget):
             parent_code=new_parent if new_link_type == "own" else "",
             series_product_name=data["series_product_name"],
             series_product_folder=data["series_product_folder"],
+            machine_part_name=data.get("machine_part_name") or "",
         )
         machine_override = data.get("manual_machine_override")
         if machine_override:
@@ -1797,7 +1848,24 @@ class QtUploadPage(QWidget):
         else:
             target_item.pop("manual_machine_override", None)
         if data["kind"] == "machine_drawing":
-            self._set_series_product_name(new_code, data["series_product_name"])
+            if new_code.startswith("03."):
+                self._set_series_product_name(
+                    new_code, data["series_product_name"]
+                )
+                self._set_machine_part_name(
+                    new_code, data.get("machine_part_name") or ""
+                )
+        elif (
+            data["kind"] == "process_doc"
+            and drawing_bundle.normalize_code(data["machine"]).startswith("03.")
+        ):
+            machine_code = drawing_bundle.normalize_code(data["machine"])
+            self._set_series_product_name(
+                machine_code, data["series_product_name"]
+            )
+            self._set_machine_part_name(
+                machine_code, data.get("machine_part_name") or ""
+            )
         if new_link_type and new_parent:
             self._add_relation(
                 new_parent,
@@ -1966,6 +2034,15 @@ class QtUploadPage(QWidget):
         )
 
     def _save_settings(self) -> bool:
+        if self._password_decrypt_failed:
+            QMessageBox.warning(
+                self,
+                "需要重新输入 CAXA 密码",
+                "配置文件中的 CAXA 密码密文无法在当前 Windows 用户下解密"
+                "（常见于重装系统或恢复备份）。请重新输入密码后再试。",
+            )
+            self.password_edit.setFocus()
+            return False
         try:
             password = self.password_edit.text()
             latest = config.load()
@@ -2540,6 +2617,14 @@ class QtUploadPage(QWidget):
         existing_products = sum(1 for row in products if row["exists"])
         missing_products = len(products) - existing_products
         missing_parts = list(info.get("missing_product_parts") or [])
+        machine_part_name_fills = [
+            row for row in products if row.get("part_name_will_update")
+        ]
+        machine_part_name_missing = [
+            row
+            for row in products
+            if row.get("machine_part_name_required")
+        ]
         missing_process_parts = list(info.get("missing_process_parts") or [])
         process_parts_will_create = list(
             info.get("process_parts_will_create") or []
@@ -2584,6 +2669,11 @@ class QtUploadPage(QWidget):
         self.refresh_tree()
         if missing_names:
             self.tree.select_machine_code(missing_names[0]["code"])
+        elif machine_part_name_missing:
+            self.tree.select_machine_code(
+                machine_part_name_missing[0]["code"],
+                target="machine",
+            )
 
         product_text = ""
         if products:
@@ -2647,7 +2737,40 @@ class QtUploadPage(QWidget):
         if missing_parts:
             part_detail = (
                 "\n\n以下 03 整机的产品已存在，上传时会自动创建缺少的整机零件：\n"
-                + "\n".join(str(row.get("code") or "") for row in missing_parts[:20])
+                + "\n".join(
+                    "%s%s"
+                    % (
+                        row.get("code") or "",
+                        (
+                            "（整机零件名称：%s）"
+                            % row.get("requested_machine_part_name")
+                            if row.get("requested_machine_part_name")
+                            else "（未提供整机零件名称）"
+                        ),
+                    )
+                    for row in missing_parts[:20]
+                )
+            )
+        if machine_part_name_fills:
+            part_detail += (
+                "\n\n以下已有 03 整机零件名称为空，上传时会补写名称：\n"
+                + "\n".join(
+                    "%s → %s"
+                    % (
+                        row.get("code") or "",
+                        row.get("requested_machine_part_name") or "",
+                    )
+                    for row in machine_part_name_fills[:20]
+                )
+            )
+        if machine_part_name_missing:
+            part_detail += (
+                "\n\n以下 03 整机在预检时无法从已有整机零件或整机图推断出"
+                "整机零件名称，已标记为必填；请双击对应的整机零件行填写：\n"
+                + "\n".join(
+                    str(row.get("code") or "")
+                    for row in machine_part_name_missing[:20]
+                )
             )
         process_detail = ""
         if missing_process_parts:
@@ -2766,6 +2889,7 @@ class QtUploadPage(QWidget):
             or missing_borrow_positions
             or duplicate_parts
             or planned_parent_warnings
+            or machine_part_name_missing
         ):
             QMessageBox.warning(self, "CAXA 预检需要处理", message)
         else:
@@ -2826,6 +2950,31 @@ class QtUploadPage(QWidget):
                 "缺少系列产品名称",
                 "以下03整机产品不存在，请双击清单中对应的系列产品行填写名称：\n"
                 + "\n".join(required_missing[:20]),
+            )
+            return
+
+        required_machine_part_names = sorted(
+            target["machine"]
+            for target in collect_machine_targets(selected_items)
+            if target.get("family") == "03"
+            and not str(target.get("machine_part_name") or "").strip()
+            and any(
+                bool(member.get("machine_part_name_required"))
+                for member in target.get("members") or ()
+            )
+        )
+        if required_machine_part_names:
+            self.tree.select_machine_code(
+                required_machine_part_names[0],
+                target="machine",
+            )
+            self.tree.setFocus()
+            QMessageBox.warning(
+                self,
+                "缺少整机零件名称",
+                "以下03整机在预检时未能推断出整机零件名称，该项为必填。"
+                "请双击对应的整机零件行填写名称后重试：\n"
+                + "\n".join(required_machine_part_names[:20]),
             )
             return
 

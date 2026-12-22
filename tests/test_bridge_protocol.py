@@ -1,4 +1,5 @@
 import io
+import json
 import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, call
@@ -323,6 +324,50 @@ class BridgeProtocolTests(unittest.TestCase):
             bridge.ensure_plm_com_registration()
 
         self.assertTrue(caught.exception.cancelled)
+
+    def test_force_registration_sends_force_flag_to_helper(self):
+        bridge = CaxaBridge()
+        bridge._alive = Mock(return_value=True)
+        bridge._send_raw = Mock()
+        bridge._readline = Mock(
+            return_value=json.dumps(
+                {
+                    "ok": True,
+                    "plm_com": {
+                        "registered": True,
+                        "registration_attempted": True,
+                    },
+                }
+            )
+        )
+
+        result = bridge.ensure_plm_com_registration(force=True)
+
+        self.assertTrue(result["plm_com"]["registration_attempted"])
+        bridge._send_raw.assert_called_once_with(
+            {"cmd": "ensure_plm_com_registered", "force": True}
+        )
+
+    def test_empty_password_auth_failure_explains_reentry_requirement(self):
+        bridge = CaxaBridge()
+        bridge._alive = Mock(return_value=True)
+        bridge._send_raw = Mock()
+        bridge._readline = Mock(
+            return_value=json.dumps(
+                {
+                    "ok": False,
+                    "logged_in": False,
+                    "error": "login failed: 登陆失败,用户名或密码不正确",
+                    "stage": "login",
+                }
+            )
+        )
+
+        with self.assertRaises(CaxaError) as caught:
+            bridge.login("192.168.1.28", 8900, "tester", "")
+
+        self.assertIn("空密码", str(caught.exception))
+        self.assertIn("重新输入", str(caught.exception))
 
     def test_readline_rejects_nonpositive_timeout_and_formats_subsecond(self):
         bridge = CaxaBridge()

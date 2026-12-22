@@ -110,6 +110,7 @@ class UploadTreeWidget(QTreeWidget):
     upgradeOnlyToggled = Signal(object, bool)
     inlineFilenameCommitted = Signal(object, str)
     inlineProductCommitted = Signal(str, str)
+    inlineMachinePartCommitted = Signal(str, str)
     inlineSeriesCommitted = Signal(str, str)
     editItemRequested = Signal(object, str)
     addRelationRequested = Signal(str)
@@ -221,9 +222,10 @@ class UploadTreeWidget(QTreeWidget):
         *,
         code: str = "",
         product_code: str = "",
+        machine_code: str = "",
         series_path: str = "",
     ) -> list[QTreeWidgetItem]:
-        """Find tree rows matching the given drawing code, product code, or series path."""
+        """Find tree rows matching a code, product, machine, or series path."""
         matches: list[QTreeWidgetItem] = []
 
         def walk(node: QTreeWidgetItem) -> None:
@@ -231,6 +233,8 @@ class UploadTreeWidget(QTreeWidget):
             if code and meta.get("code") == code:
                 matches.append(node)
             elif product_code and meta.get("product_code") == product_code:
+                matches.append(node)
+            elif machine_code and meta.get("machine_code") == machine_code:
                 matches.append(node)
             elif series_path and meta.get("series_path") == series_path:
                 matches.append(node)
@@ -241,11 +245,14 @@ class UploadTreeWidget(QTreeWidget):
             walk(self.topLevelItem(i))
         return matches
 
-    def select_machine_code(self, code: str) -> None:
+    def select_machine_code(self, code: str, *, target: str = "product") -> None:
         norm_code = drawing_bundle.normalize_code(code)
         if not norm_code:
             return
-        candidates = self.find_tree_items(product_code=norm_code)
+        if target == "machine":
+            candidates = self.find_tree_items(machine_code=norm_code)
+        else:
+            candidates = self.find_tree_items(product_code=norm_code)
         if not candidates:
             candidates = self.find_tree_items(code=norm_code)
         if not candidates:
@@ -299,11 +306,14 @@ class UploadTreeWidget(QTreeWidget):
 
         selected_codes: set[str] = set()
         selected_products: set[str] = set()
+        selected_machines: set[str] = set()
         for tw_item in self.selectedItems():
             meta = self.node_meta(tw_item)
             if meta.get("product_code"):
                 selected_products.add(meta["product_code"])
-            if meta.get("code"):
+            if meta.get("machine_code"):
+                selected_machines.add(meta["machine_code"])
+            elif meta.get("code"):
                 selected_codes.add(meta["code"])
 
         collapsed_codes: set[str] = set()
@@ -389,6 +399,7 @@ class UploadTreeWidget(QTreeWidget):
             rendered_codes: set[str] = set()
             folder_groups: dict[str, QTreeWidgetItem] = {}
             product_nodes: dict[str, QTreeWidgetItem] = {}
+            machine_nodes: dict[str, QTreeWidgetItem] = {}
 
             bold_font = QFont(self.font())
             bold_font.setBold(True)
@@ -510,14 +521,87 @@ class UploadTreeWidget(QTreeWidget):
                 product_nodes[norm_code] = product_tw
                 return product_tw
 
+            def create_machine_placeholder(
+                product_tw: QTreeWidgetItem,
+                code: str,
+                plan_item: dict,
+            ) -> QTreeWidgetItem:
+                norm_code = drawing_bundle.normalize_code(code)
+                if norm_code in machine_nodes:
+                    return machine_nodes[norm_code]
+                part_name = str(
+                    plan_item.get("machine_part_name_inferred")
+                    or plan_item.get("machine_part_name")
+                    or plan_item.get("machine_part_name_resolved")
+                    or ""
+                ).strip()
+                name_required = bool(
+                    plan_item.get("machine_part_name_required")
+                ) and not part_name
+                status_text = (
+                    "必填"
+                    if name_required
+                    else ("已命名" if part_name else "名称待填写")
+                )
+                product_name = str(
+                    plan_item.get("series_product_name") or ""
+                ).strip()
+                row_values = [""] * len(HEADERS)
+                row_values[COL_CODE] = norm_code
+                row_values[COL_NAME] = part_name
+                row_values[COL_KIND] = "整机零件"
+                row_values[COL_RELATION] = "系列产品子级"
+                row_values[COL_SOURCE] = "上传计划"
+                row_values[COL_PARENT] = (
+                    "系列产品 %s" % (product_name or norm_code)
+                )
+                row_values[COL_STATUS] = status_text
+                row_values[COL_TARGET] = (
+                    part_name or "（双击填写整机零件名称）"
+                )
+                row_values[COL_UPLOAD] = "—"
+                tw_item = QTreeWidgetItem(row_values)
+                tw_item.setFont(COL_CODE, bold_font)
+                if name_required:
+                    tw_item.setForeground(COL_STATUS, danger_brush)
+                    tw_item.setForeground(COL_TARGET, warning_brush)
+                elif part_name:
+                    tw_item.setForeground(COL_STATUS, success_brush)
+                else:
+                    tw_item.setForeground(COL_STATUS, warning_brush)
+                    tw_item.setForeground(COL_TARGET, muted_brush)
+                if plan_item.get("machine_part_name_locked"):
+                    tw_item.setToolTip(
+                        COL_NAME,
+                        "CAXA 中已有整机零件，并带现有名称",
+                    )
+                self._set_node_meta(
+                    tw_item,
+                    {
+                        "kind": "machine_node",
+                        "code": norm_code,
+                        "item": None,
+                        "plan_item": plan_item,
+                        "relation": None,
+                        "product_code": "",
+                        "machine_code": norm_code,
+                        "series_path": "",
+                    },
+                )
+                attach_item(tw_item, product_tw)
+                tw_item.setExpanded(norm_code not in collapsed_codes)
+                machine_nodes[norm_code] = tw_item
+                return tw_item
+
             def insert_node(
                 code: str,
                 parent_tw: QTreeWidgetItem | None = None,
                 relation: dict | None = None,
                 ancestors: tuple[str, ...] = (),
-            ) -> None:
+                include_children: bool = True,
+            ) -> QTreeWidgetItem | None:
                 if not code or code in ancestors:
-                    return
+                    return None
                 item = batch.get(code)
                 row_values = [""] * len(HEADERS)
                 if item is not None:
@@ -673,29 +757,66 @@ class UploadTreeWidget(QTreeWidget):
                 attach_item(tw_item, parent_tw)
                 tw_item.setExpanded(code not in collapsed_codes)
                 rendered_codes.add(code)
-                for child_relation in grouped.get(code, []):
-                    child = drawing_bundle.normalize_code(child_relation.get("child_code"))
-                    insert_node(
-                        child,
-                        tw_item,
-                        child_relation,
-                        ancestors + (code,),
-                    )
+                if include_children:
+                    for child_relation in grouped.get(code, []):
+                        child = drawing_bundle.normalize_code(
+                            child_relation.get("child_code")
+                        )
+                        insert_node(
+                            child,
+                            tw_item,
+                            child_relation,
+                            ancestors + (code,),
+                        )
+                return tw_item
 
             def insert_root(code: str) -> None:
                 if not code or code in rendered_codes:
                     return
                 item = batch.get(code)
                 if code in machine_targets:
-                    insert_node(code, ensure_product_node(code))
+                    # The machine drawing itself is the Part node; process
+                    # documents attach below it at the same level as component
+                    # drawings.  A synthetic Part node is only used when no
+                    # machine drawing exists in the batch.
+                    return
                 elif item is not None and str(item.get("kind") or "") == "process_doc":
                     machine = drawing_bundle.normalize_code(item.get("machine"))
-                    if machine in machine_targets:
-                        insert_node(code, ensure_product_node(machine))
+                    if machine in machine_nodes:
+                        insert_node(code, machine_nodes[machine])
                     else:
                         insert_node(code)
                 else:
                     insert_node(code)
+
+            for machine_code in machine_targets:
+                product_tw = ensure_product_node(machine_code)
+                machine_item = batch.get(machine_code)
+                if (
+                    machine_item is not None
+                    and str(machine_item.get("kind") or "")
+                    == "machine_drawing"
+                ):
+                    machine_tw = insert_node(machine_code, product_tw)
+                    if machine_tw is not None:
+                        machine_nodes[machine_code] = machine_tw
+                    continue
+                plan_item = series_product_plan_item(
+                    items, machine_code
+                ) or {}
+                machine_tw = create_machine_placeholder(
+                    product_tw, machine_code, plan_item
+                )
+                for child_relation in grouped.get(machine_code, []):
+                    child = drawing_bundle.normalize_code(
+                        child_relation.get("child_code")
+                    )
+                    insert_node(
+                        child,
+                        machine_tw,
+                        child_relation,
+                        ancestors=(machine_code,),
+                    )
 
             for code in root_codes:
                 insert_root(code)
@@ -746,8 +867,12 @@ class UploadTreeWidget(QTreeWidget):
             def collect_restored(node: QTreeWidgetItem) -> None:
                 meta = self.node_meta(node)
                 if (
-                    meta.get("code") in selected_codes
+                    (
+                        meta.get("code") in selected_codes
+                        and not meta.get("machine_code")
+                    )
                     or meta.get("product_code") in selected_products
+                    or meta.get("machine_code") in selected_machines
                 ):
                     restored.append(node)
                 for idx in range(node.childCount()):
@@ -825,6 +950,14 @@ class UploadTreeWidget(QTreeWidget):
 
         meta = self.node_meta(tree_item)
         node_kind = meta.get("kind")
+        if node_kind == "machine_node":
+            plan_item = meta.get("plan_item") or {}
+            if plan_item.get("machine_part_name_locked"):
+                self.editItemRequested.emit(plan_item, "")
+            else:
+                self.begin_inline_edit(tree_item, mode="machine_part")
+            event.accept()
+            return
         if node_kind == "product_node":
             self.begin_inline_edit(tree_item, mode="product")
             event.accept()
@@ -854,6 +987,16 @@ class UploadTreeWidget(QTreeWidget):
                     return
                 if node_kind == "product_node":
                     self.begin_inline_edit(current, mode="product")
+                    event.accept()
+                    return
+                if node_kind == "machine_node":
+                    plan_item = meta.get("plan_item") or {}
+                    if plan_item.get("machine_part_name_locked"):
+                        self.editItemRequested.emit(plan_item, "")
+                    else:
+                        self.begin_inline_edit(
+                            current, mode="machine_part"
+                        )
                     event.accept()
                     return
                 if node_kind == "drawing":
@@ -896,10 +1039,16 @@ class UploadTreeWidget(QTreeWidget):
     def begin_inline_edit(
         self, tree_item: QTreeWidgetItem, mode: str = "filename"
     ) -> None:
-        if self._busy or tree_item is None or mode not in ("series", "product", "filename"):
+        if self._busy or tree_item is None or mode not in (
+            "series",
+            "product",
+            "machine_part",
+            "filename",
+        ):
             return
         meta = self.node_meta(tree_item)
         product_code = str(meta.get("product_code") or "")
+        machine_code = str(meta.get("machine_code") or "")
         series_path = str(meta.get("series_path") or "")
         item_dict = meta.get("item")
         target: object = None
@@ -919,6 +1068,22 @@ class UploadTreeWidget(QTreeWidget):
             target = product_code
             initial = str(plan_item.get("series_product_name") or "").strip()
             placeholder = "HW1.5-35(直连/水冷)"
+        elif mode == "machine_part":
+            plan_item = meta.get("plan_item") or series_product_plan_item(
+                self._items, machine_code or product_code
+            )
+            if plan_item is None:
+                return
+            if plan_item.get("machine_part_name_locked"):
+                return
+            target = machine_code or product_code
+            initial = str(
+                plan_item.get("machine_part_name_inferred")
+                or plan_item.get("machine_part_name")
+                or plan_item.get("machine_part_name_resolved")
+                or ""
+            ).strip()
+            placeholder = "天然气压缩机系统"
         else:
             if item_dict is None and product_code:
                 item_dict = series_product_plan_item(self._items, product_code)
@@ -1003,6 +1168,8 @@ class UploadTreeWidget(QTreeWidget):
             self.inlineFilenameCommitted.emit(target, value)
         elif mode == "product" and isinstance(target, str) and target:
             self.inlineProductCommitted.emit(target, value)
+        elif mode == "machine_part" and isinstance(target, str) and target:
+            self.inlineMachinePartCommitted.emit(target, value)
         elif mode == "series" and isinstance(target, str) and target:
             self.inlineSeriesCommitted.emit(target, value)
 
@@ -1017,6 +1184,7 @@ class UploadTreeWidget(QTreeWidget):
         meta = self.node_meta(tree_item)
         item_dict = meta.get("item")
         product_code = str(meta.get("product_code") or "")
+        node_kind = str(meta.get("kind") or "")
         series_path = str(meta.get("series_path") or "")
         relation = meta.get("relation")
         code = str(meta.get("code") or "")
@@ -1036,6 +1204,25 @@ class UploadTreeWidget(QTreeWidget):
                 "修改完整信息…",
                 lambda pc=product_code: self.editItemRequested.emit(None, pc),
             )
+        elif node_kind == "machine_node":
+            plan_item = meta.get("plan_item") or series_product_plan_item(
+                self._items,
+                str(meta.get("machine_code") or ""),
+            )
+            if plan_item is not None and not plan_item.get(
+                "machine_part_name_locked"
+            ):
+                menu.addAction(
+                    "修改整机零件名称…",
+                    lambda ti=tree_item: self.begin_inline_edit(
+                        ti, mode="machine_part"
+                    ),
+                )
+            if plan_item is not None:
+                menu.addAction(
+                    "修改完整信息…",
+                    lambda it=plan_item: self.editItemRequested.emit(it, ""),
+                )
         elif item_dict is not None:
             menu.addAction(
                 "原地重命名 / 修改文件名…",

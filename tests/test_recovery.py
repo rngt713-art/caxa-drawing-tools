@@ -3,6 +3,7 @@
 import os
 import json
 import unittest
+from unittest.mock import patch
 
 import _support
 import journal
@@ -355,6 +356,39 @@ class RecoveryTests(unittest.TestCase):
             result["device_registration"]["registration_id"],
             info["device_registration"]["registration_id"],
         )
+
+    def test_force_registration_refreshes_device_marker(self):
+        manifest = self._manifest()
+        with journal.TaskJournal(self.journal_file) as state:
+            old_marker = state.save_plm_com_registration(
+                "PLM-OLD-MARKER",
+                dll_path=r"C:\CAXA\PlmComApi.dll",
+            )
+
+        with patch.dict(
+            os.environ,
+            {"CAXA_FORCE_PLM_REGISTRATION": "1"},
+        ):
+            result, bridge = _support.run_upload(
+                manifest,
+                self.journal_file,
+            )
+
+        self.assertTrue(result["ok"])
+        self.assertEqual(bridge.plm_registration_calls, 1)
+        registration_calls = [
+            args
+            for name, args in bridge.calls
+            if name == "ensure_plm_com_registered"
+        ]
+        self.assertEqual(registration_calls, [{"force": True}])
+        refreshed = result["device_registration"]
+        self.assertNotEqual(
+            refreshed["registration_id"],
+            old_marker["registration_id"],
+        )
+        self.assertTrue(refreshed["detail"]["forced"])
+        self.assertTrue(refreshed["detail"]["registration_attempted"])
 
     def test_failed_device_registration_does_not_write_marker(self):
         manifest = self._manifest()

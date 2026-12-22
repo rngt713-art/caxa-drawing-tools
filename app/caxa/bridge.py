@@ -404,8 +404,20 @@ class CaxaBridge:
         if not resp.get("ok") or resp.get("logged_in") is False:
             with self._state_lock:
                 self._logged_in = False
+            error_text = str(resp.get("error") or "登录失败")
+            if (
+                not str(params.get("password") or "")
+                and (
+                    "用户名或密码" in error_text
+                    or "用户名或密碼" in error_text
+                )
+            ):
+                error_text += (
+                    "（本次发送的是空密码；请在连接配置中重新输入 CAXA "
+                    "密码并保存）"
+                )
             raise CaxaError(
-                resp.get("error") or "登录失败",
+                error_text,
                 stage=resp.get("stage") or "login",
                 detail=resp.get("detail"),
             )
@@ -417,7 +429,12 @@ class CaxaBridge:
             self._session_generation += 1
         return resp
 
-    def ensure_plm_com_registration(self, *, timeout: float = 120.0) -> dict:
+    def ensure_plm_com_registration(
+        self,
+        *,
+        timeout: float = 120.0,
+        force: bool = False,
+    ) -> dict:
         """Run local PlmComApi registration before a CAXA login.
 
         Registration is local and idempotent, so a timeout is safely retryable
@@ -426,6 +443,8 @@ class CaxaBridge:
         cmd = {
             "cmd": "ensure_plm_com_registered",
         }
+        if force:
+            cmd["force"] = True
         with self._lock:
             with self._state_lock:
                 gen = self._generation

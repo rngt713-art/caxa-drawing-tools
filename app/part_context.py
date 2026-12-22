@@ -574,6 +574,9 @@ class PartContext:
         for edge in self.children.value or ():
             children.append(
                 {
+                    "parent_id": edge.parent_id,
+                    "parent_identity": edge.parent_identity,
+                    "parent_name": edge.parent_name,
                     "child_id": edge.child_id,
                     "child_identity": edge.child_identity,
                     "child_name": edge.child_name,

@@ -81,12 +81,15 @@
 
 ### 5.1 Win32 Error 126 / `0x8007007E` 与依赖 PATH
 
-- 现场排查发现即使 32 位 CLSID `{F7950E30-7112-4D20-8610-2196CBDE2511}` 与 `PlmComApi.dll` 存在，若系统 `PATH` 缺少 EAP 运行目录，32 位 `LoadLibraryW` 仍会报 `126`（找不到指定模块）。
-- 因此 helper 在设备注册和每次 `login` 前均调用 `EnsureCaxaDependencyPath()`，按去重顺序将以下存在目录前置到当前进程 `PATH`：
-  - `...\CAXA EAP\1.0\bin`
-  - `...\CAXA EAP\1.0\template\script`（缺此目录仍报 126）
-  - 常见 `CAXABOM\bin`、`CAXAEDM\bin`
-- **提权 UAC 注册**：通过 `ShellExecute + runas` 启动高权限子进程时不一定会继承父进程临时修改的 `PATH`，因此首次注册改为生成临时 `.cmd`，在提权脚本内部显式注入完整 `PATH` 后再调用 32 位 `SysWOW64\regsvr32.exe` 并把真实退出码回写到结果文件；在此之前先尝试 `TryActivateExistingPlmCom()` 实例化验证，若本机 COM 已可用则直接写入 `device_state` 标记、跳过不必要的 UAC 弹窗（设置 `CAXA_FORCE_PLM_REGISTRATION=1` 可强制重注）。
+- 现场排查发现即使 32 位 CLSID `{F7950E30-7112-4D20-8610-2196CBDE2511}` 与 `PlmComApi.dll` 存在，若系统 `PATH` 缺少 EAP 运行目录，32 位 `LoadLibraryW` 仍会报 `126`（`0x8007007E`，找不到指定模块）。2026-12-21 在当前机器上复测：保留注册项但把 CAXA 目录从 32 位进程 `PATH` 去掉即可稳定复现；仅保留 EAP `template\script`、EAP `bin`、CAXABOM `bin`、CAXAEDM `bin` 四个目录时激活恢复正常。
+- helper 在注册及每次 `login` 前调用 `EnsureCaxaDependencyPath()`，按去重顺序把存在目录前置到当前进程 `PATH`：
+  - 所选 `PlmComApi.dll` 所在 `template\script` 与对应 EAP `bin`
+  - 注册表卸载项中实际 `CAXA EAP` 安装位置下的各版本 `bin` / `template\script`
+  - 实际 `CAXABOM\bin`、`CAXAEDM\bin`，以及标准 Program Files 回退路径
+- `FindPlmComApiDll()` 先查 32/64 位 COM 注册项，再查卸载信息中的真实安装位置和标准目录；候选文件必须存在且 PE 头为 x86，避免备份恢复后旧注册路径或错误架构 DLL 被拿来重注。
+- **提权 UAC 注册**：通过 `ShellExecute + runas` 启动高权限子进程时不一定会继承父进程临时修改的 `PATH`，因此生成临时 `.cmd`，在提权脚本内部显式注入完整依赖 `PATH` 后再调用 32 位 `SysWOW64\regsvr32.exe` 并把真实退出码回写到结果文件。默认先尝试 `TryActivateExistingPlmCom()`，已可激活则跳过 UAC；注册退出码为 0 后还必须再次激活 COM 成功，才返回 `registered=true`。
+- **强制重注**：`CAXA_FORCE_PLM_REGISTRATION=1` 会把 `force=true` 传给 helper，跳过注册前激活短路并真正重新调用 `regsvr32`，随后仍执行激活校验与设备标记刷新。UAC 取消会返回明确的 `uac_cancelled` 状态且不写设备标记。
+- **设备标记边界**：上传端继续信任 `journal.sqlite3` 中按设备保存的注册标记，同一设备后续上传不做 COM 检查；重装/整机恢复导致标记与本机注册状态不一致属于罕见情况，按约定人工删除 `journal.sqlite3` 或使用强制重注变量处理，不改成每次上传实时探测。
 
 ### 5.2 EAP 缓存刷新与字段兼容
 

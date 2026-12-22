@@ -148,9 +148,9 @@ def _protect(text: str) -> str:
         raise RuntimeError("DPAPI encryption failed: %s" % exc) from exc
 
 
-def _unprotect(enc: str) -> str:
+def _unprotect_status(enc: str) -> tuple[str, bool]:
     if not enc:
-        return ""
+        return "", True
     try:
         blob = base64.b64decode(enc)
         if win32crypt is not None:
@@ -159,9 +159,13 @@ def _unprotect(enc: str) -> str:
             )[1]
         else:
             data = _dpapi_unprotect(blob)
-        return data.decode("utf-16-le")
+        return data.decode("utf-16-le"), True
     except Exception:
-        return ""
+        return "", False
+
+
+def _unprotect(enc: str) -> str:
+    return _unprotect_status(enc)[0]
 
 
 def load() -> dict:
@@ -215,5 +219,16 @@ def set_credentials(user: str, password: str):
     save(cfg)
 
 
+def get_password_status(cfg: dict) -> tuple[str, bool]:
+    """Return (password, decrypt_ok).
+
+    Empty stored ciphertext is a valid empty password. A non-empty ciphertext
+    that cannot be decrypted under the current Windows user (for example after
+    restoring a backup onto a reinstalled system) is reported separately so
+    callers do not silently overwrite it with an empty password.
+    """
+    return _unprotect_status(str(cfg.get("caxa_password_enc") or ""))
+
+
 def get_password(cfg: dict) -> str:
-    return _unprotect(cfg.get("caxa_password_enc", ""))
+    return get_password_status(cfg)[0]

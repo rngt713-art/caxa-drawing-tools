@@ -42,6 +42,29 @@ class RecognitionRulesTests(unittest.TestCase):
                 self.assertEqual(Path(actual["file"]).name, code + ".pdf")
                 self.assertEqual(item["name"], "检测报告")
 
+    def test_process_bundle_preserves_machine_part_name(self):
+        with _support.temp_dir() as td:
+            pdf, _, _ = _support.write_pdf(td, "scan.pdf")
+            item = extract.resolve_document(
+                {
+                    "图号": "P03.HT.OF3-2-5",
+                    "名称": "天然气压缩机系统",
+                }
+            )
+            item["machine_part_name"] = "人工确认的整机零件名称"
+            item["page_pdf"] = pdf
+            manifest_path = drawing_bundle.export_bundle(
+                [item], Path(td) / "out"
+            )
+            _, loaded = drawing_bundle.load_bundle(manifest_path)
+            actual = loaded["items"][0]
+            self.assertEqual(actual["name"], "")
+            self.assertEqual(actual["display_name"], "天然气压缩机系统")
+            self.assertEqual(
+                actual["machine_part_name"],
+                "人工确认的整机零件名称",
+            )
+
     def test_invalid_export_fails_before_writing_output(self):
         with _support.temp_dir() as td:
             pdf, _, _ = _support.write_pdf(td, "scan.pdf")

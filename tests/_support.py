@@ -124,15 +124,17 @@ class FakeBridge:
         self.plm_registration_calls = 0
         self.stopped = 0
 
-    def ensure_plm_com_registration(self, *, timeout=120.0):
+    def ensure_plm_com_registration(self, *, timeout=120.0, force=False):
         self.plm_registration_calls += 1
-        self.calls.append(("ensure_plm_com_registered", None))
+        self.calls.append(("ensure_plm_com_registered", {"force": bool(force)}))
         return {
             "ok": True,
             "plm_com": {
                 "registered": True,
                 "dll": r"C:\CAXA\PlmComApi.dll",
                 "exit_code": 0,
+                "forced": bool(force),
+                "registration_attempted": bool(force),
             },
         }
 

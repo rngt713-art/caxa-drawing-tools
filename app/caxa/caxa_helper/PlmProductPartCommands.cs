@@ -17,27 +17,250 @@ partial class CaxaHelper
     static readonly Guid PlmComProductStructureClsid =
         new Guid("F7950E30-7112-4D20-8610-2196CBDE2511");
 
-    static string FindPlmComApiDll()
+    static string NormalizePathText(string path)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+            return "";
+        try
+        {
+            string cleaned = path.Trim().Trim('"');
+            if (string.IsNullOrWhiteSpace(cleaned))
+                return "";
+            return Path.GetFullPath(cleaned).TrimEnd('\\', '/');
+        }
+        catch
+        {
+            return "";
+        }
+    }
+
+    static void AddUniqueString(
+        List<string> values,
+        HashSet<string> seen,
+        string value)
+    {
+        if (string.IsNullOrWhiteSpace(value))
+            return;
+        string trimmed = value.Trim();
+        if (seen.Add(trimmed))
+            values.Add(trimmed);
+    }
+
+    static bool IsX86PeFile(string path)
     {
         try
         {
-            using (var baseKey = RegistryKey.OpenBaseKey(
-                RegistryHive.LocalMachine,
-                RegistryView.Registry32))
-            using (var key = baseKey.OpenSubKey(
-                @"SOFTWARE\Classes\CLSID\{" +
-                PlmComProductStructureClsid.ToString("D") +
-                @"}\InprocServer32"))
+            if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
+                return false;
+            using (var stream = new FileStream(
+                path,
+                FileMode.Open,
+                FileAccess.Read,
+                FileShare.ReadWrite))
+            using (var reader = new BinaryReader(stream))
             {
-                string registered = key != null
-                    ? Convert.ToString(key.GetValue(null))
-                    : "";
-                if (!string.IsNullOrWhiteSpace(registered) && File.Exists(registered))
-                    return registered;
+                if (stream.Length < 0x40 || reader.ReadUInt16() != 0x5A4D)
+                    return false;
+                stream.Position = 0x3C;
+                int peOffset = reader.ReadInt32();
+                if (peOffset <= 0 || peOffset + 6 > stream.Length)
+                    return false;
+                stream.Position = peOffset;
+                if (reader.ReadUInt32() != 0x00004550)
+                    return false;
+                return reader.ReadUInt16() == 0x014C;
             }
         }
-        catch { }
-        var roots = new[]
+        catch
+        {
+            return false;
+        }
+    }
+
+    static List<string> GetCaxaRegistryInstallLocations()
+    {
+        var locations = new List<string>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        RegistryHive[] hives = new[]
+        {
+            RegistryHive.LocalMachine,
+            RegistryHive.CurrentUser
+        };
+        RegistryView[] views = new[]
+        {
+            RegistryView.Registry32,
+            RegistryView.Registry64
+        };
+        foreach (RegistryHive hive in hives)
+        {
+            foreach (RegistryView view in views)
+            {
+                try
+                {
+                    using (var baseKey = RegistryKey.OpenBaseKey(hive, view))
+                    using (var uninstall = baseKey.OpenSubKey(
+                        @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"))
+                    {
+                        if (uninstall == null)
+                            continue;
+                        foreach (string subName in uninstall.GetSubKeyNames())
+                        {
+                            try
+                            {
+                                using (var sub = uninstall.OpenSubKey(subName))
+                                {
+                                    if (sub == null)
+                                        continue;
+                                    string display = Convert.ToString(
+                                        sub.GetValue("DisplayName")) ?? "";
+                                    string publisher = Convert.ToString(
+                                        sub.GetValue("Publisher")) ?? "";
+                                    string location = Convert.ToString(
+                                        sub.GetValue("InstallLocation")) ?? "";
+                                    bool isCaxa =
+                                        display.IndexOf(
+                                            "CAXA",
+                                            StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                        publisher.IndexOf(
+                                            "CAXA",
+                                            StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                        location.IndexOf(
+                                            "CAXA",
+                                            StringComparison.OrdinalIgnoreCase) >= 0;
+                                    if (!isCaxa)
+                                        continue;
+                                    string normalized = NormalizePathText(location);
+                                    if (!string.IsNullOrWhiteSpace(normalized))
+                                        AddUniqueString(locations, seen, normalized);
+                                }
+                            }
+                            catch
+                            {
+                            }
+                        }
+                    }
+                }
+                catch
+                {
+                }
+            }
+        }
+        return locations;
+    }
+
+    static void AddPlmComApiCandidates(
+        List<string> candidates,
+        HashSet<string> seen,
+        string root)
+    {
+        string normalized = NormalizePathText(root);
+        if (string.IsNullOrWhiteSpace(normalized))
+            return;
+        AddUniqueString(
+            candidates,
+            seen,
+            Path.Combine(normalized, "PlmComApi.dll"));
+        AddUniqueString(
+            candidates,
+            seen,
+            Path.Combine(
+                normalized,
+                "template",
+                "script",
+                "PlmComApi.dll"));
+        AddUniqueString(
+            candidates,
+            seen,
+            Path.Combine(
+                normalized,
+                "1.0",
+                "template",
+                "script",
+                "PlmComApi.dll"));
+        try
+        {
+            if (!Directory.Exists(normalized))
+                return;
+            foreach (string child in Directory.GetDirectories(normalized))
+            {
+                AddUniqueString(
+                    candidates,
+                    seen,
+                    Path.Combine(
+                        child,
+                        "template",
+                        "script",
+                        "PlmComApi.dll"));
+            }
+        }
+        catch
+        {
+        }
+    }
+
+    static void AddExistingDirectory(
+        List<string> directories,
+        HashSet<string> seen,
+        string path)
+    {
+        string normalized = NormalizePathText(path);
+        if (string.IsNullOrWhiteSpace(normalized) ||
+            !Directory.Exists(normalized))
+            return;
+        AddUniqueString(directories, seen, normalized);
+    }
+
+    static string FindPlmComApiDll()
+    {
+        var registryCandidates = new List<string>();
+        var registrySeen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        RegistryHive[] hives = new[]
+        {
+            RegistryHive.LocalMachine,
+            RegistryHive.CurrentUser
+        };
+        RegistryView[] views = new[]
+        {
+            RegistryView.Registry32,
+            RegistryView.Registry64
+        };
+        foreach (RegistryHive hive in hives)
+        {
+            foreach (RegistryView view in views)
+            {
+                try
+                {
+                    using (var baseKey = RegistryKey.OpenBaseKey(hive, view))
+                    using (var key = baseKey.OpenSubKey(
+                        @"SOFTWARE\Classes\CLSID\{" +
+                        PlmComProductStructureClsid.ToString("D") +
+                        @"}\InprocServer32"))
+                    {
+                        if (key == null)
+                            continue;
+                        string registered = Convert.ToString(key.GetValue(null));
+                        string normalized = NormalizePathText(registered);
+                        if (!string.IsNullOrWhiteSpace(normalized))
+                            AddUniqueString(
+                                registryCandidates,
+                                registrySeen,
+                                normalized);
+                    }
+                }
+                catch
+                {
+                }
+            }
+        }
+        foreach (string candidate in registryCandidates)
+        {
+            if (IsX86PeFile(candidate))
+                return candidate;
+        }
+
+        var candidates = new List<string>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        string[] commonRoots = new[]
         {
             Environment.GetEnvironmentVariable("CommonProgramFiles(x86)"),
             Environment.GetEnvironmentVariable("CommonProgramFiles"),
@@ -45,20 +268,25 @@ partial class CaxaHelper
             @"D:\Program Files (x86)\Common Files",
             @"E:\Program Files (x86)\Common Files",
             @"C:\Program Files\Common Files",
-            @"D:\Program Files\Common Files"
+            @"D:\Program Files\Common Files",
+            @"E:\Program Files\Common Files"
         };
-        foreach (string root in roots)
+        foreach (string commonRoot in commonRoots)
         {
-            if (string.IsNullOrWhiteSpace(root)) continue;
-            string path = Path.Combine(
-                root,
-                "CAXA Shared",
-                "CAXA EAP",
-                "1.0",
-                "template",
-                "script",
-                "PlmComApi.dll");
-            if (File.Exists(path)) return path;
+            if (string.IsNullOrWhiteSpace(commonRoot))
+                continue;
+            AddPlmComApiCandidates(
+                candidates,
+                seen,
+                Path.Combine(commonRoot, "CAXA Shared", "CAXA EAP"));
+        }
+        foreach (string installLocation in GetCaxaRegistryInstallLocations())
+            AddPlmComApiCandidates(candidates, seen, installLocation);
+
+        foreach (string candidate in candidates)
+        {
+            if (IsX86PeFile(candidate))
+                return candidate;
         }
         return "";
     }
@@ -66,20 +294,87 @@ partial class CaxaHelper
     static List<string> GetCaxaDependencyDirectories(string dllPath)
     {
         var directories = new List<string>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         try
         {
-            if (string.IsNullOrWhiteSpace(dllPath) || !File.Exists(dllPath))
-                return directories;
-            string scriptDir = Path.GetDirectoryName(Path.GetFullPath(dllPath));
-            if (!string.IsNullOrWhiteSpace(scriptDir))
+            if (!string.IsNullOrWhiteSpace(dllPath) && File.Exists(dllPath))
             {
-                directories.Add(scriptDir);
-                var templateDir = Directory.GetParent(scriptDir);
-                var eap10Dir = templateDir != null
-                    ? Directory.GetParent(templateDir.FullName)
-                    : null;
-                if (eap10Dir != null)
-                    directories.Add(Path.Combine(eap10Dir.FullName, "bin"));
+                string scriptDir = Path.GetDirectoryName(Path.GetFullPath(dllPath));
+                if (!string.IsNullOrWhiteSpace(scriptDir))
+                {
+                    AddExistingDirectory(directories, seen, scriptDir);
+                    var templateDir = Directory.GetParent(scriptDir);
+                    var eap10Dir = templateDir != null
+                        ? Directory.GetParent(templateDir.FullName)
+                        : null;
+                    if (eap10Dir != null)
+                        AddExistingDirectory(
+                            directories,
+                            seen,
+                            Path.Combine(eap10Dir.FullName, "bin"));
+                }
+            }
+
+            foreach (string installLocation in GetCaxaRegistryInstallLocations())
+            {
+                string leaf = Path.GetFileName(installLocation);
+                if (string.Equals(
+                    leaf,
+                    "CAXA EAP",
+                    StringComparison.OrdinalIgnoreCase))
+                {
+                    try
+                    {
+                        if (Directory.Exists(installLocation))
+                        {
+                            foreach (string versionDir in Directory.GetDirectories(
+                                installLocation))
+                            {
+                                AddExistingDirectory(
+                                    directories,
+                                    seen,
+                                    Path.Combine(versionDir, "bin"));
+                                AddExistingDirectory(
+                                    directories,
+                                    seen,
+                                    Path.Combine(
+                                        versionDir,
+                                        "template",
+                                        "script"));
+                            }
+                        }
+                    }
+                    catch
+                    {
+                    }
+                    AddExistingDirectory(
+                        directories,
+                        seen,
+                        Path.Combine(installLocation, "1.0", "bin"));
+                    AddExistingDirectory(
+                        directories,
+                        seen,
+                        Path.Combine(
+                            installLocation,
+                            "1.0",
+                            "template",
+                            "script"));
+                }
+                else if (
+                    string.Equals(
+                        leaf,
+                        "CAXABOM",
+                        StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(
+                        leaf,
+                        "CAXAEDM",
+                        StringComparison.OrdinalIgnoreCase))
+                {
+                    AddExistingDirectory(
+                        directories,
+                        seen,
+                        Path.Combine(installLocation, "bin"));
+                }
             }
 
             string programFilesX86 =
@@ -88,8 +383,14 @@ partial class CaxaHelper
             {
                 string caxaPlm = Path.Combine(
                     programFilesX86, "CAXA", "CAXA PLM", "2011");
-                directories.Add(Path.Combine(caxaPlm, "CAXABOM", "bin"));
-                directories.Add(Path.Combine(caxaPlm, "CAXAEDM", "bin"));
+                AddExistingDirectory(
+                    directories,
+                    seen,
+                    Path.Combine(caxaPlm, "CAXABOM", "bin"));
+                AddExistingDirectory(
+                    directories,
+                    seen,
+                    Path.Combine(caxaPlm, "CAXAEDM", "bin"));
             }
         }
         catch
@@ -107,7 +408,11 @@ partial class CaxaHelper
             string current = Environment.GetEnvironmentVariable("PATH") ?? "";
             var currentKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (string item in current.Split(new[] { ';' }, StringSplitOptions.RemoveEmptyEntries))
-                currentKeys.Add(item.TrimEnd('\\'));
+            {
+                string key = item.Trim().Trim('"').TrimEnd('\\', '/');
+                if (!string.IsNullOrWhiteSpace(key))
+                    currentKeys.Add(key);
+            }
 
             var prefix = new List<string>();
             foreach (string directory in directories)
@@ -115,7 +420,7 @@ partial class CaxaHelper
                 if (string.IsNullOrWhiteSpace(directory) ||
                     !Directory.Exists(directory))
                     continue;
-                string full = Path.GetFullPath(directory).TrimEnd('\\');
+                string full = Path.GetFullPath(directory).TrimEnd('\\', '/');
                 if (currentKeys.Add(full))
                     prefix.Add(full);
             }
@@ -133,8 +438,9 @@ partial class CaxaHelper
         }
     }
 
-    static bool TryActivateExistingPlmCom()
+    static bool TryActivateExistingPlmCom(out string error)
     {
+        error = "";
         object instance = null;
         try
         {
@@ -142,10 +448,17 @@ partial class CaxaHelper
                 PlmComProductStructureClsid,
                 true);
             instance = Activator.CreateInstance(type);
-            return instance != null;
+            if (instance == null)
+            {
+                error = "COM activation returned null";
+                return false;
+            }
+            return true;
         }
-        catch
+        catch (Exception ex)
         {
+            Exception baseError = ex.GetBaseException() ?? ex;
+            error = baseError.GetType().Name + ": " + baseError.Message;
             return false;
         }
         finally
@@ -158,7 +471,7 @@ partial class CaxaHelper
         }
     }
 
-    static Dictionary<string, object> RegisterPlmCom()
+    static Dictionary<string, object> RegisterPlmCom(bool force)
     {
         string dllPath = FindPlmComApiDll();
         EnsureCaxaDependencyPath(dllPath);
@@ -168,15 +481,23 @@ partial class CaxaHelper
             { "dll", dllPath ?? "" },
             { "error", "" },
             { "exit_code", null },
-            { "elevated", false }
+            { "elevated", false },
+            { "forced", force },
+            { "registration_attempted", false },
+            { "existing_registration_verified", false },
+            { "post_registration_verified", false },
+            { "activation_verified", false }
         };
-        if (TryActivateExistingPlmCom())
+        string activationError = "";
+        if (!force && TryActivateExistingPlmCom(out activationError))
         {
             status["registered"] = true;
-            status["registration_attempted"] = false;
             status["existing_registration_verified"] = true;
+            status["activation_verified"] = true;
             return status;
         }
+        if (!string.IsNullOrWhiteSpace(activationError))
+            status["existing_activation_error"] = activationError;
         status["registration_attempted"] = true;
         if (string.IsNullOrWhiteSpace(dllPath) || !File.Exists(dllPath))
         {
@@ -252,6 +573,20 @@ partial class CaxaHelper
                 return status;
             }
         }
+        catch (System.ComponentModel.Win32Exception ex)
+        {
+            if (ex.NativeErrorCode == 1223)
+            {
+                status["uac_cancelled"] = true;
+                status["error"] = "UAC registration was cancelled";
+            }
+            else
+            {
+                status["error"] =
+                    "elevation or registration failed: " + ex.Message;
+            }
+            return status;
+        }
         catch (Exception ex)
         {
             status["error"] = "elevation or registration failed: " + ex.Message;
@@ -263,13 +598,34 @@ partial class CaxaHelper
             try { File.Delete(resultPath); } catch { }
         }
 
+        EnsureCaxaDependencyPath(dllPath);
+        string verifyError = "";
+        if (!TryActivateExistingPlmCom(out verifyError))
+        {
+            status["error"] =
+                "COM activation verification failed after registration: " +
+                verifyError;
+            return status;
+        }
         status["registered"] = true;
+        status["activation_verified"] = true;
+        status["post_registration_verified"] = true;
         return status;
     }
 
-    static Dictionary<string, object> CmdEnsurePlmComRegistered()
+    static Dictionary<string, object> CmdEnsurePlmComRegistered(
+        Dictionary<string, object> a)
     {
-        var status = RegisterPlmCom();
+        bool force = false;
+        try
+        {
+            if (a != null && a.ContainsKey("force") && a["force"] != null)
+                force = Convert.ToBoolean(a["force"]);
+        }
+        catch
+        {
+        }
+        var status = RegisterPlmCom(force);
         if (!Convert.ToBoolean(status["registered"]))
         {
             var failed = Err(

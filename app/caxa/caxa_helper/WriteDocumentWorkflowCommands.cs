@@ -128,6 +128,85 @@ partial class CaxaHelper
         });
     }
 
+    static Dictionary<string, object> CmdEnsurePartName(Dictionary<string, object> a)
+    {
+        if (_svc == null || !_svc.HasLogin) return Err("not logged in");
+        int partId = Convert.ToInt32(a["part_id"]);
+        string requested = (
+            a.ContainsKey("name")
+                ? Convert.ToString(a["name"])
+                : ""
+        ) ?? "";
+        requested = requested.Trim();
+        if (string.IsNullOrWhiteSpace(requested))
+            return Err("part name is required");
+
+        IEAPPartEntity part = _svc.GetPart(partId);
+        if (part == null) return Err("part not found: " + partId);
+        string before = ((part.Name ?? "")).Trim();
+        if (!string.IsNullOrWhiteSpace(before))
+        {
+            return Ok(new Dictionary<string, object>
+            {
+                { "part_id", partId },
+                { "name", before },
+                { "requested_name", requested },
+                { "changed", false },
+                {
+                    "preserved_existing",
+                    !string.Equals(before, requested, StringComparison.Ordinal)
+                }
+            });
+        }
+
+        try
+        {
+            part.Name = requested;
+            part.Update();
+        }
+        catch (Exception ex)
+        {
+            return WriteError(
+                "part name update failed: " + ex.Message,
+                "ensure_part_name:after_update",
+                new Dictionary<string, object> { { "part", partId } },
+                partId,
+                ex.ToString());
+        }
+
+        string verified = "";
+        try
+        {
+            IEAPPartEntity after = _svc.GetPart(partId);
+            verified = ((after != null ? after.Name : null) ?? "").Trim();
+        }
+        catch (Exception ex)
+        {
+            return WriteError(
+                "part name readback failed: " + ex.Message,
+                "ensure_part_name:after_update",
+                new Dictionary<string, object> { { "part", partId } },
+                partId,
+                ex.ToString());
+        }
+        if (!string.Equals(verified, requested, StringComparison.Ordinal))
+        {
+            return WriteError(
+                "part name could not be verified: " + verified,
+                "ensure_part_name:verify",
+                new Dictionary<string, object> { { "part", partId } },
+                partId);
+        }
+        return Ok(new Dictionary<string, object>
+        {
+            { "part_id", partId },
+            { "name", verified },
+            { "requested_name", requested },
+            { "changed", true },
+            { "preserved_existing", false }
+        });
+    }
+
     static Dictionary<string, object> CmdCreateProduct(Dictionary<string, object> a)
     {
         if (_svc == null || !_svc.HasLogin) return Err("not logged in");

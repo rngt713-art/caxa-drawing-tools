@@ -324,17 +324,26 @@ class QtQueryPage(QWidget):
             str(self._config.get("query_caxa_user") or ""),
             self.independent_panel,
         )
+        query_password, query_password_ok = config.get_password_status(
+            {
+                "caxa_password_enc": self._config.get(
+                    "query_caxa_password_enc", ""
+                )
+            }
+        )
+        self._query_password_decrypt_failed = not query_password_ok
         self.query_password_edit = QLineEdit(
-            config.get_password(
-                {
-                    "caxa_password_enc": self._config.get(
-                        "query_caxa_password_enc", ""
-                    )
-                }
-            ),
+            query_password,
             self.independent_panel,
         )
         self.query_password_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self.query_password_edit.textEdited.connect(
+            self._on_query_password_text_edited
+        )
+        if self._query_password_decrypt_failed:
+            self.query_password_edit.setPlaceholderText(
+                "已保存密码无法在当前 Windows 用户下解密，请重新输入"
+            )
 
         for col, (title, editor) in enumerate(
             (
@@ -2563,13 +2572,25 @@ class QtQueryPage(QWidget):
         else:
             target_id = int(data.get("child_id") or 0)
             identity = str(data.get("child_identity") or "").strip()
-            nav_part = (self._navigation or {}).get("part") or {}
-            parent_id = int(nav_part.get("object_id") or 0)
-            parent_identity = str(nav_part.get("identity") or "").strip()
+            parent_id = int(data.get("parent_id") or 0)
+            parent_identity = str(data.get("parent_identity") or "").strip()
+            if parent_id <= 0:
+                # Compatibility for navigation rows created without an
+                # explicit relation context. Never treat the selected child
+                # itself as its parent after it has become the current Part.
+                nav_part = (self._navigation or {}).get("part") or {}
+                candidate_parent_id = int(nav_part.get("object_id") or 0)
+                if candidate_parent_id > 0 and candidate_parent_id != target_id:
+                    parent_id = candidate_parent_id
+                    parent_identity = str(nav_part.get("identity") or "").strip()
+            if parent_id == target_id:
+                parent_id = 0
+                parent_identity = ""
             if kind == "child_borrow" or parse_reference_state(data.get("reference_state") if data.get("reference_state") is not None else data.get("reference")) == ReferenceState.BORROW:
                 intent = PathIntent.BORROW_DISPLAY
-                hints["parent_id"] = parent_id
-                hints["parent_identity"] = parent_identity
+                if parent_id > 0:
+                    hints["parent_id"] = parent_id
+                    hints["parent_identity"] = parent_identity
                 if int(data.get("link_id") or 0) > 0:
                     hints["link_id"] = int(data["link_id"])
 
@@ -2839,6 +2860,9 @@ class QtQueryPage(QWidget):
             self.config_card.hide()
             self.settings_button.setText("连接配置")
 
+    def _on_query_password_text_edited(self, _text: str) -> None:
+        self._query_password_decrypt_failed = False
+
     def _on_reuse_toggled(self, checked: bool) -> None:
         if not self._fixture_mode and checked:
             try:
@@ -2924,6 +2948,11 @@ class QtQueryPage(QWidget):
             server_ip = self.query_ip_edit.text().strip()
             server_port = self.query_port_edit.text().strip()
             user = self.query_user_edit.text().strip()
+            if self._query_password_decrypt_failed:
+                raise QueryServiceError(
+                    "独立查询配置中已保存的 CAXA 密码无法在当前 Windows "
+                    "用户下解密，请重新输入密码后再试"
+                )
             password = self.query_password_edit.text()
 
         try:
@@ -2959,6 +2988,15 @@ class QtQueryPage(QWidget):
         return settings
 
     def _save_independent_config(self) -> None:
+        if self._query_password_decrypt_failed:
+            QMessageBox.warning(
+                self,
+                "需要重新输入查询密码",
+                "独立查询配置中的 CAXA 密码密文无法在当前 Windows 用户下解密"
+                "（常见于重装系统或恢复备份）。请重新输入密码后再保存。",
+            )
+            self.query_password_edit.setFocus()
+            return
         try:
             updates = {
                 "query_reuse_upload_config": False,

@@ -151,6 +151,14 @@ class EditItemDialog(QDialog):
         self._old_machine = drawing_bundle.normalize_code(item.get("machine"))
         self._old_series_name = str(item.get("series_product_name") or "").strip()
         self._old_series_folder = str(item.get("series_product_folder") or "").strip()
+        self._old_machine_part_name = str(
+            item.get("machine_part_name")
+            or item.get("machine_part_name_resolved")
+            or ""
+        ).strip()
+        self._old_machine_part_name_explicit = bool(
+            str(item.get("machine_part_name") or "").strip()
+        )
 
         current_relation = next(
             (
@@ -207,10 +215,25 @@ class EditItemDialog(QDialog):
             str(item.get("series_product_name") or ""), card
         )
         self.series_name_edit.setPlaceholderText("HW1.5-35(直连/水冷)")
+        self.machine_part_name_edit = QLineEdit(
+            self._old_machine_part_name, card
+        )
+        self.machine_part_name_edit.setPlaceholderText("天然气压缩机系统")
+        if item.get("machine_part_name_locked"):
+            self.machine_part_name_edit.setReadOnly(True)
+            self.machine_part_name_edit.setToolTip(
+                "CAXA 中已有整机零件及名称，本字段不覆盖既有名称"
+            )
 
+        folder_code = (
+            self._old_machine
+            if self._old_kind == "process_doc"
+            and self._old_machine.startswith("03.")
+            else self._old_code
+        )
         folder_value = (
             str(item.get("series_product_folder") or "").strip()
-            or drawing_bundle.series_product_folder(self._old_code)
+            or drawing_bundle.series_product_folder(folder_code)
         )
         self.series_folder_edit = QLineEdit(folder_value, card)
         self.series_folder_edit.setPlaceholderText("HW系列")
@@ -237,6 +260,7 @@ class EditItemDialog(QDialog):
         form.addRow("文档类型", self.kind_combo)
         form.addRow("系列产品名称", self.series_name_edit)
         form.addRow("系列产品目录", self.series_folder_edit)
+        form.addRow("整机零件名称（03）", self.machine_part_name_edit)
         form.addRow("上级关系", self.link_type_combo)
         form.addRow("上级图号", self.parent_edit)
         card_layout.addLayout(form)
@@ -261,14 +285,33 @@ class EditItemDialog(QDialog):
         new_machine = drawing_bundle.normalize_code(self.machine_edit.text())
         new_kind = KIND_VALUE.get(self.kind_combo.currentText(), "unknown")
         new_series_name = self.series_name_edit.text().strip()
-        if new_kind != "machine_drawing":
-            new_series_name = ""
-            new_series_folder = ""
-        else:
+        new_machine_part_name = self.machine_part_name_edit.text().strip()
+        if new_kind == "machine_drawing":
             new_series_folder = (
                 self.series_folder_edit.text().strip().replace("\\", "/")
                 or drawing_bundle.series_product_folder(new_code)
             )
+            if not new_code.startswith("03."):
+                new_machine_part_name = ""
+            elif (
+                not self._old_machine_part_name_explicit
+                and new_machine_part_name == self._old_machine_part_name
+            ):
+                # Let a machine drawing's own name remain the single source
+                # when the operator only edited the drawing name.
+                new_machine_part_name = ""
+        elif (
+            new_kind == "process_doc"
+            and new_machine.startswith("03.")
+        ):
+            new_series_folder = (
+                self.series_folder_edit.text().strip().replace("\\", "/")
+                or drawing_bundle.series_product_folder(new_machine)
+            )
+        else:
+            new_series_name = ""
+            new_series_folder = ""
+            new_machine_part_name = ""
 
         if drawing_bundle.is_single_letter_process_code(new_code):
             new_name = ""
@@ -296,6 +339,7 @@ class EditItemDialog(QDialog):
             kind=new_kind,
             series_product_name=new_series_name,
             series_product_folder=new_series_folder,
+            machine_part_name=new_machine_part_name,
         )
         problems = drawing_bundle.item_problems(
             candidate,
@@ -364,6 +408,7 @@ class EditItemDialog(QDialog):
             self._old_link_type,
             self._old_series_name,
             self._old_series_folder,
+            self._old_machine_part_name,
         ) != (
             new_code,
             new_name,
@@ -373,6 +418,7 @@ class EditItemDialog(QDialog):
             new_link_type,
             new_series_name,
             new_series_folder,
+            new_machine_part_name,
         )
         self._result = {
             "changed": changed,
@@ -385,6 +431,7 @@ class EditItemDialog(QDialog):
             "kind": new_kind,
             "series_product_name": new_series_name,
             "series_product_folder": new_series_folder,
+            "machine_part_name": new_machine_part_name,
             "link_type": new_link_type,
             "parent_code": new_parent if new_link_type else "",
             "manual_machine_override": candidate.get(

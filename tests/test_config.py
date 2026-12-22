@@ -1,3 +1,4 @@
+import base64
 import json
 import os
 import unittest
@@ -40,6 +41,21 @@ class ConfigWriteTests(unittest.TestCase):
         ):
             with self.assertRaises(RuntimeError):
                 config._protect("secret")
+
+    def test_undecryptable_ciphertext_is_reported_separately_from_empty(self):
+        encrypted = base64.b64encode(b"restored-dpapi-blob").decode("ascii")
+        with patch.object(config, "win32crypt", None), patch.object(
+            config, "_dpapi_unprotect", side_effect=OSError("wrong user")
+        ):
+            password, ok = config.get_password_status(
+                {"caxa_password_enc": encrypted}
+            )
+        self.assertEqual(password, "")
+        self.assertFalse(ok)
+        self.assertEqual(
+            config.get_password_status({"caxa_password_enc": ""}),
+            ("", True),
+        )
 
 
 if __name__ == "__main__":

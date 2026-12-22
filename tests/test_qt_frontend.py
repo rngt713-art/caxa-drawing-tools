@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import importlib.util
 import json
 import os
@@ -40,7 +41,7 @@ if HAS_PYSIDE6:
     from qt_ui.theme import apply_qt_theme
     from qt_ui.upload_dialogs import EditItemDialog
     from qt_ui.upload_page import QtUploadPage
-    from qt_ui.upload_tree import COL_PARENT
+    from qt_ui.upload_tree import COL_PARENT, COL_STATUS
     from qt_ui.workers import WorkerHandle, run_in_daemon
     from query_service import CaxaQueryService
 
@@ -70,7 +71,12 @@ def _wait_until(app: "QApplication", predicate, timeout: float = 5.0) -> bool:
     return bool(predicate())
 
 
-def _create_mini_snapshot(root: str, *, extra_sibling: bool = False) -> str:
+def _create_mini_snapshot(
+    root: str,
+    *,
+    extra_sibling: bool = False,
+    borrow_child: bool = False,
+) -> str:
     snap = os.path.join(root, "snapshot")
     os.makedirs(os.path.join(snap, "templates"), exist_ok=True)
     files = {
@@ -184,6 +190,11 @@ def _create_mini_snapshot(root: str, *, extra_sibling: bool = False) -> str:
                 "child_id": 102,
                 "reference": False,
             }
+        )
+    if borrow_child:
+        files["part-part-links.jsonl"][0]["reference"] = True
+        files["product-part-links.jsonl"].append(
+            {"link_id": 3, "product_id": 10, "part_id": 101}
         )
     for name, rows in files.items():
         with open(os.path.join(snap, name), "w", encoding="utf-8") as fh:
@@ -378,6 +389,80 @@ class QtFrontendTests(unittest.TestCase):
                 page.shutdown()
                 page.deleteLater()
 
+    def test_undecryptable_password_blocks_silent_overwrite_until_reentered(self):
+        import config
+
+        encrypted = base64.b64encode(b"restored-dpapi-blob").decode("ascii")
+        with (
+            patch(
+                "config.load",
+                return_value={
+                    "caxa_server_ip": "192.168.1.28",
+                    "caxa_user": "tester",
+                    "caxa_password_enc": encrypted,
+                },
+            ),
+            patch.object(config, "win32crypt", None),
+            patch.object(
+                config,
+                "_dpapi_unprotect",
+                side_effect=OSError("wrong Windows user"),
+            ),
+        ):
+            page = QtUploadPage()
+        try:
+            self.assertTrue(page._password_decrypt_failed)
+            self.assertEqual(page.password_edit.text(), "")
+            self.assertTrue(page.password_edit.placeholderText())
+            self.assertFalse(page.save_current_settings())
+            config.save.assert_not_called()
+
+            page.password_edit.setText("restored-password")
+            page.password_edit.textEdited.emit("restored-password")
+            self.assertFalse(page._password_decrypt_failed)
+            with patch.object(config, "_protect", return_value="new-ciphertext"):
+                self.assertTrue(page.save_current_settings())
+            saved = config.save.call_args.args[0]
+            self.assertEqual(saved["caxa_password_enc"], "new-ciphertext")
+        finally:
+            page.shutdown()
+            page.deleteLater()
+
+    def test_query_independent_password_requires_reentry_after_decrypt_failure(self):
+        import config
+        from query_service import QueryServiceError
+
+        encrypted = base64.b64encode(b"restored-query-blob").decode("ascii")
+        with (
+            patch(
+                "config.load",
+                return_value={
+                    "query_reuse_upload_config": False,
+                    "query_caxa_server_ip": "192.168.1.28",
+                    "query_caxa_server_port": 8900,
+                    "query_caxa_user": "tester",
+                    "query_caxa_password_enc": encrypted,
+                },
+            ),
+            patch.object(config, "win32crypt", None),
+            patch.object(
+                config,
+                "_dpapi_unprotect",
+                side_effect=OSError("wrong Windows user"),
+            ),
+        ):
+            page = QtQueryPage()
+        try:
+            self.assertTrue(page._query_password_decrypt_failed)
+            with self.assertRaises(QueryServiceError):
+                page._settings()
+            page.query_password_edit.setText("restored-password")
+            page.query_password_edit.textEdited.emit("restored-password")
+            self.assertEqual(page._settings()["password"], "restored-password")
+        finally:
+            page.shutdown()
+            page.deleteLater()
+
     def test_edit_process_machine_override_requires_confirmation(self):
         item = {
             "code": "M03.NA.030250-T01EX-EN",
@@ -423,6 +508,289 @@ class QtFrontendTests(unittest.TestCase):
             )
         finally:
             dialog.deleteLater()
+
+    def test_edit_process_item_keeps_series_and_machine_part_name(self):
+        item = {
+            "code": "P03.HT.OF3-2-5",
+            "name": "",
+            "kind": "process_doc",
+            "machine": "03.HT.OF3-2-5",
+            "series_product_name": "SE263445 OF3-2-5",
+            "series_product_folder": "HT合同特殊/天然气/煤层气压缩机",
+            "machine_part_name_resolved": "天然气压缩机系统",
+        }
+        dialog = EditItemDialog(item, [])
+        try:
+            self.assertEqual(
+                dialog.machine_part_name_edit.text(),
+                "天然气压缩机系统",
+            )
+            dialog.machine_part_name_edit.setText("天然气压缩系统")
+            dialog.accept()
+            result = dialog.result_data()
+            self.assertIsNotNone(result)
+            self.assertEqual(result["machine_part_name"], "天然气压缩系统")
+            self.assertEqual(result["series_product_name"], "SE263445 OF3-2-5")
+            self.assertEqual(
+                result["series_product_folder"],
+                "HT合同特殊/天然气/煤层气压缩机",
+            )
+        finally:
+            dialog.deleteLater()
+
+    def test_inline_machine_part_name_updates_all_machine_process_items(self):
+        machine = "03.HT.OF3-2-5"
+        items = [
+            {
+                "code": "P03.HT.OF3-2-5",
+                "name": "",
+                "kind": "process_doc",
+                "machine": machine,
+                "machine_part_name": "旧名称",
+                "upload_sel": True,
+            },
+            {
+                "code": "T03.HT.OF3-2-5",
+                "name": "",
+                "kind": "process_doc",
+                "machine": machine,
+                "machine_part_name": "旧名称",
+                "upload_sel": True,
+            },
+        ]
+        page = QtUploadPage()
+        page.items = items
+        page.relations = []
+        page.bundle = {
+            "schema": "caxa-drawing-upload-bundle",
+            "schema_version": 1,
+            "items": items,
+            "relations": [],
+        }
+        try:
+            page.refresh_tree()
+            stack = [
+                page.tree.topLevelItem(index)
+                for index in range(page.tree.topLevelItemCount())
+            ]
+            product_item = None
+            machine_item = None
+            while stack:
+                candidate = stack.pop()
+                meta = page.tree.node_meta(candidate)
+                if str(meta.get("product_code") or "") == machine:
+                    product_item = candidate
+                if (
+                    str(meta.get("machine_code") or "") == machine
+                    and str(meta.get("kind") or "") == "machine_node"
+                ):
+                    machine_item = candidate
+                stack.extend(
+                    candidate.child(index)
+                    for index in range(candidate.childCount())
+                )
+            self.assertIsNotNone(product_item)
+            self.assertIsNotNone(machine_item)
+            self.assertIs(machine_item.parent(), product_item)
+            process_nodes = []
+            for index in range(machine_item.childCount()):
+                child = machine_item.child(index)
+                meta = page.tree.node_meta(child)
+                if meta.get("code") in {
+                    "P03.HT.OF3-2-5",
+                    "T03.HT.OF3-2-5",
+                }:
+                    process_nodes.append(child)
+            self.assertEqual(len(process_nodes), 2)
+            self.assertTrue(
+                all(node.parent() is machine_item for node in process_nodes)
+            )
+            menu = page.tree.build_context_menu(machine_item)
+            self.assertIn(
+                "修改整机零件名称…",
+                [action.text() for action in menu.actions()],
+            )
+            page.tree.begin_inline_edit(machine_item, mode="machine_part")
+            self.assertIsNotNone(page.tree._inline_editor)
+            page.tree._inline_editor.setText("天然气压缩机系统")
+            page.tree.commit_inline_edit()
+            self.assertEqual(
+                [item.get("machine_part_name") for item in items],
+                ["天然气压缩机系统", "天然气压缩机系统"],
+            )
+            self.assertEqual(
+                [item.get("machine_part_name_resolved") for item in items],
+                ["天然气压缩机系统", "天然气压缩机系统"],
+            )
+        finally:
+            page.shutdown()
+            page.deleteLater()
+
+    def test_precheck_required_machine_part_name_blocks_until_filled(self):
+        from upload_core import collect_machine_targets
+
+        machine = "03.HT.OF3-2-5"
+        items = [
+            {
+                "code": "P03.HT.OF3-2-5",
+                "name": "",
+                "kind": "process_doc",
+                "machine": machine,
+                "series_product_name": "SE263445 OF3-2-5",
+                "series_product_folder": "HT合同特殊/天然气/煤层气压缩机",
+                "upload_sel": True,
+            },
+            {
+                "code": "T03.HT.OF3-2-5",
+                "name": "",
+                "kind": "process_doc",
+                "machine": machine,
+                "series_product_name": "SE263445 OF3-2-5",
+                "series_product_folder": "HT合同特殊/天然气/煤层气压缩机",
+                "upload_sel": True,
+            },
+        ]
+        page = QtUploadPage()
+        page.items = items
+        page.relations = []
+        page.bundle = {
+            "schema": "caxa-drawing-upload-bundle",
+            "schema_version": 1,
+            "items": items,
+            "relations": [],
+        }
+        page.ip_edit.setText("192.168.1.28")
+        page.port_edit.setText("8900")
+        page.user_edit.setText("tester")
+        try:
+            page.refresh_tree()
+
+            def machine_item() -> QTreeWidgetItem | None:
+                stack = [
+                    page.tree.topLevelItem(index)
+                    for index in range(page.tree.topLevelItemCount())
+                ]
+                while stack:
+                    candidate = stack.pop()
+                    meta = page.tree.node_meta(candidate)
+                    if (
+                        meta.get("kind") == "machine_node"
+                        and meta.get("machine_code") == machine
+                    ):
+                        return candidate
+                    stack.extend(
+                        candidate.child(index)
+                        for index in range(candidate.childCount())
+                    )
+                return None
+
+            node = machine_item()
+            self.assertIsNotNone(node)
+            self.assertEqual(node.text(COL_STATUS), "名称待填写")
+            for item in items:
+                item["machine_part_name_required"] = True
+            page.refresh_tree()
+            node = machine_item()
+            self.assertIsNotNone(node)
+            self.assertEqual(node.text(COL_STATUS), "必填")
+            with patch.object(QMessageBox, "warning") as warning:
+                page.start_upload()
+            warning.assert_called_once()
+            self.assertIn(
+                "整机零件名称",
+                " ".join(str(value) for value in warning.call_args.args),
+            )
+
+            page.tree.begin_inline_edit(node, mode="machine_part")
+            page.tree._inline_editor.setText("天然气压缩机系统")
+            page.tree.commit_inline_edit()
+            refreshed = machine_item()
+            self.assertIsNotNone(refreshed)
+            self.assertEqual(refreshed.text(COL_STATUS), "已命名")
+            target = collect_machine_targets(items)[0]
+            self.assertEqual(
+                target["machine_part_name"],
+                "天然气压缩机系统",
+            )
+        finally:
+            page.shutdown()
+            page.deleteLater()
+
+    def test_machine_drawing_parents_process_and_component_children(self):
+        machine = "03.HW.001"
+        items = [
+            {
+                "code": machine,
+                "name": "空气压缩机",
+                "kind": "machine_drawing",
+                "machine": machine,
+                "upload_sel": True,
+            },
+            {
+                "code": "P03.HW.001",
+                "name": "",
+                "kind": "process_doc",
+                "machine": machine,
+                "upload_sel": True,
+            },
+            {
+                "code": "04.001",
+                "name": "组件",
+                "kind": "component",
+                "machine": "",
+                "upload_sel": True,
+            },
+        ]
+        relations = [
+            {
+                "parent_code": machine,
+                "child_code": "04.001",
+                "link_type": "borrow",
+            }
+        ]
+        page = QtUploadPage()
+        page.items = items
+        page.relations = relations
+        page.bundle = {
+            "schema": "caxa-drawing-upload-bundle",
+            "schema_version": 1,
+            "items": items,
+            "relations": relations,
+        }
+        try:
+            page.refresh_tree()
+            nodes: dict[str, QTreeWidgetItem] = {}
+            stack = [
+                page.tree.topLevelItem(index)
+                for index in range(page.tree.topLevelItemCount())
+            ]
+            while stack:
+                candidate = stack.pop()
+                meta = page.tree.node_meta(candidate)
+                if meta.get("kind") != "machine_node" and meta.get("code"):
+                    nodes[str(meta["code"])] = candidate
+                stack.extend(
+                    candidate.child(index)
+                    for index in range(candidate.childCount())
+                )
+            machine_item = nodes[machine]
+            process_item = nodes["P03.HW.001"]
+            component_item = nodes["04.001"]
+            self.assertEqual(
+                page.tree.node_meta(machine_item.parent()).get("kind"),
+                "product_node",
+            )
+            self.assertIs(process_item.parent(), machine_item)
+            self.assertIs(component_item.parent(), machine_item)
+            self.assertFalse(
+                any(
+                    page.tree.node_meta(item).get("kind") == "machine_node"
+                    for item in nodes.values()
+                )
+            )
+        finally:
+            page.shutdown()
+            page.deleteLater()
 
     def test_upload_page_adds_drawings_edits_and_gates_undo_menu(self):
         with _support.temp_dir("qt_upload_") as root:
@@ -1867,6 +2235,125 @@ class QtFrontendTests(unittest.TestCase):
             finally:
                 if shiboken6.isValid(page):
                     page.deleteLater()
+
+    def test_locate_borrow_nav_keeps_relation_parent_after_child_activation(self):
+        import query_logic
+
+        with _support.temp_dir("qt_borrow_locate_") as root:
+            snap = _create_mini_snapshot(root, borrow_child=True)
+
+            def make_service():
+                return CaxaQueryService(
+                    bridge_factory=lambda: FixtureBridge(snap),
+                    cache_root=os.path.join(root, "query-cache"),
+                )
+
+            with patch.dict(
+                os.environ,
+                {
+                    "CAXA_FIXTURE_ROOT": snap,
+                    "LOCALAPPDATA": os.path.join(root, "local"),
+                },
+            ):
+                page = QtQueryPage(service_factory=make_service)
+            try:
+                page.on_tab_selected()
+                self.assertTrue(
+                    _wait_until(
+                        self.app,
+                        lambda: (
+                            not page._design_syncing
+                            and page.design_tree.topLevelItemCount() > 0
+                        ),
+                        timeout=8.0,
+                    )
+                )
+
+                rows = query_logic.build_navigation_rows(
+                    {
+                        "part": {
+                            "object_id": 100,
+                            "identity": "01.QT.ROOT",
+                            "name": "测试根件",
+                        },
+                        "products": [
+                            {
+                                "product_id": 10,
+                                "product_identity": "01",
+                                "product_name": "通用件",
+                                "folder_paths": ["通用件"],
+                            }
+                        ],
+                        "children": [
+                            {
+                                "child_id": 101,
+                                "child_identity": "01.QT.CHILD",
+                                "child_name": "测试子件",
+                                "reference": True,
+                                "reference_state": "borrow",
+                                "link_id": 2,
+                            }
+                        ],
+                    }
+                )
+                borrow_row = next(
+                    row for row in rows if row["kind"] == "child_borrow"
+                )
+                page._navigation = {
+                    "part": {
+                        "object_id": 101,
+                        "identity": "01.QT.CHILD",
+                        "name": "测试子件",
+                    },
+                    "own_parents": [],
+                    "products": [],
+                    "children": [],
+                }
+                locate_item = QTreeWidgetItem(page.nav_tree)
+                locate_item.setData(
+                    0,
+                    Qt.ItemDataRole.UserRole,
+                    borrow_row,
+                )
+                page.nav_tree.blockSignals(True)
+                page.nav_tree.setCurrentItem(locate_item)
+                page.nav_tree.blockSignals(False)
+                page._locate_nav_in_design_tree()
+
+                def _located_item() -> QTreeWidgetItem | None:
+                    item = page.design_tree.currentItem()
+                    if item is None:
+                        return None
+                    row = item.data(0, Qt.ItemDataRole.UserRole) or {}
+                    return (
+                        item
+                        if row.get("object_id") == 101
+                        and row.get("reference_state") == "borrow"
+                        else None
+                    )
+
+                self.assertTrue(
+                    _wait_until(
+                        self.app,
+                        lambda: (
+                            _located_item() is not None
+                            and not page._design_locating
+                        ),
+                        timeout=8.0,
+                    ),
+                    msg=page.design_status_label.text(),
+                )
+                target = _located_item()
+                self.assertIsNotNone(target)
+                parent = target.parent()
+                self.assertIsNotNone(parent)
+                parent_row = parent.data(0, Qt.ItemDataRole.UserRole) or {}
+                self.assertEqual(parent_row.get("object_id"), 100)
+                target_row = target.data(0, Qt.ItemDataRole.UserRole) or {}
+                self.assertEqual(target_row.get("link_id"), 2)
+            finally:
+                page.shutdown()
+                page.deleteLater()
 
     def test_upload_edit_item_syncs_multi_relation_and_blocks_during_update(self):
         page = QtUploadPage()

@@ -225,10 +225,11 @@ def collect_machine_targets(items: list[dict]) -> list[dict]:
     A 03 target can come from either the whole-machine drawing or any J03/M03/
     P03/T03/Z03 process document.  A 02 target can only be an existing half-
     product Part referenced by its process document.  The first whole-machine
-    drawing is preferred as the source of the upload-plan product name/folder;
-    if it has no name, the first named process document is used.  The chosen
-    name/folder is copied to every item aimed at the same 03 machine so upload
-    order cannot change the result.
+    drawing is preferred as the source of the upload-plan product name/folder.
+    The 03 whole-machine Part name additionally accepts an explicit
+    ``machine_part_name``; the uploader never reads PDF title blocks to infer
+    a process-document name.  The chosen plan values are copied to every item
+    aimed at the same 03 machine so upload order cannot change the result.
     """
     groups: dict[str, dict] = {}
     for index, item in enumerate(items):
@@ -289,15 +290,48 @@ def collect_machine_targets(items: list[dict]) -> list[dict]:
             ) or drawing_bundle.series_product_folder(machine)
             target["series_product_name"] = requested_name
             target["series_product_folder"] = requested_folder
+            requested_part_name = drawing_bundle.machine_part_name_for_items(
+                plan_items, machine
+            )
+            target["machine_part_name"] = requested_part_name
             for item in plan_items:
                 if requested_name:
                     item["series_product_name"] = requested_name
                 item["series_product_folder"] = requested_folder
+                item["machine_part_name_resolved"] = requested_part_name
         else:
             target["series_product_name"] = ""
             target["series_product_folder"] = ""
+            target["machine_part_name"] = ""
+            for item in plan_items:
+                item["machine_part_name_resolved"] = ""
         targets.append(target)
     return targets
+
+
+def _apply_machine_part_name_state(
+    members: list[dict],
+    *,
+    existing_name: str,
+    requested_name: str,
+) -> dict:
+    """Persist the precheck-derived name requirement on every target member."""
+    inferred = str(existing_name or "").strip()
+    requested = str(requested_name or "").strip()
+    effective = inferred or requested
+    required = not bool(effective)
+    locked = bool(inferred)
+    for item in members:
+        item["machine_part_name_inferred"] = inferred
+        item["machine_part_name_required"] = required
+        item["machine_part_name_locked"] = locked
+        item["machine_part_name_resolved"] = effective
+    return {
+        "requested_machine_part_name": requested,
+        "effective_machine_part_name": effective,
+        "machine_part_name_required": required,
+        "machine_part_name_locked": locked,
+    }
 
 
 def find_machine_product(
@@ -428,8 +462,12 @@ def prepare_device_plm_com_registration(
         # Test doubles and older bridge implementations may not expose the
         # device-registration command.
         return existing
-    log("本设备首次上传：注册 32 位 CAXA PlmComApi（需要时会弹出 UAC）")
-    prepared = bridge.ensure_plm_com_registration()
+    if force:
+        log("强制重注 32 位 CAXA PlmComApi（需要时会弹出 UAC）")
+        prepared = bridge.ensure_plm_com_registration(force=True)
+    else:
+        log("本设备首次上传：注册 32 位 CAXA PlmComApi（需要时会弹出 UAC）")
+        prepared = bridge.ensure_plm_com_registration()
     plm_com = dict(prepared.get("plm_com") or {})
     registration_id = "PLM-%s-%s" % (
         journal.device_id[-8:],
@@ -1092,6 +1130,10 @@ def _item_plan_entry(item: dict) -> dict:
         "machine": drawing_bundle.normalize_code(item.get("machine")),
         "series_product_name": str(item.get("series_product_name") or "").strip(),
         "series_product_folder": str(item.get("series_product_folder") or "").strip(),
+        "machine_part_name": str(item.get("machine_part_name") or "").strip(),
+        "machine_part_name_resolved": str(
+            item.get("machine_part_name_resolved") or ""
+        ).strip(),
         "sha256": str(item.get("sha256") or ""),
         "size": item.get("size"),
     }
@@ -1398,6 +1440,22 @@ def upload_bundle(manifest: dict, account: dict, *, on_duplicate: str = "append_
     if bundle_errors:
         raise CaxaError(
             "上传包校验失败：\n" + "\n".join(bundle_errors[:20]), stage="plan_validate"
+        )
+    missing_machine_part_names = sorted(
+        target["machine"]
+        for target in machine_targets
+        if target.get("family") == "03"
+        and not str(target.get("machine_part_name") or "").strip()
+        and any(
+            bool(member.get("machine_part_name_required"))
+            for member in target.get("members") or ()
+        )
+    )
+    if missing_machine_part_names:
+        raise CaxaError(
+            "以下03整机在预检后无法推断整机零件名称，整机零件名称为必填：\n"
+            + "\n".join(missing_machine_part_names[:20]),
+            stage="machine_part_name_required",
         )
 
     digest = content_digest(manifest, account)
@@ -3022,6 +3080,19 @@ def precheck_with_caxa(
                     uploader, machine_code
                 )
             if existing_part is not None:
+                existing_part_name = str(
+                    existing_part.get("name") or ""
+                ).strip()
+                requested_part_name = drawing_bundle.machine_part_name_for_items(
+                    target["members"],
+                    machine_code,
+                    include_inferred=False,
+                )
+                name_state = _apply_machine_part_name_state(
+                    target["members"],
+                    existing_name=existing_part_name,
+                    requested_name=requested_part_name,
+                )
                 for item in target["members"]:
                     item["series_product_folder"] = requested_folder
                     item["series_product_folder_requested"] = requested_folder
@@ -3038,6 +3109,11 @@ def precheck_with_caxa(
                         "product_name": "",
                         "part_exists": True,
                         "part_id": existing_part["object_id"],
+                        "part_name": existing_part_name,
+                        **name_state,
+                        "part_name_will_update": bool(
+                            not existing_part_name and requested_part_name
+                        ),
                         "folder": requested_folder,
                         "requested_folder": requested_folder,
                         "product_folder_paths": [],
@@ -3083,6 +3159,19 @@ def precheck_with_caxa(
                 if product is not None
                 else None
             )
+            requested_part_name = drawing_bundle.machine_part_name_for_items(
+                target["members"],
+                machine_code,
+                include_inferred=False,
+            )
+            existing_part_name = str(
+                (part or {}).get("name") or ""
+            ).strip()
+            name_state = _apply_machine_part_name_state(
+                target["members"],
+                existing_name=existing_part_name,
+                requested_name=requested_part_name,
+            )
             for item in target["members"]:
                 item["series_product_folder"] = folder_name
                 item["series_product_folder_requested"] = requested_folder
@@ -3109,6 +3198,16 @@ def precheck_with_caxa(
                     "product_name": (product or {}).get("name", ""),
                     "part_exists": part is not None,
                     "part_id": (part or {}).get("object_id"),
+                    "part_name": existing_part_name,
+                    **name_state,
+                    "part_name_will_update": bool(
+                        part is not None
+                        and not existing_part_name
+                        and requested_part_name
+                    ),
+                    "part_name_will_create": bool(
+                        part is None and requested_part_name
+                    ),
                     "folder": folder_name,
                     "requested_folder": requested_folder,
                     "product_folder_paths": list(

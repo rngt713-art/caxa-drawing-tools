@@ -1515,6 +1515,7 @@ class MachineAndClassTests(unittest.TestCase):
                 "kind": "process_doc",
                 "machine": "03.HW.025400-11T01",
                 "series_product_name": "",
+                "machine_part_name": "天然气压缩机系统",
             },
             {
                 "code": "M03.HW.025400-11T01",
@@ -1544,6 +1545,10 @@ class MachineAndClassTests(unittest.TestCase):
         self.assertEqual(machine["series_product_name"], "HW2.5-40")
         self.assertEqual(machine["series_product_folder"], "HW系列")
         self.assertEqual(
+            machine["machine_part_name"],
+            "天然气压缩机系统",
+        )
+        self.assertEqual(
             machine["item_codes"],
             [
                 "J03.HW.025400-11T01",
@@ -1555,9 +1560,124 @@ class MachineAndClassTests(unittest.TestCase):
             item.get("series_product_name") == "HW2.5-40"
             for item in items[:3]
         ))
+        self.assertTrue(all(
+            item.get("machine_part_name_resolved") == "天然气压缩机系统"
+            for item in items[:3]
+        ))
         half = targets[1]
         self.assertEqual(half["family"], "02")
         self.assertEqual(half["series_product_name"], "")
+        self.assertEqual(half["machine_part_name"], "")
+
+    def test_machine_part_name_source_priority(self):
+        process = {
+            "code": "P03.HE.001",
+            "kind": "process_doc",
+            "machine": "03.HE.001",
+            "display_name": "工艺文档标题",
+        }
+        drawing = {
+            "code": "03.HE.001",
+            "kind": "machine_drawing",
+            "machine": "03.HE.001",
+            "name": "整机图名称",
+        }
+        self.assertEqual(
+            upload_core.collect_machine_targets(
+                [process, drawing]
+            )[0]["machine_part_name"],
+            "整机图名称",
+        )
+        drawing["name"] = ""
+        self.assertEqual(
+            upload_core.collect_machine_targets(
+                [process, drawing]
+            )[0]["machine_part_name"],
+            "",
+        )
+        drawing["name"] = "整机图名称"
+        process["machine_part_name"] = "人工指定名称"
+        self.assertEqual(
+            upload_core.collect_machine_targets(
+                [process, drawing]
+            )[0]["machine_part_name"],
+            "人工指定名称",
+        )
+
+    def test_precheck_machine_part_name_marks_missing_as_required(self):
+        items = [
+            {
+                "code": "P03.HE.001",
+                "kind": "process_doc",
+                "machine": "03.HE.001",
+                "machine_part_name": "",
+            }
+        ]
+        inferred = upload_core._apply_machine_part_name_state(
+            items,
+            existing_name="CAXA 已有名称",
+            requested_name="",
+        )
+        self.assertEqual(inferred["effective_machine_part_name"], "CAXA 已有名称")
+        self.assertFalse(inferred["machine_part_name_required"])
+        self.assertTrue(inferred["machine_part_name_locked"])
+        self.assertEqual(
+            drawing_bundle.machine_part_name_for_items(
+                items, "03.HE.001"
+            ),
+            "CAXA 已有名称",
+        )
+
+        required = upload_core._apply_machine_part_name_state(
+            items,
+            existing_name="",
+            requested_name="",
+        )
+        self.assertEqual(required["effective_machine_part_name"], "")
+        self.assertTrue(required["machine_part_name_required"])
+        self.assertFalse(required["machine_part_name_locked"])
+        self.assertTrue(items[0]["machine_part_name_required"])
+
+    def test_upload_bundle_blocks_required_machine_part_name(self):
+        with _support.temp_dir("required_machine_name_") as root:
+            path, digest, size = _support.write_pdf(
+                root,
+                "P03.HT.OF3-2-5.pdf",
+                b"%PDF-required-name",
+            )
+            manifest = _support.make_manifest(
+                [
+                    {
+                        "code": "P03.HT.OF3-2-5",
+                        "name": "",
+                        "kind": "process_doc",
+                        "machine": "03.HT.OF3-2-5",
+                        "file": os.path.basename(path),
+                        "file_path": path,
+                        "sha256": digest,
+                        "size": size,
+                        "machine_part_name": "",
+                        "machine_part_name_required": True,
+                        "series_product_name": "SE263445 OF3-2-5",
+                        "series_product_folder": (
+                            "HT合同特殊/天然气/煤层气压缩机"
+                        ),
+                        "upload_sel": True,
+                    }
+                ]
+            )
+            with self.assertRaises(CaxaError) as caught:
+                upload_core.upload_bundle(
+                    manifest,
+                    _support.ACCOUNT,
+                    log=lambda *args: None,
+                    journal_path=os.path.join(root, "journal.sqlite3"),
+                )
+        self.assertEqual(
+            caught.exception.stage,
+            "machine_part_name_required",
+        )
+        self.assertIn("03.HT.OF3-2-5", str(caught.exception))
 
     def test_precheck_finds_03_product_and_part_from_process_document_only(self):
         class ProcessPrecheckUploader:
@@ -1586,6 +1706,7 @@ class MachineAndClassTests(unittest.TestCase):
                     "kind": "process_doc",
                     "machine": "03.HW.025400-11T01",
                     "upload_sel": True,
+                    "machine_part_name": "天然气压缩机系统",
                 },
                 {
                     "code": "M03.HW.025400-11T01",
@@ -1617,6 +1738,17 @@ class MachineAndClassTests(unittest.TestCase):
         self.assertFalse(row["requires_product_name"])
         self.assertFalse(row["has_machine_drawing"])
         self.assertEqual(row["requested_name"], "HW2.5-40")
+        self.assertEqual(
+            row["requested_machine_part_name"],
+            "天然气压缩机系统",
+        )
+        self.assertTrue(row["part_name_will_create"])
+        self.assertFalse(row["part_name_will_update"])
+        self.assertFalse(row["machine_part_name_required"])
+        self.assertEqual(
+            row["effective_machine_part_name"],
+            "天然气压缩机系统",
+        )
         self.assertEqual(info["missing_product_parts"], [])
         self.assertEqual(
             row["item_codes"],
@@ -1625,6 +1757,25 @@ class MachineAndClassTests(unittest.TestCase):
                 "M03.HW.025400-11T01",
                 "Z03.HW.025400-11T01",
             ],
+        )
+        manifest["items"][0].pop("machine_part_name", None)
+        with _support.patch_core(fake_uploader_cls=ProcessPrecheckUploader):
+            required_info = upload_core.precheck_with_caxa(
+                manifest,
+                _support.ACCOUNT,
+                log=lambda *args: None,
+                journal_path=_support.journal_path(
+                    "precheck_missing_machine_name.sqlite3"
+                ),
+            )
+        required_row = required_info["machine_products"][0]
+        self.assertTrue(required_row["machine_part_name_required"])
+        self.assertEqual(required_row["effective_machine_part_name"], "")
+        self.assertTrue(
+            all(
+                item.get("machine_part_name_required")
+                for item in manifest["items"]
+            )
         )
 
     def test_precheck_uses_actual_product_folders_without_full_index(self):
@@ -2168,9 +2319,10 @@ class MachineAndClassTests(unittest.TestCase):
             "name": "",
             "kind": "process_doc",
             "machine": "03.HW.025400-11T01",
+            "machine_part_name_resolved": "天然气压缩机系统",
             "file_path": self.make_file("J03.HW.025400-11T01.pdf"),
         }
-        uploader.upload_item(
+        result = uploader.upload_item(
             item,
             {item["code"]},
             None,
@@ -2184,6 +2336,75 @@ class MachineAndClassTests(unittest.TestCase):
         self.assertEqual(uploader.created, ["03.HW.025400-11T01"])
         self.assertEqual(uploader.links, [(1, 70, False, True)])
         self.assertEqual(attached["part_id"], 70)
+        self.assertEqual(
+            result["machine_part_name"],
+            "天然气压缩机系统",
+        )
+        name_calls = [
+            call for call in bridge.calls
+            if call.get("cmd") == "ensure_part_name"
+        ]
+        self.assertEqual(
+            [(call["part_id"], call["name"]) for call in name_calls],
+            [(70, "天然气压缩机系统")],
+        )
+
+    def test_existing_blank_machine_part_name_is_filled_and_verified(self):
+        class NameBridge(RuleBridge):
+            def call(self, cmd, timeout=240.0, idempotent=None):
+                if cmd.get("cmd") == "ensure_part_name":
+                    self.calls.append(dict(cmd))
+                    return {
+                        "ok": True,
+                        "part_id": cmd.get("part_id"),
+                        "name": cmd.get("name"),
+                        "changed": True,
+                    }
+                return super().call(cmd, timeout, idempotent)
+
+        bridge = NameBridge()
+        uploader = RuleUploader(bridge, parts={})
+        uploader._part_cache["03.HE.001"] = {
+            "object_id": 700,
+            "identity": "03.HE.001",
+            "name": "",
+        }
+        _, part = uploader.ensure_machine(
+            "03.HE.001",
+            part_name="天然气压缩机系统",
+            product_name="HE5-10",
+        )
+        self.assertEqual(part["name"], "天然气压缩机系统")
+        self.assertTrue(part["machine_part_name_changed"])
+        self.assertEqual(
+            [
+                (call["part_id"], call["name"])
+                for call in bridge.calls
+                if call.get("cmd") == "ensure_part_name"
+            ],
+            [(700, "天然气压缩机系统")],
+        )
+
+    def test_existing_named_machine_part_is_not_overwritten(self):
+        bridge = RuleBridge()
+        uploader = RuleUploader(bridge, parts={})
+        uploader._part_cache["03.HE.001"] = {
+            "object_id": 700,
+            "identity": "03.HE.001",
+            "name": "既有名称",
+        }
+        _, part = uploader.ensure_machine(
+            "03.HE.001",
+            part_name="不应写入",
+            product_name="HE5-10",
+        )
+        self.assertEqual(part["name"], "既有名称")
+        self.assertFalse(
+            any(
+                call.get("cmd") == "ensure_part_name"
+                for call in bridge.calls
+            )
+        )
 
     def test_03_process_document_reuses_existing_product_and_creates_only_part(self):
         bridge = RuleBridge()

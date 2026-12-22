@@ -431,3 +431,73 @@ skip scope_denied(... upload=True,auto=False,allow_dup=False)
 - Release 资产位于 `outputs/release-v1.4.1/`；稳定更新资产名为
   `CAXA-Drawing-Uploader.exe`，版本化副本为 `CAXA-Drawing-Uploader-v1.4.1.exe`，
   两者哈希相同。
+
+## 18. 2026-12-21/22 恢复环境注册、登录诊断与 03 整机名称
+
+### 18.1 `PlmComApi.dll` 自动注册与 EAP PATH
+
+现场重装并恢复备份后复测：
+
+- 正常系统 PATH 下 32 位 COM 激活成功；从 32 位进程 PATH 移除 CAXA 目录后，
+  即使 CLSID 与 DLL 均存在仍稳定返回 `0x8007007E`；
+- 仅保留 EAP `template\script`、EAP `bin`、CAXABOM `bin`、CAXAEDM `bin`
+  四目录时激活恢复。
+
+实现：
+
+- helper 从 32/64 位 COM 注册项、Windows 卸载信息实际安装目录与标准路径查找
+  x86 `PlmComApi.dll`，并按真实安装位置收集 EAP/CAXABOM/CAXAEDM 目录注入进程
+  与提权注册脚本 PATH；
+- `ensure_plm_com_registered` 接受 `force=true`，强制重新执行 32 位
+  `regsvr32.exe`；注册后必须再次实例化 COM 验证，UAC 取消返回
+  `uac_cancelled`；
+- 上传端继续信任 `journal.sqlite3` 的设备标记；重装且标记失配属于罕见情况，
+  按约定删除数据库或使用 `CAXA_FORCE_PLM_REGISTRATION=1`，不做每次上传探测。
+
+### 18.2 DPAPI 密码恢复与登录错误诊断
+
+- `D:\caxahelper\config.json` 实测用户名和服务器正确，但
+  `caxa_password_enc` / `query_caxa_password_enc` 均为空；查询页复用上传页配置，
+  实际发送的是空密码。
+- `config.get_password_status()` 区分“空密码”与“非空旧密文无法在当前 Windows
+  用户解密”；后者在上传页/独立查询页要求重新输入，禁止自动保存时覆盖为空。
+- 服务端返回用户名或密码错误且本次密码为空时，错误信息明确提示重新输入 CAXA
+  密码。
+
+### 18.3 03 整机名称与上传树层级
+
+用户确认的业务规则：
+
+- 上传端不读取 PDF 标题栏，不新增 OCR/文本提取；整机名称只由人工字段、现网
+  Part 名称或整机图名称确定。
+- 有 03 整机图时，整机图自身就是整机 Part 节点；组件图和整机工艺文档均为其
+  直接下级。只有工艺文档时，显示仅用于上传计划的虚拟整机零件层。
+- 虚拟整机名称初始允许为空；预检从现网 Part 名称或整机图名称推断不出时标为
+  必填，并在开始上传前阻止。
+- 复用已有空名 Part 时补写名称并回读；已有非空名称不覆盖。旧 helper 不支持
+  `ensure_part_name` 时仅 warning，不阻断文档挂接。
+
+实现与验证：
+
+- helper 新增 `ensure_part_name`：仅当 Part 名称为空时
+  `Name = requested; Update()`，随后重新 `GetPart` 校验；
+- `CaxaUploader.ensure_machine()` 与单文档升版路径调用该命令；
+- `collect_machine_targets()` 写入 `machine_part_name_resolved`；
+  预检写 `machine_part_name_inferred`、`machine_part_name_required`、
+  `machine_part_name_locked`，`upload_bundle()` 对必填缺失做核心门禁；
+- Qt 上传树按“系列产品 → 整机 Part → 子图纸/工艺文档”展示；虚拟整机节点
+  支持双击/右键改名，名称必填时红色标记并阻止上传；
+- 新增 C# 行为夹具验证空名补写、已有名保留和回读失败三种路径。
+
+验证结果（最终代码）：
+
+- 全量单元测试：`495` 项通过（`skipped=2`）；
+- 外部验收：`79` 项通过（19 + 9 + 49 + 2）；
+- `compileall`、helper x86 编译、Qt 离屏 12 秒启动冒烟通过；
+- helper 源码 SHA-256
+  `3cb9a6329170ea95062390ad7dbb27fc0dc88b9a345c22852b2c642b12cb7087`；
+  helper EXE SHA-256
+  `1adfff5de08fdddcbc82a9ac04ffd84d7802b81a487d6620b633d25912f4940e`；
+- 本地工件
+  `outputs/release-v1.4.1-machine-part-name-fix/图纸上传助手.exe`，
+  SHA-256 `1202e9c2e772fc77761f1c6aea83684eb7d5fcc7d8ada970953fa1be2713af66`。

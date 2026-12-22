@@ -122,7 +122,12 @@ class FixtureBridge:
         if not self.logged_in:
             raise CaxaError("fixture bridge is not logged in", stage="login")
 
-    def ensure_plm_com_registration(self, *, timeout: float = 120.0) -> dict:
+    def ensure_plm_com_registration(
+        self,
+        *,
+        timeout: float = 120.0,
+        force: bool = False,
+    ) -> dict:
         del timeout
         if self._aborted:
             raise CaxaError(
@@ -130,7 +135,12 @@ class FixtureBridge:
                 stage="plm_com_registration",
                 cancelled=True,
             )
-        return self._ok(registered=True, fixture=True)
+        return self._ok(
+            registered=True,
+            fixture=True,
+            forced=bool(force),
+            registration_attempted=bool(force),
+        )
 
     def _part_item(self, row: dict) -> dict:
         return {

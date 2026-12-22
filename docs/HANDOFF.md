@@ -1,6 +1,6 @@
 # 项目交接（HANDOFF）
 
-> 当前快照日期：2026-12-17。开始修改查询、设计树、helper 或上传写链路前，
+> 当前快照日期：2026-12-22。开始修改查询、设计树、helper 或上传写链路前，
 > 先读 [`CORE_CONSTRAINTS.md`](CORE_CONSTRAINTS.md)、
 > [`BUSINESS_REQUIREMENTS.md`](BUSINESS_REQUIREMENTS.md)、
 > [`IMPLEMENTATION.md`](IMPLEMENTATION.md)；涉及 C# helper 时加读
@@ -8,6 +8,28 @@
 
 ## 当前状态
 
+- **2026-12-22 本地维护修复（已提交并推送至 `feat/qt6-frontend`；版本号仍为
+  1.4.1，未发布新 Release）**：
+  - 恢复环境后补齐 `PlmComApi.dll` 自动注册：从 COM 注册项、卸载信息和标准
+    安装目录定位 x86 DLL，注入真实 EAP/CAXABOM/CAXAEDM PATH，支持
+    `CAXA_FORCE_PLM_REGISTRATION=1` 真正强制重注并做注册后 COM 激活校验；
+    设备标记仍按原约定信任，不改为每次上传探测。
+  - `config.get_password_status()` 区分空密码与 DPAPI 解密失败；解不开的旧
+    密文不再被静默覆盖为空，界面要求重新输入。空密码导致服务端拒绝时会追加
+    明确提示。
+  - 03 整机名称与上传树：上传端不读取 PDF 标题栏。有 03 整机图时，整机图行
+    自身是整机 Part 父节点，组件图与工艺文档同为其直接下级；只有工艺文档时
+    才显示虚拟整机零件层。虚拟节点名称初始可空，可双击/右键填写；预检若无法
+    从现网 Part 名称或整机图名称推断，则标为必填并阻止开始上传。
+  - helper 新增 `ensure_part_name`：仅补空名并回读，不覆盖已有非空名称；
+    新建整机 Part、已有空名 Part 和单文档升版路径均接入。
+  - 最终验证：`495` 项单元测试（`skipped=2`）、4 套外部验收 `79` 项、
+    helper x86 编译与 C# 行为测试、`compileall`、Qt 12 秒离屏启动冒烟通过。
+  - 测试工件：`outputs/release-v1.4.1-machine-part-name-fix/图纸上传助手.exe`，
+    SHA-256 `1202e9c2e772fc77761f1c6aea83684eb7d5fcc7d8ada970953fa1be2713af66`；
+    helper SHA-256 `1adfff5de08fdddcbc82a9ac04ffd84d7802b81a487d6620b633d25912f4940e`。
+  - 未直接改写现网 Part `44872`；未升版本、未发布新 Release。旧 Tk 兼容
+    上传页未同步本轮整机层级/人工名称交互，正式 Qt 上传页已覆盖。
 - 正式 GitHub Release 为 `v1.4.1`；`feat/qt6-frontend` 已合并到 `main`。
 - 正式上传端由 `app/qt_main.py` 构建为 `图纸上传助手.exe`，采用 PySide6/Qt6
   上传/查询双页签界面；Tk 兼容代码和独立识别端继续保留。
@@ -77,12 +99,22 @@
 
 ## 当前验证与工件
 
-- 最新离线基线：`477` 项单元测试（`skipped=2`，含 F-01..F-09 新增回归与 AST 架构守卫）、
-  `4` 套外部验收共 `79` 项、`compileall`、`git diff --check` 与 Qt 离屏启动冒烟全部通过；
-  正式 `v1.4.1` 已按最终代码重新构建并完成实际图纸小批测试。
+- **2026-12-22 最新离线基线**：`495` 项单元测试（`skipped=2`）、`4` 套外部
+  验收共 `79` 项、helper x86 编译与 C# 行为测试、`compileall` 与 Qt 12 秒
+  离屏启动冒烟全部通过。
+- 本地维护工件：
+  `outputs/release-v1.4.1-machine-part-name-fix/图纸上传助手.exe`；
+  SHA-256 `1202e9c2e772fc77761f1c6aea83684eb7d5fcc7d8ada970953fa1be2713af66`。
 - helper 6 文件聚合源码 SHA-256：
+  `3cb9a6329170ea95062390ad7dbb27fc0dc88b9a345c22852b2c642b12cb7087`；
+  helper EXE SHA-256：
+  `1adfff5de08fdddcbc82a9ac04ffd84d7802b81a487d6620b633d25912f4940e`。
+- 2026-12-17 正式 `v1.4.1` 基线为 `477` 项单元测试与 `79` 项外部验收，
+  已按当时最终代码构建并完成实际图纸小批测试；正式 Release 工件仍在
+  `outputs/release-v1.4.1/`，不包含 2026-12-21/22 的本地维护修复。
+- 2026-12-17 正式基线 helper 6 文件聚合源码 SHA-256：
   `528ff2e6ef73a246d769a8c209b9e434027e7cad3ee4354840ad2579c053d9c6`
-- helper EXE SHA-256：
+- 2026-12-17 正式基线 helper EXE SHA-256：
   `4328de44ad2f9a47866aec99bef9558086146cc7cb6734cd6471c2c49b5c26d4`
 - 正式上传端 `dist/图纸上传助手.exe` SHA-256：
   `24b5f2a5e1b7bf2d15b97d4e1b7a5a62ae1c6bd54e2d6efbf0fd21b3d29f60c5`
@@ -109,6 +141,15 @@
 
 ## 下一验证事项
 
+1. 用 2026-12-22 本地测试包在真实 CAXA 上复测：
+   - 有 03 整机图时，组件图与 P03/T03 工艺文档在整机图行下同级展示；
+   - 仅有工艺文档时出现虚拟整机零件层，名称初始可空，预检无法从现网 Part
+     或整机图名称推断时变为必填并阻止上传，人工填写后可正常建 Part；
+   - 复用已有空名整机 Part 时自动补名并回读，已有非空名称不被覆盖。
+2. 若现场验收通过，再决定是否升版本并重建正式包/发布新 Release；当前本地
+   测试包仍显示 `1.4.1`，没有改版本号或写正式 Release。
+3. 旧 Tk 兼容上传页尚未同步“整机 Part 层级/人工整机名称”交互；正式 Qt 上传页
+   已完成，若仍需维护 Tk 入口则另补兼容。
 1. 按 [`BUILD_AND_TEST.md`](BUILD_AND_TEST.md) §4.4 完成工作机 `U0–U33`
    现场验收，重点是连续切换、取消后重查、空缓存定位、搜索结果分页、
    上传锚点和跨账号缓存隔离。
