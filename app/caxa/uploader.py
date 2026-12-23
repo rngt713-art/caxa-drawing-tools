@@ -1574,6 +1574,7 @@ class CaxaUploader:
                 response_lost=exc.response_lost,
                 timed_out=exc.timed_out,
                 partial=exc.partial,
+                result=exc.result,
             ) from exc
         actual_name = str(
             response.get("name")

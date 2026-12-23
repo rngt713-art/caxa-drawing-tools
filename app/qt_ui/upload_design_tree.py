@@ -450,6 +450,10 @@ class UploadDesignTreePanel(QFrame):
         if not callable(self._settings_provider):
             raise QueryServiceError("未提供 CAXA 连接配置")
         raw = self._settings_provider() or {}
+        if raw.get("password_decrypt_failed"):
+            raise QueryServiceError(
+                "上传页中已保存的 CAXA 密码无法在当前 Windows 用户下解密，请先在上传页重新输入密码"
+            )
         ip = str(raw.get("server_ip") or raw.get("ip") or "").strip()
         port_raw = str(raw.get("server_port") or raw.get("port") or "").strip()
         user = str(raw.get("user") or "").strip()

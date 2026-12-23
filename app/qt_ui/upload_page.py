@@ -130,12 +130,15 @@ class QtUploadPage(QWidget):
 
     def current_connection_settings(self) -> dict:
         """Return live CAXA connection values for shared query reuse."""
-        return {
+        settings = {
             "server_ip": self.ip_edit.text().strip(),
             "server_port": self.port_edit.text().strip(),
             "user": self.user_edit.text().strip(),
             "password": self.password_edit.text(),
         }
+        if self._password_decrypt_failed:
+            settings["password_decrypt_failed"] = True
+        return settings
 
     def _on_password_text_edited(self, _text: str) -> None:
         self._password_decrypt_failed = False
@@ -1755,7 +1758,19 @@ class QtUploadPage(QWidget):
             return
         self._set_machine_part_name(code, new_name)
         for item in members:
-            ui_logic.invalidate_item(item, "整机零件名称已修改，需重新上传")
+            if item.get("status") == ui_logic.ITEM_DONE or item.get("drawing_id"):
+                ui_logic.invalidate_item(item, "整机零件名称已修改，需重新上传")
+        norm_code = drawing_bundle.normalize_code(code)
+        if isinstance(self._last_precheck_info, dict):
+            for row in self._last_precheck_info.get("machine_products") or ():
+                if (
+                    drawing_bundle.normalize_code(row.get("code")) == norm_code
+                    and not row.get("machine_part_name_locked")
+                    and not row.get("part_exists")
+                ):
+                    row["effective_machine_part_name"] = new_name
+                    if row.get("machine_part_name_required") or not new_name:
+                        row["machine_part_name_required"] = not bool(new_name)
         if self.bundle is not None:
             self.bundle["items"] = self.items
         self.refresh_tree()
@@ -2090,6 +2105,10 @@ class QtUploadPage(QWidget):
 
     def current_upgrade_config(self) -> tuple[dict, dict]:
         """Return (settings, workflow_options) configured for single-drawing upgrade."""
+        if self._password_decrypt_failed:
+            raise ui_logic.SettingsError(
+                "配置文件中的 CAXA 密码密文无法在当前 Windows 用户下解密，请先在上传页重新输入密码"
+            )
         settings = dict(self._build_settings())
         settings["duplicate_policy"] = "append_iteration"
         return settings, self._workflow_options()

@@ -2406,6 +2406,30 @@ class MachineAndClassTests(unittest.TestCase):
             )
         )
 
+    def test_ensure_part_name_preserves_uncertain_result_on_write_error(self):
+        class UncertainBridge(RuleBridge):
+            def call(self, cmd):
+                self.calls.append(cmd)
+                if cmd.get("cmd") == "ensure_part_name":
+                    raise CaxaError(
+                        "part name could not be verified: ",
+                        stage="ensure_part_name:verify",
+                        result={
+                            "ok": False,
+                            "uncertain": True,
+                            "stage": "ensure_part_name:verify",
+                        },
+                    )
+                return super().call(cmd)
+
+        bridge = UncertainBridge()
+        uploader = RuleUploader(bridge, parts={})
+        with self.assertRaises(CaxaError) as ctx:
+            uploader.ensure_part_name(700, "空气压缩机")
+        self.assertTrue(ctx.exception.uncertain)
+        self.assertTrue(ctx.exception.result.get("uncertain"))
+        self.assertEqual(ctx.exception.stage, "ensure_part_name:verify")
+
     def test_03_process_document_reuses_existing_product_and_creates_only_part(self):
         bridge = RuleBridge()
         uploader = RuleUploader(bridge, parts={})

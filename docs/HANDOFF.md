@@ -1,13 +1,27 @@
 # 项目交接（HANDOFF）
 
-> 当前快照日期：2026-12-22。开始修改查询、设计树、helper 或上传写链路前，
+> 当前快照日期：2026-12-23。开始修改查询、设计树、helper 或上传写链路前，
 > 先读 [`CORE_CONSTRAINTS.md`](CORE_CONSTRAINTS.md)、
 > [`BUSINESS_REQUIREMENTS.md`](BUSINESS_REQUIREMENTS.md)、
 > [`IMPLEMENTATION.md`](IMPLEMENTATION.md)；涉及 C# helper 时加读
 > [`CAXA_INTERNALS.md`](CAXA_INTERNALS.md)。
+>
+> **3 行速览（方便 `/compact` 或换窗恢复）**
+> - **当前目标**：完成 `main @ ba2bec4` 审查确认的 3 项实用问题修复与 `CORE_MODULES` 补录；已完成修改、补齐单测、通过离线验证并提交推送至 `main`，未改 C# helper、未构建 Release。
+> - **已修复问题**：`ensure_part_name` 保留 `result=exc.result`（`uncertain=True` 不再丢失）、内联补填 03 整机零件名保留未上传项 `prechecked`/`planned_parent_*` 锚点并实时刷新计划节点名、DPAPI 密码解密失败封堵右侧设计树/复用查询/单图升版旁路、`CORE_MODULES` 补录 3 个拆分模块。
+> - **下一步恢复动作**：真机复测 2026-12-22 维护修复及本轮修改后再决定是否升版本发版。
 
 ## 当前状态
 
+- **2026-12-23 维护提交审查与修复（基于 `ba2bec4`，覆盖 `55a61c9` + `ba2bec4`，已提交并推送至 `main`）**：
+  - 本地仓库已切回 `main` 并快进至 `origin/main`（`ba2bec4`）；保留本地 `feat/qt6-frontend` 分支未删。本轮仅改动 Python 代码、测试和 `docs/HANDOFF.md`，未改 C# helper、未重建 EXE/发版。
+  - **架构约束结论**：整体严格遵守 [`CORE_CONSTRAINTS.md`](CORE_CONSTRAINTS.md)。`ensure_part_name` 保持 EAP 写边界且未加入 `READ_COMMANDS`；借用子件定位保持经公共 `DesignTreeLocator.locate()`；仅工艺文档 03 计划节点完全收口在 [`app/qt_ui/upload_plan_overlay.py`](../app/qt_ui/upload_plan_overlay.py)，不污染基础缓存；COM 注册沿用设备标记信任约定。
+  - **已修复并补齐回归的 3 项实用问题 + 1 项守卫补录**：
+    1. **[重要 / 写安全]** [`app/caxa/uploader.py`](../app/caxa/uploader.py) `ensure_part_name()` 重抛 `CaxaError` 时补传 `result=exc.result`，保留 C# `CmdEnsurePartName` `WriteError` 返回的 `uncertain=True`。
+    2. **[中等 / 交互与锚点]** [`app/qt_ui/upload_page.py`](../app/qt_ui/upload_page.py) `_on_inline_machine_part_committed()` 仅对 `ITEM_DONE` 或含 `drawing_id` 的条目调用 `invalidate_item()`，保留未上传项的 `prechecked` 与 `planned_parent_*` 锚点，并同步更新 `_last_precheck_info["machine_products"]` 中未锁定/未建 Part 的 `effective_machine_part_name` 与 `machine_part_name_required`；[`app/qt_ui/upload_plan_overlay.py`](../app/qt_ui/upload_plan_overlay.py) 合成仅工艺文档 `03.*` 计划 Part 节点时优先读取条目上最新的 `machine_part_name`。
+    3. **[中等 / 体验]** DPAPI 密码解密失败时，[`app/qt_ui/upload_page.py`](../app/qt_ui/upload_page.py) `current_connection_settings()` 仅在失败态附带 `"password_decrypt_failed": True`（用户输入密码触发 `textEdited` 后清除），`current_upgrade_config()` 抛 `ui_logic.SettingsError`；[`app/qt_ui/upload_design_tree.py`](../app/qt_ui/upload_design_tree.py) `_query_settings()` 与 [`app/qt_ui/query_page.py`](../app/qt_ui/query_page.py) `_read_upload_connection_settings()` / `_settings()`（复用模式）均拦截至 `QueryServiceError`，不再拿空密码发登录请求。
+    4. **[低 / 架构守卫]** [`tests/test_architecture_guards.py`](../tests/test_architecture_guards.py) 的 `CORE_MODULES` 补录 `app/query_errors.py`、`app/document_preview_service.py`、`app/drawing_export_service.py`。
+  - **验证结果**：`test_architecture_guards.py` `4/4` 通过（0.424s）、`test_uploader_rules.py` `84/84` 通过（0.645s）、`test_upload_design_tree_regressions.py` `25/25` 通过（1.291s）；全量离线单测 `503` 项中 `500` 通过、`2` 跳过、`1` 失败（仅新加测试 `test_inline_machine_part_commit_preserves_precheck_anchors_and_invalidates_done` 的夹具文件名格式问题），修正夹具文件名后复跑 `test_qt_frontend.py` **`32/32` 全部通过（14.127s）**；`compileall` 与 `git diff --check` 均通过。
 - **2026-12-22 维护修复（基线已合入 `main`，`feat/qt6-frontend` 已删除；版本号
   仍为 1.4.1，未发布新 Release）**：
   - 恢复环境后补齐 `PlmComApi.dll` 自动注册：从 COM 注册项、卸载信息和标准
@@ -147,28 +161,13 @@
 
 ## 下一验证事项
 
-1. 用 2026-12-22 本地测试包在真实 CAXA 上复测：
+1. 用 2026-12-22 本地测试包（或包含本轮修复的新包）在真实 CAXA 上复测：
    - 有 03 整机图时，组件图与 P03/T03 工艺文档在整机图行下同级展示；
-   - 仅有工艺文档时出现虚拟整机零件层，名称初始可空，预检无法从现网 Part
-     或整机图名称推断时变为必填并阻止上传，人工填写后可正常建 Part；
+   - 仅有工艺文档时出现虚拟整机零件层，名称初始可空，预检无法从现网 Part 或整机图名称推断时变为必填并阻止上传，人工填写后可正常建 Part；
    - 复用已有空名整机 Part 时自动补名并回读，已有非空名称不被覆盖。
-2. 若现场验收通过，再决定是否升版本并重建正式包/发布新 Release；当前本地
-   测试包仍显示 `1.4.1`，没有改版本号或写正式 Release。
-3. 旧 Tk 兼容上传页尚未同步“整机 Part 层级/人工整机名称”交互；正式 Qt 上传页
-   已完成，若仍需维护 Tk 入口则另补兼容。
-1. 按 [`BUILD_AND_TEST.md`](BUILD_AND_TEST.md) §4.4 完成工作机 `U0–U33`
-   现场验收，重点是连续切换、取消后重查、空缓存定位、搜索结果分页、
-   上传锚点和跨账号缓存隔离。
-2. 查询页“借用粘贴”仍需单独真机验收。“为此图纸升版”的弹窗自动确认已修复，
-   待用 preview.50 复测，并补测 `Z01` 等既有不规范图号的单文档升版。
-3. 复测 helper 瞬态错误 `"行为传播执行被终止"` 触发的会话重建与
-   `session_generation` 失效；旧结果不得覆盖新会话或新请求。
-4. 在业务现场完成上传页设计树的连续操作验收，确认定位后父级兄弟
-   集合完整、上传计划 overlay 不写入基础缓存。
-5. 使用小批图验证上传、关系写入和流程发起。涉及真实 CAXA 写入前必须由
-   操作员明确安排测试范围；待核实任务不得重传。
-6. 业务现场验证通过后，再决定 Qt6 预览版合并与正式发版。发版必须重新构建
-   工件、校验指纹并完成签名/分发方案评审。
+2. 查询页“借用粘贴”与单图升版（弹窗自动确认及 `Z01` 等既有不规范图号单文档升版）真机复测；使用小批图验证上传、关系写入和流程发起（待核实任务不得重传）。
+3. 若现场验收通过，再决定是否升版本并重建正式包/发布新 Release；当前本地测试包仍显示 `1.4.1`，没有改版本号或写正式 Release。
+4. 旧 Tk 兼容上传页尚未同步“整机 Part 层级/人工整机名称”交互；正式 Qt 上传页已完成，若仍需维护 Tk 入口则另补兼容。
 
 ## 不可破坏的边界
 

@@ -31,7 +31,7 @@ if HAS_PYSIDE6:
         canonical_account_key,
     )
     from qt_ui import upload_design_tree
-    from query_service import QueryCancelledError
+    from query_service import QueryCancelledError, QueryServiceError
 
 
 if HAS_PYSIDE6:
@@ -1612,6 +1612,67 @@ class UploadDesignTreeRegressionTests(unittest.TestCase):
         ok_u, *_ = self.cache.check_fresh_cached_target(intent="owner", part_id=9902, code="01.UNK.1")
         self.assertFalse(ok_b)
         self.assertFalse(ok_u)
+
+    def test_process_only_overlay_prefers_latest_inline_machine_part_name(self):
+        items = [
+            {
+                "code": "P03.HE.001",
+                "kind": "process_doc",
+                "machine": "03.HE.001",
+                "name": "工艺规程",
+                "machine_part_name": "空气压缩机",
+                "machine_part_name_resolved": "空气压缩机",
+                "prechecked": True,
+            }
+        ]
+        precheck_info = {
+            "machine_products": [
+                {
+                    "code": "03.HE.001",
+                    "exists": True,
+                    "part_exists": False,
+                    "product_id": 201,
+                    "folder": self.folder,
+                    "folder_exists": True,
+                    "effective_machine_part_name": "",
+                    "machine_part_name_required": True,
+                }
+            ]
+        }
+        overlay = upload_design_tree.collect_planned_tree_nodes(
+            items, [], {}, precheck_info
+        )
+        planned_part = overlay["placements"]["03.HE.001"]
+        self.assertEqual(planned_part["name"], "空气压缩机")
+        child_rows = [
+            row
+            for rows in overlay["children_by_parent"].values()
+            for row in rows
+            if row.get("identity") == "03.HE.001"
+        ]
+        self.assertEqual(len(child_rows), 1)
+        self.assertEqual(child_rows[0]["name"], "空气压缩机")
+
+    def test_query_settings_blocks_password_decrypt_failure(self):
+        fresh_service = _FakePartReadPortService()
+        panel = upload_design_tree.UploadDesignTreePanel(
+            settings_provider=lambda: {
+                "server_ip": "10.0.0.1",
+                "server_port": "8900",
+                "user": "tester",
+                "password": "",
+                "password_decrypt_failed": True,
+            },
+            service_factory=lambda: fresh_service,
+        )
+        try:
+            with self.assertRaises(QueryServiceError) as ctx:
+                panel._query_settings()
+            self.assertIn("无法在当前 Windows 用户下解密", str(ctx.exception))
+            self.assertEqual(fresh_service.connect_calls, [])
+        finally:
+            panel.shutdown()
+            panel.deleteLater()
 
 
 if __name__ == "__main__":

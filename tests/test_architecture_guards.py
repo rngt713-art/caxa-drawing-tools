@@ -16,7 +16,10 @@ CORE_MODULES = (
     "app/design_tree.py",
     "app/design_tree_loader.py",
     "app/design_tree_locator.py",
+    "app/query_errors.py",
     "app/query_service.py",
+    "app/document_preview_service.py",
+    "app/drawing_export_service.py",
     "app/query_logic.py",
 )
 

@@ -149,10 +149,22 @@ def collect_planned_tree_nodes(
             mrow = machine_product_map.get(code)
             if not isinstance(mrow, dict) or bool(mrow.get("part_exists")):
                 return None
+            member_part_name = ""
+            for member in items or ():
+                if drawing_bundle.normalize_code(member.get("machine")) == code:
+                    candidate = str(
+                        member.get("machine_part_name")
+                        or member.get("machine_part_name_resolved")
+                        or ""
+                    ).strip()
+                    if candidate:
+                        member_part_name = candidate
+                        break
             item = {
                 "code": code,
                 "kind": "machine_drawing",
-                "name": str(
+                "name": member_part_name
+                or str(
                     mrow.get("effective_machine_part_name")
                     or mrow.get("part_name")
                     or mrow.get("machine_part_name_resolved")

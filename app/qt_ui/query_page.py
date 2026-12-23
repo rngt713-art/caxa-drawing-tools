@@ -2841,12 +2841,15 @@ class QtQueryPage(QWidget):
             or ""
         ).strip()
         password = str(raw.get("password") or "")
-        return {
+        result = {
             "server_ip": server_ip,
             "server_port": port_raw,
             "user": user,
             "password": password,
         }
+        if raw.get("password_decrypt_failed"):
+            result["password_decrypt_failed"] = True
+        return result
 
     def _toggle_settings(self) -> None:
         if self._fixture_mode:
@@ -2940,6 +2943,11 @@ class QtQueryPage(QWidget):
             return cfg
         if self.reuse_check.isChecked():
             raw = self._read_upload_connection_settings()
+            if raw.get("password_decrypt_failed"):
+                raise QueryServiceError(
+                    "上传页中已保存的 CAXA 密码无法在当前 Windows 用户下解密，"
+                    "请先在上传页重新输入密码后再试"
+                )
             server_ip = raw["server_ip"]
             server_port = raw["server_port"]
             user = raw["user"]

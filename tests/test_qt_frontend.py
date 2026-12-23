@@ -2414,6 +2414,105 @@ class QtFrontendTests(unittest.TestCase):
             page.shutdown()
             page.deleteLater()
 
+    def test_inline_machine_part_commit_preserves_precheck_anchors_and_invalidates_done(self):
+        import upload_ui_logic as ui_logic
+
+        page = QtUploadPage()
+        try:
+            pending_item = {
+                "code": "P03.HT.HSG10-37",
+                "file_name": "P03.HT.HSG10-37.pdf",
+                "ok": True,
+                "kind": "process_doc",
+                "machine": "03.HT.HSG10-37",
+                "name": "",
+                "status": ui_logic.ITEM_PENDING,
+                "prechecked": True,
+                "planned_parent_code": "03.HT.HSG10-37",
+                "planned_parent_part_id": 8801,
+                "machine_part_name": "",
+                "machine_part_name_resolved": "",
+                "machine_part_name_required": True,
+            }
+            done_item = {
+                "code": "T03.HT.HSG10-37",
+                "file_name": "T03.HT.HSG10-37.pdf",
+                "ok": True,
+                "kind": "process_doc",
+                "machine": "03.HT.HSG10-37",
+                "name": "",
+                "status": ui_logic.ITEM_DONE,
+                "drawing_id": 9901,
+                "prechecked": True,
+                "planned_parent_code": "03.HT.HSG10-37",
+                "planned_parent_part_id": 8801,
+                "machine_part_name": "",
+                "machine_part_name_resolved": "",
+            }
+            page.items = [pending_item, done_item]
+            page.bundle = {"items": page.items, "relations": []}
+            page._last_precheck_info = {
+                "machine_products": [
+                    {
+                        "code": "03.HT.HSG10-37",
+                        "exists": True,
+                        "part_exists": False,
+                        "machine_part_name_locked": False,
+                        "machine_part_name_required": True,
+                        "effective_machine_part_name": "",
+                    }
+                ]
+            }
+            page._on_inline_machine_part_committed("03.HT.HSG10-37", "空气压缩机")
+
+            self.assertEqual(pending_item["machine_part_name"], "空气压缩机")
+            self.assertTrue(pending_item["prechecked"])
+            self.assertEqual(pending_item["planned_parent_code"], "03.HT.HSG10-37")
+            self.assertEqual(pending_item["planned_parent_part_id"], 8801)
+            self.assertEqual(done_item["status"], ui_logic.ITEM_PENDING)
+            self.assertNotIn("drawing_id", done_item)
+            self.assertNotIn("prechecked", done_item)
+            mrow = page._last_precheck_info["machine_products"][0]
+            self.assertEqual(mrow["effective_machine_part_name"], "空气压缩机")
+            self.assertFalse(mrow["machine_part_name_required"])
+        finally:
+            page.shutdown()
+            page.deleteLater()
+
+    def test_password_decrypt_failed_blocks_reuse_query_and_upgrade_config(self):
+        import upload_ui_logic as ui_logic
+        from query_service import QueryServiceError
+
+        upload_page = QtUploadPage()
+        query_page = QtQueryPage(upload_page=upload_page)
+        try:
+            upload_page.ip_edit.setText("10.0.0.8")
+            upload_page.port_edit.setText("8900")
+            upload_page.user_edit.setText("tester")
+            upload_page.password_edit.setText("")
+            upload_page._password_decrypt_failed = True
+
+            conn = upload_page.current_connection_settings()
+            self.assertTrue(conn.get("password_decrypt_failed"))
+
+            with self.assertRaises(ui_logic.SettingsError):
+                upload_page.current_upgrade_config()
+
+            query_page.reuse_check.setChecked(True)
+            with self.assertRaises(QueryServiceError) as ctx:
+                query_page._settings()
+            self.assertIn("无法在当前 Windows 用户下解密", str(ctx.exception))
+
+            # Simulating user typing a new password clears the decrypt-failed flag.
+            upload_page.password_edit.textEdited.emit("new-pass")
+            conn_after = upload_page.current_connection_settings()
+            self.assertNotIn("password_decrypt_failed", conn_after)
+        finally:
+            query_page.shutdown()
+            query_page.deleteLater()
+            upload_page.shutdown()
+            upload_page.deleteLater()
+
 
 if __name__ == "__main__":
     unittest.main()
