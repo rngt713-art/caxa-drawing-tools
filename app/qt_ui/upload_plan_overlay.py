@@ -141,7 +141,25 @@ def collect_planned_tree_nodes(
             return None
         item = by_code.get(code)
         if item is None:
-            return None
+            # A process-document-only plan has no machine drawing item in
+            # ``by_code``.  Its confirmed machine target still needs a
+            # synthetic placement so the right-hand design tree previews the
+            # planned 03 Part under the existing Product (or its folder),
+            # instead of falling back to "pending precheck".
+            mrow = machine_product_map.get(code)
+            if not isinstance(mrow, dict) or bool(mrow.get("part_exists")):
+                return None
+            item = {
+                "code": code,
+                "kind": "machine_drawing",
+                "name": str(
+                    mrow.get("effective_machine_part_name")
+                    or mrow.get("part_name")
+                    or mrow.get("machine_part_name_resolved")
+                    or ""
+                ).strip(),
+                "prechecked": True,
+            }
         has_orig, _orig_id = _item_has_existing_original(
             code, item, external_nodes, precheck_info
         )
@@ -264,15 +282,41 @@ def collect_planned_tree_nodes(
             if code.startswith("03.") and kind == "machine_drawing":
                 mrow = machine_product_map.get(code)
                 if isinstance(mrow, dict):
-                    prod_exists = bool(mrow.get("exists"))
+                    prod_exists = bool(
+                        mrow.get("exists") or mrow.get("product_exists")
+                    )
                     part_exists = bool(mrow.get("part_exists"))
-                    folder_path = str(mrow.get("folder") or "").strip()
+                    folder_path = str(
+                        mrow.get("folder")
+                        or mrow.get("requested_folder")
+                        or ""
+                    ).strip()
                     folder_exists = bool(mrow.get("folder_exists", False))
                     product_id = int(mrow.get("product_id") or 0)
-                    if prod_exists and not part_exists and product_id > 0 and folder_path:
+                    part_name = str(
+                        mrow.get("effective_machine_part_name")
+                        or mrow.get("part_name")
+                        or item.get("machine_part_name_resolved")
+                        or item.get("machine_part_name")
+                        or item.get("name")
+                        or ""
+                    ).strip()
+                    product_name = str(
+                        mrow.get("product_name")
+                        or mrow.get("requested_name")
+                        or item.get("series_product_name")
+                        or ""
+                    ).strip()
+                    if (
+                        not part_exists
+                        and prod_exists
+                        and product_id > 0
+                        and folder_path
+                    ):
                         placements[code] = {
                             "code": code,
-                            "name": str(item.get("name") or "").strip(),
+                            "name": part_name,
+                            "product_name": product_name,
                             "anchor_kind": "product",
                             "anchor_code": code,
                             "anchor_part_id": product_id,
@@ -281,10 +325,15 @@ def collect_planned_tree_nodes(
                             "parent_key": _planned_product_key(product_id, folder_path),
                         }
                         return placements[code]
-                    if (not prod_exists) and folder_exists and folder_path:
+                    if (
+                        not part_exists
+                        and (not prod_exists)
+                        and folder_exists
+                        and folder_path
+                    ):
                         placements[code] = {
                             "code": code,
-                            "name": str(item.get("name") or "").strip(),
+                            "name": part_name,
                             "anchor_kind": "folder",
                             "anchor_code": "",
                             "anchor_part_id": 0,
@@ -292,11 +341,7 @@ def collect_planned_tree_nodes(
                             "parent_kind": "folder",
                             "parent_key": folder_path,
                             "creates_product": True,
-                            "product_name": str(
-                                mrow.get("requested_name")
-                                or item.get("series_product_name")
-                                or ""
-                            ).strip(),
+                            "product_name": product_name,
                         }
                         return placements[code]
                 else:
@@ -336,6 +381,9 @@ def collect_planned_tree_nodes(
 
     for code in by_code:
         _resolve_placement(code)
+    for machine_code in machine_product_map:
+        if machine_code not in by_code:
+            _resolve_placement(machine_code)
 
     change_type_by_code: dict[str, str] = {}
     change_node_id_by_code: dict[str, str] = {}

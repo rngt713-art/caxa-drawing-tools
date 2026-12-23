@@ -585,6 +585,227 @@ class UploadDesignTreeRegressionTests(unittest.TestCase):
         data = parent.data(0, Qt.ItemDataRole.UserRole)
         self.assertEqual((data["object_id"], data["identity"]), (101, "LEGACY-PRODUCT"))
 
+    def test_process_only_precheck_plans_machine_part_under_existing_product(self):
+        process_code = "Z03.TEST.001"
+        items = [
+            {
+                "code": process_code,
+                "name": "",
+                "kind": "process_doc",
+                "machine": self.machine,
+                "prechecked": True,
+                "series_product_name": "试验产品",
+                "series_product_exists": True,
+                "series_product_part_exists": False,
+                "series_product_folder": self.folder,
+                "series_product_folder_exists": True,
+                "machine_part_name": "试验整机零件",
+            }
+        ]
+        precheck = {
+            "machine_products": [
+                {
+                    "code": self.machine,
+                    "exists": True,
+                    "product_exists": True,
+                    "product_id": 101,
+                    "product_name": "试验产品",
+                    "part_exists": False,
+                    "part_id": 0,
+                    "part_name": "",
+                    "effective_machine_part_name": "试验整机零件",
+                    "folder": self.folder,
+                    "folder_exists": True,
+                    "requested_name": "试验产品",
+                }
+            ],
+            "document_states": {
+                process_code: {
+                    "known": True,
+                    "matching_document_id": 0,
+                }
+            },
+        }
+
+        target = upload_design_tree.resolve_upload_tree_target(
+            process_code, items, [], {}, precheck
+        )
+        self.assertEqual(target["mode"], "planned_new")
+        self.assertEqual(target["anchor_kind"], "product")
+        self.assertEqual(target["anchor_code"], self.machine)
+        self.assertEqual(target["anchor_part_id"], 101)
+        self.assertEqual(
+            target["change_node_id"],
+            upload_design_tree.document_change_node_id(process_code),
+        )
+        machine_target = upload_design_tree.resolve_upload_tree_target(
+            self.machine, items, [], {}, precheck
+        )
+        self.assertEqual(machine_target["mode"], "planned_new")
+        self.assertEqual(machine_target["anchor_kind"], "product")
+        self.assertEqual(machine_target["anchor_code"], self.machine)
+        self.assertEqual(machine_target["anchor_part_id"], 101)
+        self.assertEqual(
+            machine_target["planned_node_id"],
+            upload_design_tree.planned_node_id(self.machine),
+        )
+
+        model = upload_design_tree.collect_planned_tree_nodes(
+            items, [], {}, precheck
+        )
+        machine_place = model["placements"][self.machine]
+        self.assertEqual(machine_place["anchor_kind"], "product")
+        self.assertEqual(machine_place["anchor_part_id"], 101)
+        self.assertEqual(machine_place["parent_kind"], "product")
+        product_key = upload_design_tree._planned_product_key(
+            101, self.folder
+        )
+        machine_rows = model["children_by_parent"][
+            ("product", product_key)
+        ]
+        self.assertEqual(len(machine_rows), 1)
+        self.assertEqual(machine_rows[0]["kind"], "part")
+        self.assertEqual(machine_rows[0]["identity"], self.machine)
+        self.assertEqual(machine_rows[0]["name"], "试验整机零件")
+        self.assertFalse(machine_rows[0]["creates_product"])
+        process_place = model["placements"][process_code]
+        self.assertEqual(process_place["anchor_kind"], "product")
+        self.assertEqual(process_place["anchor_part_id"], 101)
+        self.assertEqual(process_place["parent_kind"], "planned_part")
+        self.assertEqual(process_place["parent_key"], self.machine)
+        overlay = model["document_overlays_by_parent"][
+            ("planned_part", self.machine)
+        ]
+        self.assertEqual(
+            [row["identity"] for row in overlay],
+            [process_code],
+        )
+
+    def test_process_only_precheck_plans_machine_product_under_folder(self):
+        process_code = "Z03.TEST.002"
+        items = [
+            {
+                "code": process_code,
+                "name": "",
+                "kind": "process_doc",
+                "machine": self.machine,
+                "prechecked": True,
+            }
+        ]
+        precheck = {
+            "machine_products": [
+                {
+                    "code": self.machine,
+                    "exists": False,
+                    "product_exists": False,
+                    "product_id": 0,
+                    "product_name": "",
+                    "part_exists": False,
+                    "part_id": 0,
+                    "part_name": "",
+                    "effective_machine_part_name": "空气压缩机",
+                    "folder": self.folder,
+                    "folder_exists": True,
+                    "requested_name": "试验产品",
+                }
+            ],
+            "document_states": {
+                process_code: {
+                    "known": True,
+                    "matching_document_id": 0,
+                }
+            },
+        }
+
+        target = upload_design_tree.resolve_upload_tree_target(
+            process_code, items, [], {}, precheck
+        )
+        self.assertEqual(target["mode"], "planned_new")
+        self.assertEqual(target["anchor_kind"], "folder")
+        self.assertEqual(target["anchor_folder"], self.folder)
+        self.assertEqual(target["anchor_part_id"], 0)
+        machine_target = upload_design_tree.resolve_upload_tree_target(
+            self.machine, items, [], {}, precheck
+        )
+        self.assertEqual(machine_target["mode"], "planned_new")
+        self.assertEqual(machine_target["anchor_kind"], "folder")
+        self.assertEqual(machine_target["anchor_folder"], self.folder)
+
+        model = upload_design_tree.collect_planned_tree_nodes(
+            items, [], {}, precheck
+        )
+        machine_place = model["placements"][self.machine]
+        self.assertEqual(machine_place["anchor_kind"], "folder")
+        self.assertTrue(machine_place["creates_product"])
+        self.assertEqual(machine_place["product_name"], "试验产品")
+        product_rows = model["children_by_parent"][
+            ("folder", self.folder.casefold())
+        ]
+        self.assertEqual(len(product_rows), 1)
+        self.assertEqual(product_rows[0]["kind"], "product")
+        self.assertEqual(product_rows[0]["identity"], self.machine)
+        self.assertEqual(product_rows[0]["name"], "试验产品")
+        self.assertTrue(product_rows[0]["creates_product"])
+        self.assertIn(
+            ("planned_part", self.machine),
+            model["document_overlays_by_parent"],
+        )
+
+    def test_process_only_prechecked_machine_part_renders_in_design_tree(self):
+        process_code = "Z03.TEST.001"
+        items = [
+            {
+                "code": process_code,
+                "name": "",
+                "kind": "process_doc",
+                "machine": self.machine,
+                "prechecked": True,
+            }
+        ]
+        precheck = {
+            "machine_products": [
+                {
+                    "code": self.machine,
+                    "exists": True,
+                    "product_exists": True,
+                    "product_id": 101,
+                    "product_name": "试验产品",
+                    "part_exists": False,
+                    "part_id": 0,
+                    "part_name": "",
+                    "effective_machine_part_name": "试验整机零件",
+                    "folder": self.folder,
+                    "folder_exists": True,
+                    "requested_name": "试验产品",
+                }
+            ],
+            "document_states": {
+                process_code: {
+                    "known": True,
+                    "matching_document_id": 0,
+                }
+            },
+        }
+        self.cache.merge_precheck_machine_nodes(
+            precheck["machine_products"]
+        )
+        self.panel._render_tree(preserve_expanded=True)
+        self.panel.sync_planned_nodes(items, [], {}, precheck)
+        product_node = self.panel._expand_node_preserving_others(
+            design_tree.product_node_id(101, self.folder)
+        )
+        self.assertIsNotNone(product_node)
+        self.panel._apply_planned_overlay()
+        planned = self.panel._planned_items_by_id.get(
+            upload_design_tree.planned_node_id(self.machine)
+        )
+        self.assertIsNotNone(planned)
+        row = planned.data(0, Qt.ItemDataRole.UserRole)
+        self.assertEqual(row["kind"], "part")
+        self.assertEqual(row["identity"], self.machine)
+        self.assertEqual(row["name"], "试验整机零件")
+        self.assertIs(planned.parent(), product_node)
+
     def test_missing_product_precheck_item_locates_folder_without_live_info(self):
         code = "03.HT.HSG10-37"
         item = {

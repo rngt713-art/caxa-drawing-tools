@@ -8,8 +8,8 @@
 
 ## 当前状态
 
-- **2026-12-22 本地维护修复（已提交并推送至 `feat/qt6-frontend`；版本号仍为
-  1.4.1，未发布新 Release）**：
+- **2026-12-22 维护修复（基线已合入 `main`，`feat/qt6-frontend` 已删除；版本号
+  仍为 1.4.1，未发布新 Release）**：
   - 恢复环境后补齐 `PlmComApi.dll` 自动注册：从 COM 注册项、卸载信息和标准
     安装目录定位 x86 DLL，注入真实 EAP/CAXABOM/CAXAEDM PATH，支持
     `CAXA_FORCE_PLM_REGISTRATION=1` 真正强制重注并做注册后 COM 激活校验；
@@ -23,6 +23,12 @@
     从现网 Part 名称或整机图名称推断，则标为必填并阻止开始上传。
   - helper 新增 `ensure_part_name`：仅补空名并回读，不覆盖已有非空名称；
     新建整机 Part、已有空名 Part 和单文档升版路径均接入。
+  - 仅工艺文档预检定位修复：`upload_plan_overlay` 在无整机图条目时从
+    `machine_products` 合成 `03.*` 计划位置；已有 Product 缺 Part 时显示计划
+    Part，缺 Product 时显示目录下计划 Product；工艺文档选择返回 `planned_new`
+    并挂到计划整机 Part，不再落入 `pending_precheck`。整机名称输入示例改为
+    “空气压缩机”。`498` 项单测、`79` 项外部验收、`compileall` 与
+    `git diff --check` 通过；未升版本、未重建 EXE/helper、未发布 Release。
   - 最终验证：`495` 项单元测试（`skipped=2`）、4 套外部验收 `79` 项、
     helper x86 编译与 C# 行为测试、`compileall`、Qt 12 秒离屏启动冒烟通过。
   - 测试工件：`outputs/release-v1.4.1-machine-part-name-fix/图纸上传助手.exe`，
@@ -99,7 +105,7 @@
 
 ## 当前验证与工件
 
-- **2026-12-22 最新离线基线**：`495` 项单元测试（`skipped=2`）、`4` 套外部
+- **2026-12-22 最新离线基线**：`498` 项单元测试（`skipped=2`）、`4` 套外部
   验收共 `79` 项、helper x86 编译与 C# 行为测试、`compileall` 与 Qt 12 秒
   离屏启动冒烟全部通过。
 - 本地维护工件：

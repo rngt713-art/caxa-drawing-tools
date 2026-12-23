@@ -1083,7 +1083,7 @@ class UploadTreeWidget(QTreeWidget):
                 or plan_item.get("machine_part_name_resolved")
                 or ""
             ).strip()
-            placeholder = "天然气压缩机系统"
+            placeholder = "空气压缩机"
         else:
             if item_dict is None and product_code:
                 item_dict = series_product_plan_item(self._items, product_code)

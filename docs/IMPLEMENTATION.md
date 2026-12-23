@@ -94,6 +94,7 @@ app/
 - **会话缓存系列目录**：helper 只读命令 `product_folder_index` 在会话内递归一次 ProductFolder 树（不扫描目录下 Product），Python 端 `load_series_folder_index()` 与 `resolve_series_product_folder()` 动态匹配实际目录名与别名组（`OM/OV/OW → OW系列`、`LSYZ`、`GPZ`、`QT`、精确 `NS`、`SFC/SFD`、`HT合同特殊/HGB系列` 等），`03.W6.*` 留白交人工指定。
 - **整机 Part 名称**：`collect_machine_targets()` 解析现网预检回填的名称、人工 `machine_part_name`、整机图 `name` 并写入 `machine_part_name_resolved`。上传端自身不读取或 OCR PDF 标题栏；只有工艺文档的计划初始允许名称为空，预检无法从现网整机 Part 或整机图推断时写入 `machine_part_name_required=true`，Qt 上传页将其标为必填并阻止开始上传，`upload_bundle()` 也执行同样门禁。`CaxaUploader.ensure_machine()` 新建 Part 后调用 helper `ensure_part_name` 回读，复用已有空名 Part 时补写，已有非空名称原样保留。helper 命令只在 Part 名称为空时执行 `Name + Update()`，写后重新 `GetPart` 校验。
 - **工艺文档树层级**：`UploadTreeWidget` 有整机图时以 03 整机图行作为整机 Part 父节点，组件图与工艺文档作为同级下级；只有工艺文档时创建仅展示的整机零件节点作为父级，不把它当作可上传条目或 CAXA 实体。
+- **仅工艺文档的计划覆盖层**：`collect_planned_tree_nodes()` 在 `by_code` 没有 `03.*` 整机图条目时，会从预检确认的 `machine_products` 及工艺文档的 `machine` 宿主合成整机计划位置。已有 Product、缺少整机 Part 时生成挂在该 Product 下的计划 Part 行（名称取 `effective_machine_part_name`，不使用 Product 名称）；Product 缺失且目录存在时生成目录下的计划 Product。工艺文档 placement 锚定到该整机计划位置，`document_overlays_by_parent` 再挂到计划整机 Part，`resolve_upload_tree_target()` 返回 `planned_new` 而不再退化为 `pending_precheck`。
 
 ### 3.3 已有原件与真实关系预检
 

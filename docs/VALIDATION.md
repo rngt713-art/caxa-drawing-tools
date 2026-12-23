@@ -501,3 +501,44 @@ skip scope_denied(... upload=True,auto=False,allow_dup=False)
 - 本地工件
   `outputs/release-v1.4.1-machine-part-name-fix/图纸上传助手.exe`，
   SHA-256 `1202e9c2e772fc77761f1c6aea83684eb7d5fcc7d8ada970953fa1be2713af66`。
+
+## 19. 2026-12-22 仅工艺文档预检定位修复与整机名称示例
+
+### 19.1 现场复现与根因
+
+- 仅包含 `Z03/P03/T03...` 工艺文档、没有同批 `03.*` 整机图时，预检完成后
+  点击工艺文档行（例如 `Z03.HE.055250W-21P04`），右侧设计树仍显示
+  “待预检定位：Z03... 尚未在 CAXA 确定位置，请先点击「规范并预检」”。
+- 工艺文档本身不是最终挂接宿主；它应上传为 `CappDocument` 并挂到其对应的
+  `03.*` 整机 Part 下。实际错误是计划覆盖层没有为该整机目标生成计划 Part/
+  Product，导致无法定位预计上传位置。
+- 根因在公共 [`upload_plan_overlay.py`](../app/qt_ui/upload_plan_overlay.py)：
+  `collect_planned_tree_nodes()` 仅遍历 `by_code` 中的上传条目来调用
+  `_resolve_placement()`。仅有工艺文档时 `by_code` 中没有 `03.*` 整机图条目，
+  `_resolve_placement("03.*")` 直接返回 `None`，工艺文档 placement 和
+  `machine_products` 计划节点均未生成，`resolve_upload_tree_target()` 因而退化
+  为 `pending_precheck`。
+
+### 19.2 修复
+
+- `collect_planned_tree_nodes()` 对 `machine_products` 中缺少整机 Part 的
+  `03.*` 目标合成计划 placement，不再要求同批必须存在整机图上传条目。
+- 已有 Product、缺少整机 Part 时，在现有 Product 下生成计划 Part 节点；Part
+  显示名称取预检确认的 `effective_machine_part_name`，不使用 Product 名称。
+- Product 不存在但系列目录已存在时，在目录下生成计划 Product；工艺文档
+  placement 锚定到该计划整机位置，文档变更覆盖节点挂到计划整机 Part 下。
+- `resolve_upload_tree_target()` 对上述场景返回 `planned_new`，选中工艺文档
+  后定位其宿主计划整机位置，不再退回“待预检定位”。
+- 整机零件名称输入框示例由“天然气压缩机系统”统一改为更明确的“空气压缩机”：
+  上传层级树行内编辑与完整信息编辑对话框保持一致。
+
+### 19.3 验证
+
+- 新增 3 项定向回归：已有 Product 缺 Part 的计划定位、缺 Product 但有目录时的
+  计划 Product、计划整机 Part 在右侧设计树中的实际挂载渲染；
+- 设计树回归文件 `23` 项全部通过；
+- 全量单元测试 `498` 项通过（`skipped=2`）；
+- 4 套外部验收 `79` 项全部通过（独立 19、边界/C# 9、真实 Tk UI 49、纯工艺
+  Tk 2）；
+- `compileall` 与 `git diff --check` 通过；
+- 本次不升版本、不重建 helper/EXE、不发布 Release。

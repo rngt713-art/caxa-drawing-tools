@@ -218,7 +218,7 @@ class EditItemDialog(QDialog):
         self.machine_part_name_edit = QLineEdit(
             self._old_machine_part_name, card
         )
-        self.machine_part_name_edit.setPlaceholderText("天然气压缩机系统")
+        self.machine_part_name_edit.setPlaceholderText("空气压缩机")
         if item.get("machine_part_name_locked"):
             self.machine_part_name_edit.setReadOnly(True)
             self.machine_part_name_edit.setToolTip(
