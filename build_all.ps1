@@ -227,8 +227,6 @@ function Get-QtExtraArguments([string]$HelperExe) {
         $extra += "--paths"
         $extra += $Root
         $extra += "--collect-submodules"
-        $extra += "private_extensions.design_change"
-        $extra += "--collect-submodules"
         $extra += "pytds"
         $extra += "--collect-all"
         $extra += "cramjam"

@@ -24,5 +24,6 @@ tests/tmp*/
 
 # Local build scratch and diagnostic artifacts.
 /work/
+/outputs/
 /output/
 /tmp/
