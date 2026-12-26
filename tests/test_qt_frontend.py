@@ -249,9 +249,14 @@ class QtFrontendTests(unittest.TestCase):
     def test_main_window_tabs_theme_and_independent_busy(self):
         win = qt_main.MainWindow()
         try:
-            self.assertEqual(win.tabs.count(), 2)
+            self.assertEqual(
+                win.tabs.count(),
+                3 if win.change_page is not None else 2,
+            )
             self.assertEqual(win.tabs.tabText(0), "上传")
             self.assertEqual(win.tabs.tabText(1), "图纸查询")
+            if win.change_page is not None:
+                self.assertEqual(win.tabs.tabText(2), "设计变更")
             self.assertIn("CheckBox::indicator:checked", self.app.styleSheet())
             self.assertIn(
                 "定位到设计树位置",

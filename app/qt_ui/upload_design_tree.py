@@ -300,6 +300,7 @@ class UploadDesignTreePanel(QFrame):
 
     collapseRequested = Signal()
     addExternalNodesRequested = Signal(list)
+    changeMaterialsRequested = Signal(list)
 
     def __init__(
         self,
@@ -337,6 +338,7 @@ class UploadDesignTreePanel(QFrame):
         self._active_sync_token: CancellationToken | None = None
         self._preconnect_key: tuple[str, int, str, str] | None = None
         self._sort_mode = "ascii_asc"
+        self._change_materials_enabled = False
 
         self._plan_items: list[dict] = []
         self._plan_relations: list[dict] = []
@@ -445,6 +447,11 @@ class UploadDesignTreePanel(QFrame):
         if self._service is None:
             self._service = self._service_factory()
         return self._service
+
+    def set_change_materials_enabled(self, enabled: bool) -> None:
+        """Enable the optional private-extension action without importing it."""
+
+        self._change_materials_enabled = bool(enabled)
 
     def _query_settings(self) -> dict[str, Any]:
         if not callable(self._settings_provider):
@@ -2239,8 +2246,42 @@ class UploadDesignTreePanel(QFrame):
         code = drawing_bundle.normalize_code(row.get("identity"))
         return drawing_bundle.is_valid_code(code)
 
+    def _external_node_payload(
+        self, row: dict[str, Any]
+    ) -> dict[str, Any]:
+        code = drawing_bundle.normalize_code(row.get("identity"))
+        obj_id = int(row.get("object_id") or 0)
+        node_id = str(row.get("node_id") or "")
+        series_name = ""
+        series_folder = ""
+        if self._cache is not None and node_id:
+            try:
+                prod_ctx = self._cache.find_product_context_for_node(node_id)
+                series_name = str(prod_ctx.get("product_name") or "").strip()
+                series_folder = str(prod_ctx.get("folder_path") or "").strip()
+            except Exception:
+                series_name = ""
+                series_folder = ""
+        if not series_name or not series_folder:
+            data = row.get("data") or {}
+            if not series_name:
+                series_name = str(data.get("product_name") or "").strip()
+            if not series_folder:
+                paths = data.get("folder_paths") or []
+                if paths:
+                    series_folder = str(paths[0] or "").strip()
+        return {
+            "code": code,
+            "name": str(row.get("name") or "").strip(),
+            "object_id": obj_id,
+            "part_id": obj_id,
+            "kind": str(row.get("kind") or "part"),
+            "series_product_name": series_name,
+            "series_product_folder": series_folder,
+        }
+
     def build_context_menu(self, tree_item: QTreeWidgetItem | None) -> QMenu | None:
-        """Build context menu containing ONLY '添加到上传页' for live nodes, none for planned nodes."""
+        """Build upload actions for live nodes; private change action is opt-in."""
         if tree_item is None:
             return None
         row = tree_item.data(0, Qt.ItemDataRole.UserRole)
@@ -2254,39 +2295,22 @@ class UploadDesignTreePanel(QFrame):
         addable = self.is_addable_live_node(row)
         action.setEnabled(addable)
         if addable:
-            code = drawing_bundle.normalize_code(row.get("identity"))
-            obj_id = int(row.get("object_id") or 0)
-            node_id = str(row.get("node_id") or "")
-            series_name = ""
-            series_folder = ""
-            if self._cache is not None and node_id:
-                try:
-                    prod_ctx = self._cache.find_product_context_for_node(node_id)
-                    series_name = str(prod_ctx.get("product_name") or "").strip()
-                    series_folder = str(prod_ctx.get("folder_path") or "").strip()
-                except Exception:
-                    series_name = ""
-                    series_folder = ""
-            if not series_name or not series_folder:
-                data = row.get("data") or {}
-                if not series_name:
-                    series_name = str(data.get("product_name") or "").strip()
-                if not series_folder:
-                    paths = data.get("folder_paths") or []
-                    if paths:
-                        series_folder = str(paths[0] or "").strip()
-            payload = {
-                "code": code,
-                "name": str(row.get("name") or "").strip(),
-                "object_id": obj_id,
-                "part_id": obj_id,
-                "kind": str(row.get("kind") or "part"),
-                "series_product_name": series_name,
-                "series_product_folder": series_folder,
-            }
+            payload = self._external_node_payload(row)
             action.triggered.connect(
                 lambda _checked=False, node=payload: self.addExternalNodesRequested.emit([node])
             )
+        if self._change_materials_enabled:
+            change_action = menu.addAction("添加到设变清单")
+            is_part = (
+                addable and str(row.get("kind") or "") == "part"
+            )
+            change_action.setEnabled(is_part)
+            if is_part:
+                payload = self._external_node_payload(row)
+                change_action.triggered.connect(
+                    lambda _checked=False, node=payload:
+                        self.changeMaterialsRequested.emit([node])
+                )
         return menu
 
     def _show_context_menu(self, pos) -> None:

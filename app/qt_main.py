@@ -9,6 +9,12 @@ import sys
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 if APP_DIR not in sys.path:
     sys.path.insert(0, APP_DIR)
+PROJECT_DIR = os.path.dirname(APP_DIR)
+if (
+    not getattr(sys, "frozen", False)
+    and PROJECT_DIR not in sys.path
+):
+    sys.path.insert(1, PROJECT_DIR)
 
 from PySide6.QtCore import Qt, QTimer  # noqa: E402
 from PySide6.QtGui import QAction, QActionGroup  # noqa: E402
@@ -61,6 +67,23 @@ class MainWindow(QMainWindow):
         self.query_page = QtQueryPage(self, upload_page=self.upload_page)
         self.tabs.addTab(self.upload_page, "上传")
         self.tabs.addTab(self.query_page, "图纸查询")
+        self.change_page = None
+        try:
+            from private_extensions.design_change import (
+                create_change_page as _create_change_page,
+            )
+        except ModuleNotFoundError as exc:
+            if not str(exc.name or "").startswith("private_extensions"):
+                raise
+        else:
+            self.change_page = _create_change_page(
+                self, upload_page=self.upload_page
+            )
+            self.tabs.addTab(self.change_page, "设计变更")
+            self.upload_page.side_design_tree.set_change_materials_enabled(True)
+            self.upload_page.side_design_tree.changeMaterialsRequested.connect(
+                self.change_page.add_materials
+            )
         self.tabs.currentChanged.connect(self._on_tab_changed)
         self.upload_page.locateCodeRequested.connect(self._locate_code_in_query)
         self.upload_page.viewUploadedVersionRequested.connect(
@@ -146,6 +169,8 @@ class MainWindow(QMainWindow):
         self._resolved_theme = resolved
         self.upload_page.apply_theme()
         self.query_page.apply_theme()
+        if self.change_page is not None:
+            self.change_page.apply_theme()
         return resolved
 
     def export_diagnostics(self, output_path: str | None = None) -> None:
@@ -235,6 +260,11 @@ class MainWindow(QMainWindow):
     def _on_tab_changed(self, index: int) -> None:
         if self.tabs.widget(index) is self.query_page:
             self.query_page.on_tab_selected()
+        elif (
+            self.change_page is not None
+            and self.tabs.widget(index) is self.change_page
+        ):
+            self.change_page.on_tab_selected()
 
     def showEvent(self, event) -> None:  # noqa: N802
         super().showEvent(event)
@@ -275,7 +305,10 @@ class MainWindow(QMainWindow):
         )
 
     def closeEvent(self, event) -> None:  # noqa: N802
-        if self.upload_page.is_busy():
+        change_busy = bool(
+            self.change_page is not None and self.change_page.is_busy()
+        )
+        if self.upload_page.is_busy() or change_busy:
             answer = QMessageBox.question(
                 self,
                 "确认退出",
@@ -291,6 +324,11 @@ class MainWindow(QMainWindow):
             self.query_page.shutdown()
         except Exception:
             pass
+        if self.change_page is not None:
+            try:
+                self.change_page.shutdown()
+            except Exception:
+                pass
         try:
             self.upload_page.shutdown()
         except Exception:

@@ -219,6 +219,20 @@ function Get-QtExtraArguments([string]$HelperExe) {
         $extra += "--add-binary"
         $extra += "$HelperExe;caxa/caxa_helper"
     }
+    $privateExtensions = Join-Path $Root "private_extensions"
+    if (Test-Path $privateExtensions) {
+        # The private K3 extension is intentionally excluded from the public
+        # source tree.  When present in a controlled checkout, PyInstaller
+        # discovers it without embedding source or credentials in this script.
+        $extra += "--paths"
+        $extra += $Root
+        $extra += "--collect-submodules"
+        $extra += "private_extensions.design_change"
+        $extra += "--collect-submodules"
+        $extra += "pytds"
+        $extra += "--collect-all"
+        $extra += "cramjam"
+    }
     return $extra
 }
 

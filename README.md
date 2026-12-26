@@ -183,6 +183,11 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File .\build_all.ps1 -All
 pwsh -NoProfile -ExecutionPolicy Bypass -File .\build_all.ps1 -Uploader
 ```
 
+受访问控制的私有扩展若位于 `private_extensions/`，还需要安装
+`python-tds==1.17.1`；构建脚本会自动收集该目录。公开仓库不包含任何私有扩展
+源码或凭据，缺少该目录时只构建“上传 / 图纸查询”双页签。具体隔离原因见
+[`docs/VALIDATION.md`](docs/VALIDATION.md) §20。
+
 上传端由 `app/qt_main.py` 构建，固定名为 `图纸上传助手.exe`。发布新版本时先更新 `VERSION` 和
 `app/version.py`，再提交、打 tag、构建并上传 Release。
 

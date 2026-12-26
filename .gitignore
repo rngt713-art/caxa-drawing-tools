@@ -16,6 +16,7 @@ config.json
 *.bak-*
 release/*.exe
 /vendor/
+/private_extensions/
 
 tests/_tmp/
 tests/probe_*/
